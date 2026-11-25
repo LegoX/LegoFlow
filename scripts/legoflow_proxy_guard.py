@@ -13,8 +13,8 @@ logging and routing see a normal call) before yielding anything to the client:
   cut         no terminal `message_stop`, or a `tool_use` block that does not end
               in `stop_reason: tool_use`  -> re-issue the request unchanged
   force_tool  text-only reply on the first turn of a tool-bearing conversation,
-              or a bare preamble ("Let me ...", "I'll ...") -> re-issue with
-              `tool_choice: any`
+              a bare preamble ("Let me ...", "I'll ..."), or a reply with
+              neither text nor a tool call -> re-issue with `tool_choice: any`
 
 Text-only replies later in a conversation are the agent's final answer and are
 left alone. Every other endpoint passes through untouched.
@@ -121,6 +121,13 @@ def classify(summary: dict, *, has_tools: bool, first_turn: bool, force_tool: bo
         return None if summary["stop_reason"] == "tool_use" else "cut"
     if not force_tool or not has_tools:
         return None
+    if not summary["text"].strip():
+        # A reply with neither text nor a tool call ends a headless agent's
+        # session with an empty result: seen as a short reasoning that stops
+        # on its own (3 of 2,186 kept replies in one campaign; each ended a
+        # trial). One cut at the output limit is a reasoning runaway and is
+        # left alone.
+        return None if summary["stop_reason"] == "max_tokens" else "force_tool"
     if first_turn:
         return "force_tool"
     return "force_tool" if is_preamble(summary["text"]) else None

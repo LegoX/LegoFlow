@@ -86,7 +86,13 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
-        if mode == "reasoning":
+        if mode == "empty":  # the model reasons, then stops without a tool call
+            self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
+            for piece in reasoning_pieces():
+                self.wfile.write(piece)
+            self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
+            self.wfile.write(b"data: [DONE]\n\n")
+        elif mode == "reasoning":
             for piece in reasoning_pieces():
                 self.wfile.write(piece)
             for piece in content_pieces():
@@ -277,6 +283,13 @@ def test_thinking_repair_switch_leaves_the_proxy_builds_stream_alone(tmp_path_fa
             agent_view(bare)
     finally:
         stop()
+
+
+def test_reply_without_text_or_tool_call_is_reissued_forcing_a_tool_call(stack):
+    view, calls, choices = run(stack, "empty", 1)
+
+    assert calls == 2 and choices == [None, "required"]
+    assert (view["stop_reason"], view["tool_use"]) == ("tool_use", 1)
 
 
 def test_reissue_is_bounded(stack):

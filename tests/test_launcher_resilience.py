@@ -75,6 +75,11 @@ def summary(**overrides):
     # a bare preamble at any turn announces a tool call the stream never delivered
     ({"text": "Let me check the parser before editing."}, {"first_turn": False}, "force_tool"),
     ({"text": "Now I'll run the test suite to confirm."}, {"first_turn": False}, "force_tool"),
+    # a reply with neither text nor a tool call ends a headless agent's session with an empty result
+    ({"text": "", "stop_reason": "end_turn"}, {"first_turn": False}, "force_tool"),
+    ({"text": "  \n", "stop_reason": None}, {"first_turn": False}, "force_tool"),
+    ({"text": "", "stop_reason": "max_tokens"}, {"first_turn": False}, None),     # a reasoning runaway: re-issuing would only pay for another
+    ({"text": "", "stop_reason": "end_turn"}, {"first_turn": False, "has_tools": False}, None),
     # no tools in the request, or the rescue switched off: nothing to enforce
     ({"text": "I'll start by exploring."}, {"first_turn": True, "has_tools": False}, None),
     ({"text": "I'll start by exploring."}, {"first_turn": True, "force_tool": False}, None),
