@@ -103,6 +103,8 @@ runtime_info:
                                             # amd64 agent runtime image, not a host path)
       stall_timeout_minutes: 45              # an agent with no LLM call and no command running this long has stalled
                                             # (scripts/harbor_stall_watchdog.sh ends it so Harbor retries the trial); 0 = off
+                                            # keep it above litellm_proxy.request_timeout: the proxy cuts a silent call first and the agent
+                                            # retries it; the watchdog only ends an agent that is still silent after that
       repair_passes: 0                        # >0 = after the run, re-run tasks whose every trial died of infrastructure
                                             # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
       repeats: 1                               # RSI loop: k variance-gated repeats of the same (checkpoint, dataset);
