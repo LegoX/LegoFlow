@@ -151,16 +151,18 @@ def _sse(event: dict) -> bytes:
     return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
 
 
-def _regroup(start: dict, deltas: list[dict]) -> list[tuple[dict, list[dict]]]:
-    """(start, delta events) blocks in which no reasoning sits in a block of another kind."""
+def _regroup(start: dict, deltas: list[dict]) -> list[tuple[dict, list[dict]]] | None:
+    """(start, delta events) blocks in which no reasoning sits in a block of another kind; None when nothing moves."""
     kind = (start.get("content_block") or {}).get("type")
     is_reasoning = [(event.get("delta") or {}).get("type") in THINKING_DELTAS for event in deltas]
     if kind == "thinking" or not any(is_reasoning):
-        return [(start, deltas)]
+        return None
     # The same order as the non-streaming reply: reasoning, then the block itself.
     reasoning = [event for event, yes in zip(deltas, is_reasoning) if yes]
     own = [event for event, yes in zip(deltas, is_reasoning) if not yes]
-    blocks = [(THINKING_START, reasoning)]
+    blocks = []
+    if any((event.get("delta") or {}).get(key) for event in reasoning for key in ("thinking", "signature")):
+        blocks.append((THINKING_START, reasoning))   # an empty reasoning string is not worth a block
     # The bridge opens a text block for the first chunk even when the model
     # only reasoned; that empty block is not worth keeping.
     text = "".join((event.get("delta") or {}).get("text", "") for event in own)
@@ -180,9 +182,9 @@ def repair_thinking_stream(blob: bytes) -> bytes:
 
     def close(start: dict, deltas: list[dict]) -> None:
         nonlocal index, changed
-        blocks = _regroup(start, deltas)
-        changed = changed or blocks[0][0] is not start
-        for block_start, block_deltas in blocks:
+        regrouped = _regroup(start, deltas)
+        changed = changed or regrouped is not None
+        for block_start, block_deltas in regrouped or [(start, deltas)]:
             out.append(_sse({**block_start, "index": index}))
             out.extend(_sse({**delta, "index": index}) for delta in block_deltas)
             out.append(_sse({"type": "content_block_stop", "index": index}))

@@ -189,6 +189,17 @@ def test_stream_that_needs_no_repair_is_returned_untouched(events):
     assert guard.repair_thinking_stream(blob) is blob
 
 
+def test_empty_reasoning_leaves_no_empty_thinking_block():
+    empty = cbd(0, type="thinking_delta", thinking="")
+    events = [REASONING_FIRST[0], REASONING_FIRST[1], TEXT0, empty, cbd(0, type="text_delta", text="I'll look at the test."), cbstop(0)] + REASONING_FIRST[7:]
+    blob = raw_sse(*events)
+
+    fixed = guard.repair_thinking_stream(blob)
+
+    assert fixed is not blob
+    assert [b["type"] for b in read_like_an_agent(fixed)] == ["text", "tool_use"]
+
+
 def test_unparseable_records_survive_a_repair():
     blob = raw_sse(*REASONING_FIRST[:2]) + b"event: ping\ndata: {\"type\": \"ping\"}\n\n" + raw_sse(*REASONING_FIRST[2:])
 
