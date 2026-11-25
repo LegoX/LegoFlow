@@ -88,3 +88,26 @@ def test_cli_writes_ids_and_meta(baseline, tmp_path):
     ids = (out / "task_ids.txt").read_text().split()
     meta = json.loads((out / "arm.meta.json").read_text())
     assert ids == sorted(meta["stratum_of"]) and meta["name"] == "core" and meta["schema"] == "legoflow.eval_arm.v1"
+
+
+def test_rescue_picks_only_tasks_no_trial_ever_scored(baseline):
+    job, pool = baseline
+    trial(job, "d__four-4", None, "RuntimeError", name="t2")          # now tried twice, never ran
+    trial(job, "g__never-7", None, "RuntimeError")
+    trial(job, "g__never-7", None, "EnvironmentStartTimeoutError", name="t2")
+    (pool / "g__never-7").mkdir()
+    (pool / "g__never-7" / "task.toml").write_text('[metadata]\ntags = ["go"]\n')
+    task_ids, meta = arm.build([job], pool, per_stratum=10, seed=1, rescue=True)
+    assert task_ids == ["d__four-4", "g__never-7"] and meta["selected"] == {"env_failed": 2}
+    assert meta["pool"]["env_failed"] == 2
+    # without --rescue nothing changes: the unscored tasks stay out and are not counted
+    assert "d__four-4" not in arm.build([job], pool, per_stratum=10, seed=1)[0]
+
+
+def test_rescue_needs_more_than_one_failed_attempt(baseline):
+    job, pool = baseline
+    trial(job, "h__once-8", None, "RuntimeError")                    # a single failed attempt
+    (pool / "h__once-8").mkdir()
+    (pool / "h__once-8" / "task.toml").write_text('[metadata]\ntags = ["rust"]\n')
+    task_ids, _ = arm.build([job], pool, per_stratum=10, seed=1, rescue=True)
+    assert "h__once-8" not in task_ids

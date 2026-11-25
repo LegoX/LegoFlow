@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# One round of the RSI loop, one stage at a time.
+#
+#   bash scripts/rsi_round.sh <stage> [--dry-run]        rsi_round.sh status
+#
+#   measure       evaluator with EVAL_CONFIG; repeats > 1 also builds the weakness report
+#   target        curator gate: directives_round_NNN.yaml from the live weakness report
+#   pool          training pool toward those directives, never touching the eval split
+#   rollout       tracer with TRAJGEN_CONFIG over that pool
+#   sft           merge the round's tracer jobs (every scaffold, repair passes) into one dataset
+#   train         trainer with SFT_CONFIG: real SFT, or the identity checkpoint when
+#                 training.fake_train is true (no GPU needed)
+#   closing-eval  evaluator with RSI_EVAL_CLOSING_PROFILE, pointed at the trained checkpoint
+#   report        weakness report NNN+1 from the closing eval, keyed to the round receipt
+#   close         two-part verdict into the curator's hypothesis ledger
+#   status        which stages of the round have left their artifacts
+#
+# Each stage is one existing command run with a block's own profile; the driver
+# only works out which command comes next and refuses a stage whose inputs are
+# not on disk yet. It never edits a profile or a config.
+#
+# Environment (profiles are block-relative unless absolute, as the blocks expect):
+#   RSI_ROUND=1                 EVAL_CONFIG  TRAJGEN_CONFIG  SFT_CONFIG
+#   RSI_EVAL_CLOSING_PROFILE    evaluator profile of the closing eval
+#   RSI_GATE_FLAGS              extra flags for the gate, e.g. "--supply-basis sft --allow-absolute-weakness"
+#   RSI_POOL_COUNT=40  RSI_EXCLUDE_LEVEL=repo  RSI_SFT_PER_TASK_CAP=2
+#   RSI_TRACER_JOBS             comma-separated main tracer job names (default: the tracer profile's prefix)
+#   RSI_AUDIT_NOTE              free-text caveat recorded on the ledger row before closing
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROUND="${RSI_ROUND:-1}"
+[[ "$ROUND" =~ ^[1-9][0-9]*$ ]] || { echo "rsi_round.sh: RSI_ROUND must be a positive integer (got '$ROUND')" >&2; exit 2; }
+STAGE="${1:?usage: rsi_round.sh <measure|target|pool|rollout|sft|train|closing-eval|report|close|status> [--dry-run]}"
+shift
+DRY=0
+[[ "${1:-}" != "--dry-run" ]] || DRY=1
+
+curator="$ROOT/blocks/curator"; tracer="$ROOT/blocks/tracer"; trainer="$ROOT/blocks/trainer"; evaluator="$ROOT/blocks/evaluator"
+pad="$(printf '%03d' "$ROUND")"
+weakness="$evaluator/artifacts/weakness/weakness_report.json"
+directives="$curator/artifacts/targeting/directives_round_$pad.yaml"
+ledger="$curator/artifacts/targeting/hypothesis_ledger.yaml"
+split="$evaluator/artifacts/eval_split/eval_task_ids.txt"
+pool="$curator/artifacts/targeting/pool_round_$pad"
+merged="$tracer/artifacts/sft_data/round_$pad"
+
+die() { echo "rsi_round.sh: $*" >&2; exit 1; }
+need() {  # need <file-or-dir> <what to do first>
+    [[ -e "$1" ]] || die "$2 is not at $1"
+}
+say() { echo "rsi_round.sh: $*"; }
+run() {  # run <block dir> <"A=B C=D" or empty> <command...>: there, with those variables set
+    local dir="$1" vars="${2:-}" assignments=()
+    shift 2
+    [[ -z "$vars" ]] || read -ra assignments <<<"$vars"
+    if [[ "$DRY" == "1" ]]; then
+        echo "DRY-RUN: (cd $dir) && ${vars:+$vars }$*"
+    else
+        (cd "$dir" && env ${assignments[@]+"${assignments[@]}"} "$@")
+    fi
+}
+
+# Where the trainer wrote this round's receipt: train.sh STEP 3 records the path
+# in its profile. The fallback is the run directory above the checkpoint —
+# never the checkpoint's own directory, which is what makes a round 'unknown'.
+trained() {  # trained <checkpoint|receipt>: echo one path of the trained round, or nothing
+    local checkpoint receipt
+    checkpoint="$(cfg "$sft_profile" "$trainer" runtime_info.output.checkpoint_path.value)"
+    [[ -n "$checkpoint" ]] || return 1
+    if [[ "$1" == "checkpoint" ]]; then echo "$checkpoint"; return 0; fi
+    receipt="$(cfg "$sft_profile" "$trainer" runtime_info.output.round_receipt.value)"
+    echo "${receipt:-$(dirname "$checkpoint")/round_receipt.json}"
+}
+
+# cfg <profile> <block> <dotted path>: the value of one leaf, empty when unset or null.
+cfg() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+path = Path(sys.argv[1])
+path = path if path.is_absolute() else Path(sys.argv[2]) / path
+try:
+    node = yaml.safe_load(path.read_text()) or {}
+except (OSError, yaml.YAMLError) as exc:
+    sys.exit(f"rsi_round.sh: cannot read profile {path}: {exc}")
+for part in sys.argv[3].split("."):
+    node = node.get(part) if isinstance(node, dict) else None
+print("" if node is None else node)
+PY
+}
+
+profile() {  # profile <block> <name>: absolute path of a block-relative profile
+    [[ -n "${2:-}" ]] || die "set $1 (the $3's profile) or pass it in the environment"
+    [[ "$2" = /* ]] && echo "$2" || echo "$4/$2"
+}
+
+jobs_of() {  # jobs_of <jobs-dir> <main job name>: the job and its repair passes, comma-separated
+    local main
+    main="$(basename "$2")"
+    (cd "$1" && ls -d "$main" "$main"-rpr* 2>/dev/null || ls -d "$main") | paste -sd, -
+}
+
+closing_jobs() {  # closing jobs that finished (a job-level result.json)
+    local prefix="$1" job
+    [[ -n "$prefix" ]] || die "the closing profile sets no harbor_job.job_name_prefix; set RSI_EVAL_CLOSING_JOBS"
+    for job in "$evaluator/artifacts/jobs/$prefix"-20*; do
+        [[ -f "$job/result.json" ]] && echo "$job"
+    done
+    return 0            # "none yet" is a finding for the caller, not a failure here
+}
+
+case "$STAGE" in
+  measure)
+    eval_profile="$(profile EVAL_CONFIG "${EVAL_CONFIG:-}" evaluator "$evaluator")"
+    [[ -f "$eval_profile" ]] || die "evaluator profile not found: $eval_profile"
+    run "$evaluator" "EVAL_CONFIG=$eval_profile" bash scripts/start.sh
+    ;;
+  target)
+    need "$weakness" "the weakness report (run the measure stage, or build_weakness_report.py)"
+    [[ -e "$directives" ]] && die "round $ROUND already has directives at $directives (the ledger is append-only)"
+    run "$curator" "" python3 scripts/apply_targeting.py --report "$weakness" --pool-root artifacts/swe_tasks ${RSI_GATE_FLAGS:-}
+    ;;
+  pool)
+    need "$directives" "the round's directives (run the target stage)"
+    need "$split" "the frozen eval split (evaluator scripts/freeze_eval_split.py)"
+    run "$curator" "" python3 scripts/select_stratified_tasks.py --plan "$directives" --exclude-ids "$split" \
+        --exclude-level "${RSI_EXCLUDE_LEVEL:-repo}" --count "${RSI_POOL_COUNT:-40}" --out "$pool"
+    ;;
+  rollout)
+    need "$pool/verifiable_tasks.txt" "the round's training pool (run the pool stage)"
+    tracer_profile="$(profile TRAJGEN_CONFIG "${TRAJGEN_CONFIG:-}" tracer "$tracer")"
+    [[ -f "$tracer_profile" ]] || die "tracer profile not found: $tracer_profile"
+    pointed="$(cfg "$tracer_profile" "$tracer" runtime_info.input.task_source.stratified_dataset_dir)"
+    [[ -n "$pointed" ]] || die "the tracer profile does not set task_source.stratified_dataset_dir"
+    [[ "$(cd "$tracer" && cd "$pointed" 2>/dev/null && pwd)" == "$(cd "$pool" && pwd)" ]] \
+        || die "the tracer profile rolls out on $pointed, not on this round's pool $pool"
+    run "$tracer" "TRAJGEN_CONFIG=$tracer_profile" bash scripts/start.sh
+    ;;
+  sft)
+    tracer_profile="$(profile TRAJGEN_CONFIG "${TRAJGEN_CONFIG:-}" tracer "$tracer")"
+    if [[ -n "${RSI_TRACER_JOBS:-}" ]]; then
+        mains="${RSI_TRACER_JOBS//,/ }"
+    else
+        prefix="$(cfg "$tracer_profile" "$tracer" runtime_info.input.harbor_job.job_name_prefix)"
+        [[ -n "$prefix" ]] || die "the tracer profile sets no harbor_job.job_name_prefix; set RSI_TRACER_JOBS"
+        mains="$(cd "$tracer/artifacts/jobs" && ls -d "$prefix"-20* | grep -v -- '-rpr' || true)"
+    fi
+    [[ -n "$mains" ]] || die "no tracer job of this round under $tracer/artifacts/jobs"
+    jobs=""
+    for main in $mains; do
+        [[ -f "$tracer/artifacts/sft_data/$main/lf.json" ]] || die "tracer job $main has no converted lf.json yet"
+        jobs="${jobs:+$jobs,}$(jobs_of "$tracer/artifacts/jobs" "$main")"
+    done
+    run "$tracer" "" python3 scripts/merge_sft_data.py --jobs "$jobs" --per-task-cap "${RSI_SFT_PER_TASK_CAP:-2}" --out-dir "$merged"
+    ;;
+  train)
+    need "$merged/lf.json" "the round's merged SFT dataset (run the sft stage)"
+    sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG:-}" trainer "$trainer")"
+    [[ -f "$sft_profile" ]] || die "trainer profile not found: $sft_profile"
+    [[ "$(cfg "$sft_profile" "$trainer" runtime_info.input.source.type)" == "local_lf" ]] \
+        || die "the trainer profile must take source.type local_lf for a loop round"
+    [[ "$(cd "$trainer" && cd "$(cfg "$sft_profile" "$trainer" runtime_info.input.source.lf_path)" 2>/dev/null && pwd)" == "$(cd "$merged" && pwd)" ]] \
+        || die "the trainer profile does not train on this round's dataset $merged"
+    if [[ "$(cfg "$sft_profile" "$trainer" runtime_info.input.training.fake_train)" == "true" ]]; then
+        say "training.fake_train is true: the checkpoint will be the base model, unchanged"
+    fi
+    run "$trainer" "SFT_CONFIG=$sft_profile LEGOFLOW_RSI_ROUND=$ROUND" bash scripts/start.sh
+    ;;
+  closing-eval)
+    sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG:-}" trainer "$trainer")"
+    checkpoint="$(trained checkpoint)" || die "the trainer has not written checkpoint_path back to $sft_profile (run the train stage)"
+    receipt="$(trained receipt)"
+    need "$receipt" "the round receipt of this training run"
+    closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
+    [[ -f "$closing" ]] || die "closing-eval profile not found: $closing"
+    [[ "$(cfg "$closing" "$evaluator" runtime_info.input.local_model_serving.from_trainer_checkpoint)" == "$checkpoint" ]] \
+        || die "set local_model_serving.from_trainer_checkpoint to $checkpoint in $closing"
+    run "$evaluator" "EVAL_CONFIG=$closing" bash scripts/start.sh
+    ;;
+  report)
+    sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG:-}" trainer "$trainer")"
+    checkpoint="$(trained checkpoint)" || die "the trainer has not written checkpoint_path back to $sft_profile (run the train stage)"
+    receipt="$(trained receipt)"
+    need "$receipt" "the round receipt of this training run"
+    closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
+    jobs="$(closing_jobs "$(cfg "$closing" "$evaluator" runtime_info.input.harbor_job.job_name_prefix)" | paste -sd' ' -)"
+    [[ -z "${RSI_EVAL_CLOSING_JOBS:-}" ]] || jobs="$RSI_EVAL_CLOSING_JOBS"
+    [[ -n "$jobs" ]] || die "no finished closing-eval job under $evaluator/artifacts/jobs"
+    # Job names given by hand resolve under the jobs directory.
+    paths=()
+    for job in $jobs; do
+        [[ -f "$job/result.json" ]] || job="$evaluator/artifacts/jobs/$(basename "$job")"
+        [[ -f "$job/result.json" ]] || die "closing-eval job has no result.json: $job"
+        paths+=("$job")
+    done
+    jobs="${paths[*]}"
+    dataset="$(cfg "${paths[0]}/config.yaml" "$evaluator" runtime_info.input.task_source.dataset_name)"
+    [[ -n "$dataset" ]] || die "could not read the closing eval's dataset name from $snapshot"
+    audit="$evaluator/artifacts/reserve/audit_slice.txt"
+    [[ -f "$audit" ]] || say "no audit slice at $audit; the report will cover every task"
+    run "$evaluator" "" python3 scripts/build_weakness_report.py --jobs $jobs --dataset "$dataset" \
+        --dataset-dir "${RSI_DATASET_DIR:-$evaluator/artifacts/datasets/legoflow-pool-antihack}" --audit-slice "$audit" \
+        --out "$weakness" --history-dir "$evaluator/artifacts/weakness/history" \
+        --response-matrix "$evaluator/artifacts/response_matrix.jsonl" --ledger "$evaluator/artifacts/loop/ledger.yaml" \
+        --receipt "$receipt" ${directives:+--prev-directives "$directives"}
+    ;;
+  close)
+    need "$ledger" "the hypothesis ledger (run the target stage)"
+    need "$weakness" "the closing weakness report (run the report stage)"
+    if [[ -n "${RSI_AUDIT_NOTE:-}" ]]; then
+        run "$curator" "" python3 scripts/apply_targeting.py --record-audit --round "$ROUND" --audit-outcome applied \
+            --audit-note "$RSI_AUDIT_NOTE"
+    fi
+    run "$curator" "" python3 scripts/apply_targeting.py --close-round --round "$ROUND" --new-report "$weakness"
+    ;;
+  status)
+    sft_profile=""
+    if [[ -n "${SFT_CONFIG:-}" ]]; then
+        sft_profile="$(cd "$trainer" && cd "$(dirname "$SFT_CONFIG")" 2>/dev/null && pwd)/$(basename "$SFT_CONFIG")"
+        [[ -f "$sft_profile" ]] || sft_profile=""
+    fi
+    verdict="$(python3 - "$ledger" "$ROUND" <<'PY'
+import sys
+from pathlib import Path
+try:
+    import yaml
+    rows = yaml.safe_load(Path(sys.argv[1]).read_text()) or []
+    row = next((r for r in rows if r.get("round") == int(sys.argv[2])), None)
+    print("closed" if row and row.get("verdict") else "open" if row else "")
+except (OSError, ImportError, ValueError, yaml.YAMLError):
+    print("")
+PY
+)"
+    state() { [[ -e "$1" ]] && echo "done" || echo "-"; }
+    printf '%-14s %s\n' "round:" "$ROUND"
+    printf '%-14s %s\n' "measure:" "$(python3 - "$evaluator/artifacts/weakness/history" <<'PY'
+import sys
+from pathlib import Path
+history = sorted(Path(sys.argv[1]).glob("weakness_report_*.json")) if Path(sys.argv[1]).is_dir() else []
+print(f"{len(history)} report(s)" if history else "-")
+PY
+)"
+    printf '%-14s %s\n' "target:" "$([[ -e "$directives" ]] && echo "done, ledger $verdict" || echo "-")"
+    printf '%-14s %s\n' "pool:" "$([[ -f "$pool/verifiable_tasks.txt" ]] && echo "$(wc -l < "$pool/verifiable_tasks.txt" | tr -d ' ') tasks" || echo "-")"
+    printf '%-14s %s\n' "sft:" "$([[ -f "$merged/lf.json" ]] && echo "$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$merged/lf.json") records" || echo "-")"
+    trained_note="-"
+    if [[ -n "$sft_profile" ]] && checkpoint="$(trained checkpoint)" && [[ -f "$(trained receipt)" ]]; then
+        trained_note="receipt for $checkpoint"
+    fi
+    printf '%-14s %s\n' "train:" "$trained_note"
+    ;;
+  *)
+    die "unknown stage '$STAGE' (measure|target|pool|rollout|sft|train|closing-eval|report|close|status)"
+    ;;
+esac

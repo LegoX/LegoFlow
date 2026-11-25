@@ -1249,3 +1249,20 @@ def test_later_round_keeps_its_learning_delta_basis(workspace):
     run_targeting(ws, "--min-tag-n", "20", "--allow-absolute-weakness")
     hypothesis = yaml.safe_load(ws["ledger"].read_text())[0]["hypothesis"]
     assert hypothesis["actuation_basis"] == "learning_delta"
+
+
+def test_verdict_records_each_tag_s_sample_size_on_both_sides(workspace, tmp_path):
+    ws = workspace
+    run_targeting(ws, "--min-tag-n", "20")
+    opening = yaml.safe_load(ws["ledger"].read_text())[0]
+    # A closing report over a different, smaller task set: the verdict must show that.
+    tags = [dict(tag, delta_vs_prev=0.0) for tag in DEFAULT_TAGS]
+    tags[0]["n"] = 4                                   # language:go, now on four trials
+    closing = ws["root"] / "closing_report.json"
+    make_report(closing, tags, generated_at="2026-11-20T00:00:00Z")
+    result = run_targeting(ws, "--min-tag-n", "20", "--close-round", "--round", "1", "--new-report", str(closing))
+    assert result.returncode == 0, result.stdout + result.stderr
+    verdict = yaml.safe_load(ws["ledger"].read_text())[0]["verdict"]
+    go = verdict["intended_effect"]["tags"]["language:go"]
+    assert go["n_baseline"] == 40 and go["n_closing"] == 4
+    assert opening["verdict"] is None

@@ -1375,24 +1375,29 @@ def close_round(args: argparse.Namespace) -> int:
     for _report in (baseline_report, new_report):
         for key, n in tag_n_map(_report).items():
             n_map[key] = max(n_map.get(key, 0), n)
+    # Per-report sample sizes travel with every tag result: a delta on a
+    # handful of trials, or over two different task sets, is not evidence.
+    n_base_map = tag_n_map(baseline_report)
+    n_new_map = tag_n_map(new_report)
     tag_results: dict[str, Any] = {}
     moved_count = 0
     for key in measured:
         base_rate = tag_pass_rate(baseline_report, key)
         new_rate = tag_pass_rate(new_report, key)
+        sizes = {"n_baseline": n_base_map.get(key), "n_closing": n_new_map.get(key)}
         deadband = multiplier * max(sd_map_base.get(key, 0.0), sd_map_new.get(key, 0.0),
                                     sd_base, sd_new, hist_sd.get(key, 0.0), hist_global,
                                     1.0 / max(n_map.get(key, 1), 1))
         if base_rate is None or new_rate is None:
             tag_results[key] = {"baseline": base_rate, "current": new_rate, "delta": None,
-                                "deadband": round(deadband, 6), "moved_expected": False}
+                                "deadband": round(deadband, 6), "moved_expected": False, **sizes}
             continue
         delta = new_rate - base_rate
         moved = delta >= deadband
         moved_count += int(moved)
         tag_results[key] = {"baseline": round(base_rate, 6), "current": round(new_rate, 6),
                             "delta": round(delta, 6), "deadband": round(deadband, 6),
-                            "moved_expected": moved}
+                            "moved_expected": moved, **sizes}
     fraction = (moved_count / len(measured)) if measured else None
 
     verdict: dict[str, Any] = {

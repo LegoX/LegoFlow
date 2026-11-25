@@ -1,0 +1,235 @@
+"""scripts/rsi_round.sh: one loop round as ordered, pre-checked stages.
+
+The driver's own job is order, preconditions and the exact command per stage, so
+the block scripts stand-ins that record how they were called; only the SFT
+merge runs the real script.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+BLOCKS = ("curator", "tracer", "trainer", "evaluator")
+
+START_STUB = """#!/usr/bin/env bash
+echo "$(basename "$PWD") start.sh $(env | grep -E '^(EVAL_CONFIG|TRAJGEN_CONFIG|SFT_CONFIG|LEGOFLOW_RSI_ROUND)=' | sort | tr '\\n' ' ')args=$*" >> "$RECORD"
+"""
+PY_STUB = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+with open(os.environ["RECORD"], "a") as fh:
+    fh.write("python " + str(Path(__file__).resolve().parents[1].name) + " " + Path(sys.argv[0]).name + " " + " ".join(sys.argv[1:]) + "\\n")
+"""
+
+
+def write(path: Path, text: str, executable: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    if executable:
+        path.chmod(0o755)
+
+
+@pytest.fixture
+def tree(tmp_path):
+    """A repo skeleton: the real driver, recording stand-ins, one real merge script."""
+    write(tmp_path / "scripts" / "rsi_round.sh", (REPO / "scripts" / "rsi_round.sh").read_text(), executable=True)
+    for block in BLOCKS:
+        write(tmp_path / "blocks" / block / "scripts" / "start.sh", START_STUB, executable=True)
+    for block, name in (("curator", "apply_targeting.py"), ("curator", "select_stratified_tasks.py"),
+                        ("evaluator", "build_weakness_report.py")):
+        write(tmp_path / "blocks" / block / "scripts" / name, PY_STUB, executable=True)
+    shutil.copy2(REPO / "blocks" / "tracer" / "scripts" / "merge_sft_data.py", tmp_path / "blocks" / "tracer" / "scripts" / "merge_sft_data.py")
+    shutil.copytree(REPO / "blocks" / "tracer" / "dashboard", tmp_path / "blocks" / "tracer" / "dashboard",
+                    ignore=shutil.ignore_patterns("__pycache__", ".cache", "site"))
+    record = tmp_path / "record.txt"
+    record.write_text("")
+    profile(tmp_path, "tracer", "tr", {"harbor_job": {"job_name_prefix": "tr"}})      # exists, but no job has run
+
+    def run(stage: str, *args: str, **env: str) -> subprocess.CompletedProcess:
+        full = {key: value for key, value in os.environ.items() if not key.endswith("_CONFIG")}
+        full.update({"RECORD": str(record), "RSI_EVAL_CLOSING_PROFILE": "", **{k: v for k, v in env.items() if v is not None}})
+        return subprocess.run(["bash", str(tmp_path / "scripts" / "rsi_round.sh"), stage, *args], env=full, capture_output=True, text=True)
+
+    return tmp_path, run, record.read_text
+
+
+def profile(tmp_path: Path, block: str, name: str, inputs: dict, outputs: dict | None = None) -> str:
+    write(tmp_path / "blocks" / block / "artifacts" / "profiles" / f"{name}.yaml",
+          yaml.safe_dump({"runtime_info": {"input": inputs, "output": outputs or {}}}))
+    return f"artifacts/profiles/{name}.yaml"
+
+
+def tracer_jobs(tmp_path: Path) -> None:
+    sft = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data"
+    jobs = tmp_path / "blocks" / "tracer" / "artifacts" / "jobs"
+    for job, record_id in (("tr-20260101000000", "owner__repo-1"), ("tr-20260101000000-rpr1", "owner__repo-2")):
+        (jobs / job).mkdir(parents=True)
+        write(sft / job / "lf.json", json.dumps([{"messages": [], "_instance_id": record_id}]))
+
+
+def trained(tmp_path: Path) -> str:
+    """A trainer profile whose round has already been (identity) trained."""
+    # as train.sh lays it out: the receipt in the run directory, the checkpoint below it
+    run_dir = tmp_path / "blocks" / "trainer" / "artifacts" / "model" / "r1"
+    checkpoint = run_dir / "checkpoint-identity"
+    write(run_dir / "round_receipt.json", json.dumps({"training": "identity", "instances": []}))
+    value = str(checkpoint)
+    trainer = profile(tmp_path, "trainer", "round001",
+                      {"source": {"type": "local_lf", "lf_path": "../tracer/artifacts/sft_data/round_001"},
+                       "training": {"fake_train": True}},
+                      {"checkpoint_path": {"value": value}})
+    return trainer
+
+
+def calls(record) -> list[str]:
+    return [line for line in record().splitlines() if line]
+
+
+def test_status_on_an_empty_round(tree):
+    _, run, record = tree
+    proc = run("status")
+    assert proc.returncode == 0, proc.stderr
+    assert [line.split()[1] for line in proc.stdout.splitlines()] == ["1", "-", "-", "-", "-", "-"] and calls(record) == []
+
+
+def test_each_stage_waits_for_the_one_before(tree):
+    _, run, record = tree
+    for stage, missing in (("target", "weakness report"), ("pool", "directives"), ("sft", "no tracer job"),
+                           ("train", "merged SFT dataset"), ("closing-eval", "set SFT_CONFIG"),
+                           ("report", "set SFT_CONFIG"), ("close", "hypothesis ledger")):
+        proc = run(stage, TRAJGEN_CONFIG="artifacts/profiles/tr.yaml")
+        assert proc.returncode == 1 and missing in proc.stderr, (stage, proc.stderr)
+    assert calls(record) == []            # nothing ran
+
+
+def test_dry_run_prints_the_command_and_runs_nothing(tree):
+    _, run, record = tree
+    write(tree[0] / "blocks" / "evaluator" / "artifacts" / "weakness" / "weakness_report.json", "{}")
+    proc = run("target", "--dry-run", RSI_GATE_FLAGS="--supply-basis sft --allow-absolute-weakness")
+    assert proc.returncode == 0, proc.stderr
+    assert "DRY-RUN: (cd" in proc.stdout and "apply_targeting.py --report" in proc.stdout and "--supply-basis sft --allow-absolute-weakness" in proc.stdout
+    assert calls(record) == []
+
+
+def test_target_then_pool(tree):
+    tmp_path, run, record = tree
+    write(tmp_path / "blocks" / "evaluator" / "artifacts" / "weakness" / "weakness_report.json", "{}")
+    run("target", RSI_GATE_FLAGS="--allow-absolute-weakness")
+    assert calls(record) == ["python curator apply_targeting.py --report " + str(tmp_path / "blocks/evaluator/artifacts/weakness/weakness_report.json")
+                             + " --pool-root artifacts/swe_tasks --allow-absolute-weakness"]
+    # a second target for the same round is refused once the directives exist
+    directives = tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "directives_round_001.yaml"
+    write(directives, "round: 1\ntarget_tags: [language:go]\n")
+    again = run("target")
+    assert again.returncode == 1 and "already has directives" in again.stderr
+    # the pool needs the frozen split
+    split = tmp_path / "blocks" / "evaluator" / "artifacts" / "eval_split" / "eval_task_ids.txt"
+    assert "frozen eval split" in run("pool").stderr
+    write(split, "owner__repo-9\n")
+    run("pool", RSI_POOL_COUNT="12")
+    assert calls(record)[-1].endswith(f"select_stratified_tasks.py --plan {directives} --exclude-ids {split} --exclude-level repo --count 12 "
+                                      f"--out {tmp_path}/blocks/curator/artifacts/targeting/pool_round_001")
+
+
+def test_rollout_must_target_this_rounds_pool(tree):
+    tmp_path, run, record = tree
+    pool = tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "pool_round_001"
+    elsewhere = profile(tmp_path, "tracer", "elsewhere", {"task_source": {"stratified_dataset_dir": "../curator/artifacts/stratified_swe_tasks"}})
+    write(pool / "verifiable_tasks.txt", "owner__repo-1\n")
+    proc = run("rollout", TRAJGEN_CONFIG=elsewhere)
+    assert proc.returncode == 1 and "not on this round's pool" in proc.stderr and calls(record) == []
+    right = profile(tmp_path, "tracer", "onpool", {"task_source": {"stratified_dataset_dir": "../curator/artifacts/targeting/pool_round_001"}})
+    run("rollout", TRAJGEN_CONFIG=right)
+    assert calls(record) == [f"tracer start.sh TRAJGEN_CONFIG={tmp_path}/blocks/tracer/{right} args="]
+
+
+def test_sft_merges_every_scaffold_and_repair_pass(tree):
+    tmp_path, run, record = tree
+    tracer_jobs(tmp_path)
+    tr = profile(tmp_path, "tracer", "tr", {"harbor_job": {"job_name_prefix": "tr"}})
+    proc = run("sft", TRAJGEN_CONFIG=tr, RSI_SFT_PER_TASK_CAP="1")
+    assert proc.returncode == 0, proc.stderr
+    merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json"
+    assert sorted(record_["_instance_id"] for record_ in json.loads(merged.read_text())) == ["owner__repo-1", "owner__repo-2"]
+    merged_jobs = json.loads((merged.parent / "merge_manifest.json").read_text())["jobs"]
+    assert sorted(merged_jobs) == ["tr-20260101000000", "tr-20260101000000-rpr1"]
+    # RSI_TRACER_JOBS names the jobs when the profile has no prefix
+    (tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001").rename(tmp_path / "moved")
+    run("sft", TRAJGEN_CONFIG=profile(tmp_path, "tracer", "noprefix", {}), RSI_TRACER_JOBS="tr-20260101000000")
+    assert merged.is_file()
+
+
+def test_train_takes_only_this_rounds_dataset(tree):
+    tmp_path, run, record = tree
+    merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json"
+    write(merged, json.dumps([{"messages": [], "_instance_id": "owner__repo-1"}]))
+    wrong = profile(tmp_path, "trainer", "other", {"source": {"type": "local_lf", "lf_path": "../tracer/artifacts/sft_data/round_002"}})
+    assert "does not train on this round's dataset" in run("train", SFT_CONFIG=wrong).stderr
+    hub = profile(tmp_path, "trainer", "hub", {"source": {"type": "hf_lf"}})
+    assert "source.type local_lf" in run("train", SFT_CONFIG=hub).stderr
+    run("train", SFT_CONFIG=trained(tmp_path))
+    assert calls(record) == [f"trainer start.sh LEGOFLOW_RSI_ROUND=1 SFT_CONFIG={tmp_path}/blocks/trainer/artifacts/profiles/round001.yaml args="]
+
+
+def test_closing_eval_and_report_follow_the_trained_checkpoint(tree):
+    tmp_path, run, record = tree
+    trainer = trained(tmp_path)
+    checkpoint = tmp_path / "blocks" / "trainer" / "artifacts" / "model" / "r1" / "checkpoint-identity"
+    stale = profile(tmp_path, "evaluator", "stale", {"local_model_serving": {"from_trainer_checkpoint": "/old/checkpoint"}})
+    assert "from_trainer_checkpoint" in run("closing-eval", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=stale).stderr
+    closing = profile(tmp_path, "evaluator", "closing", {"local_model_serving": {"from_trainer_checkpoint": str(checkpoint)},
+                                                         "harbor_job": {"job_name_prefix": "closing"}})
+    run("closing-eval", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing)
+    assert calls(record) == [f"evaluator start.sh EVAL_CONFIG={tmp_path}/blocks/evaluator/{closing} SFT_CONFIG=artifacts/profiles/round001.yaml args="]
+
+    # the report reads the finished closing jobs and keys the measurement to the receipt
+    assert "no finished closing-eval job" in run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing).stderr
+    jobs = tmp_path / "blocks" / "evaluator" / "artifacts" / "jobs"
+    for job in ("closing-20260101000000", "closing-20260101000000-rpr1", "closing-20260101000001"):
+        (jobs / job).mkdir(parents=True)
+        write(jobs / job / "config.yaml", yaml.safe_dump({"runtime_info": {"input": {"task_source": {"dataset_name": "legoflow-core60"}}}}))
+    write(jobs / "closing-20260101000000" / "result.json", "{}")
+    write(jobs / "closing-20260101000000-rpr1" / "result.json", "{}")
+    write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "directives_round_001.yaml", "round: 1\n")
+    proc = run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing)
+    assert proc.returncode == 0, proc.stderr
+    call = calls(record)[-1]
+    assert f"--jobs {jobs}/closing-20260101000000 {jobs}/closing-20260101000000-rpr1 --dataset legoflow-core60" in call
+    assert f"--receipt {checkpoint.parent}/round_receipt.json" in call and "--prev-directives" in call and "20260101000001" not in call
+    # job names given by hand resolve under the jobs directory; an unfinished one is refused
+    run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing, RSI_EVAL_CLOSING_JOBS="closing-20260101000000")
+    assert f"--jobs {jobs}/closing-20260101000000 --dataset" in calls(record)[-1]
+    unfinished = run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing, RSI_EVAL_CLOSING_JOBS="closing-20260101000001")
+    assert unfinished.returncode == 1 and "has no result.json" in unfinished.stderr
+
+
+def test_close_records_the_audit_note_then_the_verdict(tree):
+    tmp_path, run, record = tree
+    write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "hypothesis_ledger.yaml", "- round: 1\n")
+    write(tmp_path / "blocks" / "evaluator" / "artifacts" / "weakness" / "weakness_report.json", "{}")
+    run("close", RSI_AUDIT_NOTE="closing eval covers 60 of 500 tasks")
+    assert len(calls(record)) == 2
+    assert "--record-audit --round 1 --audit-outcome applied --audit-note closing eval covers 60 of 500 tasks" in calls(record)[0]
+    assert calls(record)[1].endswith(f"--close-round --round 1 --new-report {tmp_path}/blocks/evaluator/artifacts/weakness/weakness_report.json")
+
+
+def test_status_reads_what_the_round_left(tree):
+    tmp_path, run, record = tree
+    write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "directives_round_001.yaml", "round: 1\n")
+    write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "hypothesis_ledger.yaml",
+          yaml.safe_dump([{"round": 1, "verdict": None}]))
+    write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "pool_round_001" / "verifiable_tasks.txt", "a\nb\nc\n")
+    write(tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json", json.dumps([{}, {}, {}, {}]))
+    proc = run("status", SFT_CONFIG=trained(tmp_path))
+    lines = proc.stdout.splitlines()
+    assert "target:" in lines[2] and lines[2].endswith("done, ledger open")
+    assert lines[3].endswith("3 tasks") and lines[4].endswith("4 records") and "receipt for" in lines[5]

@@ -93,6 +93,9 @@ runtime_info:
       agent_timeout_multiplier: null      # null = follow timeout_multiplier; a number stretches only the agent's
                                           # execution timeout (e.g. 50 = 30,000 s on a slow gateway), not build/verifier waits
       max_concurrent: null                # optional operator cap on n_concurrent (host container limit)
+      platform: null                      # image platform for every environment of the job, e.g. linux/amd64 on an
+                                        # arm64 host for tasks whose images only build for amd64 (then use an
+                                        # amd64 agent runtime image, not a host path)
       repair_passes: 0                    # >0 = after the run, re-run tasks whose every trial died of infrastructure
                                         # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
       samples_per_task: 1              # >=2 = best-of-n campaign: that many sequential sample jobs re-run every

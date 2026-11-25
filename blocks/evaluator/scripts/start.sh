@@ -322,6 +322,13 @@ TEMPERATURE="$(cfg runtime_info.input.agent.temperature)"
 # hours per trial, but build/verifier waits should not grow with it).
 AGENT_TIMEOUT_MULTIPLIER="$(cfg runtime_info.input.harbor_job.agent_timeout_multiplier)"
 MAX_CONCURRENT="$(cfg runtime_info.input.harbor_job.max_concurrent)"
+# Optional image platform for every environment of this job (e.g. linux/amd64
+# on an arm64 host, under emulation). Some task images only build for amd64;
+# the agent runtime must then be amd64 too (an image mount, not a host path).
+JOB_PLATFORM="$(cfg runtime_info.input.harbor_job.platform)"
+if [[ -n "$JOB_PLATFORM" ]]; then
+  export DOCKER_DEFAULT_PLATFORM="$JOB_PLATFORM"
+fi
 # Optional operator cap: a host can only run so many task containers at once.
 CAPACITY_ARGS=()
 [[ "$PRINT_COMMAND_ONLY" == "1" ]] || CAPACITY_ARGS=(--prune)
