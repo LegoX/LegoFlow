@@ -123,7 +123,9 @@ def load_job(job: str, job_dir: Path) -> list[dict[str, Any]]:
             die(f"job '{job}' record #{index} is not a JSON object")
         meta = row.get("meta_info")
         if not isinstance(meta, dict):
-            die(f"job '{job}' record #{index} has no meta_info mapping")
+            # The LF writer keeps `_instance_id` / `_score` / ... at the top of
+            # the row; give it the envelope the ranking and stats read.
+            meta = row["meta_info"] = {"unique_info": {k: v for k, v in row.items() if k.startswith("_")}}
         unique = meta.get("unique_info")
         if not isinstance(unique, dict):
             die(f"job '{job}' record #{index} has no meta_info.unique_info mapping")

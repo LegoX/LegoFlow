@@ -54,9 +54,18 @@ def fail(message: str) -> None:
 
 
 def unique_info(record: Any) -> dict[str, Any]:
-    meta = record.get("meta_info") if isinstance(record, dict) else None
+    """A record's per-trajectory metadata, in either shape the converter writes.
+
+    The LF writer puts `_instance_id` / `_score` / ... at the top of the row; the
+    IM envelope nests them under `meta_info.unique_info`. Reading only the
+    nested shape ranked every real LF record as score 0.
+    """
+    if not isinstance(record, dict):
+        return {}
+    meta = record.get("meta_info")
     info = meta.get("unique_info") if isinstance(meta, dict) else None
-    return info if isinstance(info, dict) else {}
+    top_level = {key: value for key, value in record.items() if key.startswith("_")}
+    return {**top_level, **(info if isinstance(info, dict) else {})}
 
 
 def instance_id_of(record: Any, where: str) -> str:
