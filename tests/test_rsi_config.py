@@ -88,7 +88,17 @@ def test_rsi_contract_leaves_and_mirrors():
         "min_tag_n": 20,
         "noise_gate_multiplier": 2.0,
         "supply_satisfaction_threshold": 40,
+        # What counts as "supplied" (pool tasks, or only what a round trained
+        # on), and whether a first round may act on weakness alone.
+        "supply_basis": "pool",
+        "receipt_path": "",
+        "allow_absolute_weakness": False,
     }
+    selection = curator["runtime_info"]["input"]["selection"]
+    assert {key: selection[key] for key in ("exclude_eval_split", "use_frontier", "eval_split_path",
+                                            "frontier_path", "exclude_level", "target_boost")} == {
+        "exclude_eval_split": False, "use_frontier": False, "eval_split_path": "", "frontier_path": "",
+        "exclude_level": "task", "target_boost": 1.0}
     assert curator["runtime_info"]["input"]["decontam"] == {
         "enabled": False,
         "benchmark_index": BENCHMARK_INDEX,
@@ -105,6 +115,24 @@ def test_rsi_contract_leaves_and_mirrors():
     assert curator_from["decontam.benchmark_index"] == {
         "from": "evaluator.output.benchmark_identity_index",
         "when": {"decontam.enabled": True},
+        "required": False,
+    }
+    # Three more edges into the curator, each telling it something it cannot
+    # see itself: which tasks are off-limits for training, which ones Tracer's
+    # rollouts showed to be learnable, and which tags have SFT data at all.
+    assert curator_from["selection.eval_split_path"] == {
+        "from": "evaluator.output.eval_split",
+        "when": {"selection.exclude_eval_split": True},
+        "required": False,
+    }
+    assert curator_from["selection.frontier_path"] == {
+        "from": "tracer.output.frontier_bands",
+        "when": {"selection.use_frontier": True},
+        "required": False,
+    }
+    assert curator_from["targeting.receipt_path"] == {
+        "from": "trainer.output.round_receipt",
+        "when": {"targeting.supply_basis": "sft"},
         "required": False,
     }
 
@@ -131,6 +159,23 @@ def test_rsi_contract_leaves_and_mirrors():
         "when": {"curator.input.decontam.enabled": True},
     }
 
+    assert ev_to["eval_split"] == {
+        "to": "curator.input.selection.eval_split_path",
+        "when": {"curator.input.selection.exclude_eval_split": True},
+    }
+    assert ev_output["eval_split"]["path"] == "artifacts/eval_split"
+    tracer = load_block("tracer")
+    assert tracer["meta_info"]["dependencies"]["to"]["frontier_bands"] == {
+        "to": "curator.input.selection.frontier_path",
+        "when": {"curator.input.selection.use_frontier": True},
+    }
+    assert tracer["runtime_info"]["output"]["frontier_bands"]["path"] == "artifacts/pool_feedback"
+    assert trainer["meta_info"]["dependencies"]["to"]["round_receipt"] == {
+        "to": "curator.input.targeting.receipt_path",
+        "when": {"curator.input.targeting.supply_basis": "sft"},
+    }
+    assert trainer["runtime_info"]["output"]["round_receipt"]["value"] is None
+
     # EDGE 3: unconditional but optional until train.sh writes the value back.
     assert evaluator["meta_info"]["dependencies"]["from"][
         "local_model_serving.from_trainer_checkpoint"
@@ -152,6 +197,14 @@ def test_default_tree_validates_with_feedback_edges_inactive():
     assert "curator: dependencies.from.decontam.benchmark_index inactive" in result.stdout
     assert "evaluator: dependencies.to.weakness_report inactive" in result.stdout
     assert "evaluator: dependencies.to.benchmark_identity_index inactive" in result.stdout
+    # ...and so do the eval-split, frontier-band and round-receipt edges.
+    for leaf in ("selection.eval_split_path", "selection.frontier_path", "targeting.receipt_path"):
+        assert f"curator: dependencies.from.{leaf} inactive" in result.stdout
+    assert "evaluator: dependencies.to.eval_split inactive" in result.stdout
+    assert "tracer: dependencies.to.frontier_bands inactive" in result.stdout
+    assert "trainer: dependencies.to.round_receipt inactive" in result.stdout
+    for producer, output in (("evaluator", "eval_split"), ("tracer", "frontier_bands"), ("trainer", "round_receipt")):
+        assert f"output:orphan {producer}: runtime_info.output.{output} " not in result.stdout
 
     # EDGE 3 is declared both ways: resolved as optional-unwritten (WARN), not FAIL.
     assert ("[WARN] dep:unresolved evaluator: dependencies.from."
@@ -239,3 +292,43 @@ def test_serve_script_prefers_trainer_checkpoint():
         "model_path: the trainer checkpoint writeback outranks the live "
         "external knob whenever it is non-empty"
     )
+
+
+@pytest.mark.parametrize(
+    ("flip_leaf", "flip_value", "producer", "out_key", "in_leaf", "producer_path"),
+    [
+        pytest.param("curator.runtime_info.input.selection.exclude_eval_split", True,
+                     "evaluator", "eval_split", "selection.eval_split_path", "artifacts/eval_split",
+                     id="eval_split"),
+        pytest.param("curator.runtime_info.input.selection.use_frontier", True,
+                     "tracer", "frontier_bands", "selection.frontier_path", "artifacts/pool_feedback",
+                     id="frontier_bands"),
+    ],
+)
+def test_enabling_a_new_edge_resolves_its_mirrored_pair(tree, flip_leaf, flip_value, producer, out_key, in_leaf, producer_path):
+    flip(tree, flip_leaf, flip_value)
+    result = run_validator("--root", tree)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (f"[OK] dep:resolved curator: dependencies.from.{in_leaf} "
+            f"-> {producer}.output.{out_key} = {producer_path}") in result.stdout
+    assert f"dep:link-mismatch" not in result.stdout and f"dep:path-mismatch" not in result.stdout
+    # the other new edges stay inactive
+    for leaf in ("selection.eval_split_path", "selection.frontier_path", "targeting.receipt_path"):
+        if leaf != in_leaf:
+            assert f"curator: dependencies.from.{leaf} inactive" in result.stdout
+
+
+def test_trained_supply_basis_activates_the_receipt_edge_once_a_receipt_exists(tree):
+    flip(tree, "curator.runtime_info.input.targeting.supply_basis", "sft")
+    unwritten = run_validator("--root", tree)
+    assert unwritten.returncode == 0, unwritten.stdout + unwritten.stderr
+    # no round has trained yet: optional and unresolved is a warning, never a failure
+    assert ("[WARN] dep:unresolved curator: dependencies.from.targeting.receipt_path") in unwritten.stdout
+
+    flip(tree, "trainer.runtime_info.output.round_receipt.value", "/tmp/round_receipt.json")
+    written = run_validator("--root", tree)
+    assert written.returncode == 0, written.stdout + written.stderr
+    assert ("[OK] dep:resolved curator: dependencies.from.targeting.receipt_path "
+            "-> trainer.output.round_receipt = /tmp/round_receipt.json") in written.stdout
+    assert ("curator.input.targeting.receipt_path (active: when "
+            "{'curator.input.targeting.supply_basis': 'sft'} matches)") in written.stdout

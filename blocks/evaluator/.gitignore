@@ -25,6 +25,9 @@ artifacts/reserve/*
 # build_weakness_report.py, never regenerated — losing it loses the
 # longitudinal (checkpoint x task) IRT history.
 !artifacts/response_matrix.jsonl
+# Frozen evaluation split (scripts/freeze_eval_split.py): once a round has been
+# measured on it, it must never change, and every training pool must exclude it.
+!artifacts/eval_split/
 
 # Local Claude Code settings (not shared).
 .claude/settings.local.json

@@ -30,7 +30,14 @@ Gate order (a tag must clear every step to become a target):
                           own noise_floor, so a zero-SD / k=1 report can never
                           clear every nonzero delta by default)
                          no delta at all (round 1)            -> no_baseline
+                         (opt-in: --allow-absolute-weakness lets a first
+                          round act on weakness alone, recorded as
+                          actuation_basis absolute_weakness)
   6. weakness            pass_rate below the report-wide mean -> not_weak
+
+The supply check counts pool tasks by default. With --supply-basis sft it counts
+only tasks the trainer's round receipt lists as trained on, so "supplied" means
+"there is SFT data for it" — a tag can hold hundreds of pool tasks and none.
 
 Survivors are ranked by learning_progress (I29 — a ranking feature, never a
 controller on its own), the mining budget is distributed across languages as
@@ -388,6 +395,67 @@ def pool_supply(pool_root: Path) -> dict[str, Any]:
     }
 
 
+def trained_supply(pool_root: Path, receipt_path: Path | None) -> dict[str, Any]:
+    """Pool supply with the per-tag counts restricted to tasks that were trained on.
+
+    A tag can hold hundreds of pool tasks and still have zero SFT records — the
+    pool check then calls it "already supplied" although no training data exists
+    for it. This reads the trainer's round receipt (its `instances` list) and
+    recounts tags over those tasks only. The vocabulary and repo exposure stay
+    pool-wide: targets must be minable, and exposure is a property of the pool.
+    """
+    receipt: dict[str, Any] = {}
+    if receipt_path is None:
+        # A first round has nothing trained yet: every tag's SFT supply is zero.
+        instances: list[Any] = []
+    else:
+        try:
+            with receipt_path.open(encoding="utf-8") as fh:
+                receipt = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            die(f"cannot read round receipt {receipt_path}: {exc}")
+        instances = receipt.get("instances") if isinstance(receipt, dict) else None
+        if not isinstance(instances, list):
+            die(f"round receipt {receipt_path} carries no `instances` list (written by "
+                f"round_receipt.py); supply basis 'sft' needs it")
+    supply = pool_supply(pool_root)
+    trained = {str(task) for task in instances}
+    dims = task_toml.collect_task_dim(pool_root)
+    # pool_supply does not expose the manifest; read it the same authoritative way.
+    matched = sorted(trained & task_toml.read_verified_ids(pool_root) & set(dims))
+    tag_counts: dict[str, int] = {}
+    tag_lang_counts: dict[tuple[str, str], int] = {}
+    lang_counts: dict[str, int] = {}
+    for task_id in matched:
+        dim = dims[task_id]
+        language = canonical_language(str(dim.get("language") or "unknown"))
+        keys = [
+            ("language", language),
+            ("area", str(dim.get("area") or "").strip().lower() or None),
+            ("topic", str(dim.get("topic") or "").strip().lower() or None),
+            ("bug_class", str(dim.get("bug_class") or "").strip().lower() or None),
+            ("difficulty_tier", difficulty_bin(dim)),
+        ]
+        for dimension, value in keys:
+            if not value or value == "unknown":
+                continue
+            key = f"{dimension}:{value}"
+            tag_counts[key] = tag_counts.get(key, 0) + 1
+            tag_lang_counts[(key, language)] = tag_lang_counts.get((key, language), 0) + 1
+        lang_counts[language] = lang_counts.get(language, 0) + 1
+    supply.update({
+        "tag_counts": tag_counts,
+        "tag_lang_counts": tag_lang_counts,
+        "lang_counts": lang_counts,
+        "tagged_tasks": len(matched),
+        "basis": "sft",
+        "receipt": str(receipt_path) if receipt_path is not None else None,
+        "receipt_round": receipt.get("round") if isinstance(receipt, dict) else None,
+        "trained_instances": len(instances),
+    })
+    return supply
+
+
 def canonicalize_key(key: str, vocabulary: dict[str, set[str]]) -> tuple[str, str] | None:
     """'language:Python' / 'language:py' -> ('language', 'py'); bare values are
     matched against the pool vocabulary, else rejected as unknown."""
@@ -558,10 +626,14 @@ def evaluate_candidates(report: dict[str, Any], supply: dict[str, Any],
             blocked.append({"key": raw_key, "reason": "already_supplied", "supply": supply_n,
                             "threshold": args.supply_satisfaction_threshold})
             continue
-        if delta is None:
+        if delta is None and not args.allow_absolute_weakness:
             blocked.append({"key": raw_key, "reason": "no_baseline", "supply": supply_n})
             continue
-        if abs(float(delta)) < threshold:
+        if delta is None:
+            # First round: there is no earlier report to differ from. Act on how
+            # weak the tag is now (still n-gated, supply-gated and weak-gated).
+            delta = 0.0
+        elif abs(float(delta)) < threshold:
             blocked.append({"key": raw_key, "reason": "below_noise_gate", "delta": float(delta),
                             "threshold": threshold, "supply": supply_n})
             continue
@@ -582,10 +654,14 @@ def evaluate_candidates(report: dict[str, Any], supply: dict[str, Any],
             "sd": sd,
             "noise_threshold": threshold,
             "supply": supply_n,
+            "basis": "learning_delta" if tag.get("delta_vs_prev") is not None else "absolute_weakness",
         })
 
-    # Rank by learning progress (I29), ties by |delta| then key — fully deterministic.
-    candidates.sort(key=lambda c: (-c["learning_progress"], -abs(c["delta_vs_prev"]), c["key"]))
+    # Rank by learning progress (I29), ties by |delta|, then weakest first, then
+    # key — fully deterministic. Without a baseline every delta is 0, so the
+    # ranking is by weakness.
+    candidates.sort(key=lambda c: (-c["learning_progress"], -abs(c["delta_vs_prev"]),
+                                   c["pass_rate"] if c["pass_rate"] is not None else 1.0, c["key"]))
     return candidates, blocked
 
 
@@ -796,16 +872,22 @@ def plan_directives(report: dict[str, Any], report_path: Path, supply: dict[str,
     directives = {
         "round": round_no,
         "source_report_sha256": sha256_file(report_path),
+        # What to prefer, as tag keys — the pool selector (select_stratified_tasks.py
+        # --plan) reads these; the quotas below steer mining of new tasks.
+        "target_tags": targets,
         "language_quotas": quotas,
         "filter_overrides": filter_overrides,
         "skip_pr_files": [DEFAULT_SKIP_FILE],
         "holdout_tags": holdouts,
         "placebo": False,
     }
+    bases = sorted({c["basis"] for c in candidates})
     hypothesis = {
         "round": round_no,
         "target_tags": targets,
         "expected_direction": "increase",
+        "actuation_basis": bases[0] if len(bases) == 1 else "mixed",
+        "supply_basis": supply.get("basis", "pool"),
         "supply_counts": {c["key"]: c["supply"] for c in candidates},
         "noise_floor": {
             "multiplier": args.noise_gate_multiplier,
@@ -912,7 +994,14 @@ def run_targeting(args: argparse.Namespace) -> int:
     pool_root = Path(args.pool_root)
     if not pool_root.is_dir():
         die(f"pool root not found: {pool_root}")
-    supply = pool_supply(pool_root)
+    if getattr(args, "supply_basis", "pool") == "sft":
+        receipt = Path(args.receipt) if args.receipt else None
+        if receipt is not None and not receipt.is_file():
+            die(f"the trainer's round receipt is not at {receipt} (targeting.receipt_path / --receipt)")
+        supply = trained_supply(pool_root, receipt)
+    else:
+        supply = pool_supply(pool_root)
+        supply["basis"] = "pool"
     if supply["verified_tasks"] == 0:
         die(f"no verified task ids found under {pool_root} "
             f"(looked for verifiable_tasks.txt at the root or one level down)")
@@ -932,7 +1021,11 @@ def run_targeting(args: argparse.Namespace) -> int:
     directives = summary["directives"]
     targets = summary["hypothesis"]["target_tags"]
     print(f"Round {round_no} targeting gate — pool {supply['tagged_tasks']} tagged / "
-          f"{supply['verified_tasks']} verified task(s) from {pool_root}")
+          f"{supply['verified_tasks']} verified task(s) from {pool_root}; "
+          f"supply basis: {supply['basis']}"
+          + (f" ({supply['trained_instances']} trained instance(s), receipt round "
+             f"{supply['receipt_round']})" if supply["basis"] == "sft" and supply["receipt"] else
+             " (no prior training round: every tag has zero SFT supply)" if supply["basis"] == "sft" else ""))
     if summary["blocked"]:
         print(f"{'Blocked tags':<40} {'reason':<22} detail")
         for entry in summary["blocked"]:
@@ -956,7 +1049,8 @@ def run_targeting(args: argparse.Namespace) -> int:
 
     for candidate in summary["targets"]:
         print(f"  target {candidate['key']:<38} lp={candidate['learning_progress']:+.4f} "
-              f"delta={candidate['delta_vs_prev']:+.4f} supply={candidate['supply']}")
+              f"delta={candidate['delta_vs_prev']:+.4f} supply={candidate['supply']} "
+              f"[{candidate['basis']}]")
 
     if args.dry_run:
         print("DRY-RUN: nothing written (no ledger append, no directives file)")
@@ -1356,6 +1450,14 @@ def targeting_config_defaults() -> dict[str, Any]:
     if report:
         path = Path(str(report))
         defaults["report"] = str(path if path.is_absolute() else BLOCK_DIR / path)
+    if targeting.get("supply_basis") in ("pool", "sft"):
+        defaults["supply_basis"] = targeting["supply_basis"]
+    receipt = targeting.get("receipt_path")
+    if receipt:
+        path = Path(str(receipt))
+        defaults["receipt"] = str(path if path.is_absolute() else BLOCK_DIR / path)
+    if targeting.get("allow_absolute_weakness") is True:
+        defaults["allow_absolute_weakness"] = True
     return defaults
 
 
@@ -1397,6 +1499,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="§5.4 stability guard: warn when fewer than this fraction "
                          "of tasks vary across repeats (distribution-narrowing "
                          "collapse) (default: %(default)s)")
+    ap.add_argument("--supply-basis", choices=["pool", "sft"], default="pool",
+                    help="what 'already supplied' counts: pool tasks carrying the tag "
+                         "(default), or SFT records trained on it (sft; needs --receipt)")
+    ap.add_argument("--receipt", default=None, metavar="PATH",
+                    help="trainer round receipt for --supply-basis sft; default: "
+                         "runtime_info.input.targeting.receipt_path")
+    ap.add_argument("--allow-absolute-weakness", action="store_true",
+                    help="let a tag with no baseline delta (a first round) become a "
+                         "target on weakness alone; recorded as actuation_basis")
     ap.add_argument("--audit-readout", default=None, metavar="PATH",
                     help=f"audit-slice readout ({AUDIT_READOUT_SCHEMA}) for the report: "
                          "at open time it is stamped (path+sha256) into the round's "

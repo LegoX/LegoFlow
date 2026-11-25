@@ -11,6 +11,9 @@ meta_info:
         when: {source.type: harbor_job}
     to:
       checkpoint_path: evaluator.input.local_model_serving.from_trainer_checkpoint   # RSI loop edge 3; optional until train.sh writes the value back
+      round_receipt:
+        to: curator.input.targeting.receipt_path   # trained-supply edge: the curator counts SFT data per tag from the receipt
+        when: {curator.input.targeting.supply_basis: sft}
 
   resources:
     ip: local
@@ -93,6 +96,10 @@ runtime_info:
       enable_liger_kernel: true
       use_unsloth_gc: true
       flash_attn: sdpa
+      fake_train: false                   # true = no training runs: the checkpoint is the base model, unchanged
+                                          # (scripts/train.sh writes an identity checkpoint + round receipt on a
+                                          # GPU-less host); every step before it — data, registration, train YAML —
+                                          # still runs
 
     infrastructure:
       n_gpus_per_node: 8
@@ -119,4 +126,7 @@ runtime_info:
       value: null
     training_metrics:
       description: Final training metrics from LLaMA-Factory
+      value: null
+    round_receipt:
+      description: Path to this run's round receipt (legoflow.round_receipt.v1; written back by train.sh STEP 3) — checkpoint identity, data mix and the task ids trained on
       value: null

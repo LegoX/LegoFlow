@@ -20,11 +20,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "blocks" / "trainer" / "scripts" / "round_receipt.py"
@@ -464,3 +466,96 @@ def test_train_sh_step3_still_writes_checkpoint_path_and_uses_lock():
     assert "fcntl.flock(lock, fcntl.LOCK_EX)" in step3
     # The writeback heredoc invocation gained exactly one new argument.
     assert 'CONFIG" "$LF_FILE_FOR_RECEIPT" <<\'PYEOF\'' in step3
+
+
+# ---------------------------------------------------------------------------
+# Trained task ids and the identity (fake-train) marker
+# ---------------------------------------------------------------------------
+
+def test_receipt_lists_the_trained_task_ids(tmp_path):
+    ckpt, _ = make_run(tmp_path)
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "lf.json").write_text(json.dumps([
+        {"messages": [], "_instance_id": "owner__repo-9"},
+        {"messages": [], "_instance_id": "owner__repo-2"},
+        {"messages": [], "_instance_id": "owner__repo-9"},     # two records of one task
+        {"messages": []},                                      # a record without an id
+    ]))
+    run_receipt("--checkpoint-path", ckpt, "--out", ckpt / "round_receipt.json", "--job-dir", job)
+    receipt = load_receipt(ckpt / "round_receipt.json")
+    assert receipt["instances"] == ["owner__repo-2", "owner__repo-9"]
+
+
+def test_receipt_instances_are_null_without_an_lf_file(tmp_path):
+    ckpt, _ = make_run(tmp_path)
+    run_receipt("--checkpoint-path", ckpt, "--out", ckpt / "round_receipt.json")
+    assert load_receipt(ckpt / "round_receipt.json")["instances"] is None
+
+
+def test_receipt_says_when_the_checkpoint_is_an_identity_one(tmp_path):
+    ckpt, _ = make_run(tmp_path)
+    (ckpt / "legoflow_identity_checkpoint.json").write_text(json.dumps({"fake_train": True, "base_model": "Qwen/Example-Base"}))
+    run_receipt("--checkpoint-path", ckpt, "--out", ckpt / "round_receipt.json")
+    receipt = load_receipt(ckpt / "round_receipt.json")
+    assert receipt["training"] == "identity" and receipt["base_model"] == "Qwen/Example-Base"
+    assert receipt["final_loss"] is not None            # the manifest file is only one more hashed file
+
+
+# ---------------------------------------------------------------------------
+# Fake-train: the whole trainer pipeline on a host with no GPU and no SFT env
+# ---------------------------------------------------------------------------
+
+TRAINER_SCRIPTS = REPO_ROOT / "blocks" / "trainer" / "scripts"
+
+
+def test_fake_train_runs_every_data_step_and_leaves_the_base_model(tmp_path):
+    block = tmp_path / "trainer"
+    shutil.copytree(TRAINER_SCRIPTS, block / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    config = yaml.safe_load((REPO_ROOT / "blocks" / "trainer" / "config.yaml").read_text())
+    lf = tmp_path / "sft" / "lf.json"
+    lf.parent.mkdir()
+    lf.write_text(json.dumps([{"messages": [{"role": "user", "content": "t"}, {"role": "assistant", "content": "a"}],
+                               "_instance_id": "owner__repo-1"}] * 3))
+    inputs = config["runtime_info"]["input"]
+    inputs["source"] = {"type": "local_lf", "lf_path": str(lf)}
+    inputs["conversion"]["data_name"] = "fake-train-test"
+    inputs["training"].update({"fake_train": True, "output_dir": "identity-run"})
+    inputs["experiment"]["wandb_mode"] = "disabled"
+    config_path = block / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    env = {**{k: v for k, v in os.environ.items() if k != ROUND_ENV}, "SFT_CONFIG": str(config_path), ROUND_ENV: "1",
+           "CUDA_MODULE": "", "PATH": os.environ["PATH"]}
+
+    proc = subprocess.run(["bash", str(block / "scripts" / "train.sh")], env=env, capture_output=True, text=True, timeout=300)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "fake_train=true: no GPU training" in proc.stdout and "nvidia-smi" not in proc.stdout
+    run = block / "artifacts" / "model" / "identity-run"
+    identity = json.loads((run / "checkpoint-identity" / "legoflow_identity_checkpoint.json").read_text())
+    assert identity["fake_train"] is True and identity["mode"] == "identity"
+    assert identity["base_model"] == config["runtime_info"]["input"]["model"]["model_name_or_path"]
+    assert identity["round"] == 1 and identity["n_instances"] == 3 and identity["instances"] == ["owner__repo-1"]
+    assert json.loads((run / "train_results.json").read_text()) == {
+        "fake_train": True, "train_loss": None, "train_runtime": 0.0, "train_samples_per_second": None}
+    assert json.loads((run / "trainer_state.json").read_text())["global_step"] == 0
+    receipt = json.loads((run / "round_receipt.json").read_text())
+    assert receipt["training"] == "identity" and receipt["instances"] == ["owner__repo-1"] and receipt["n_instances"] is None
+    written = yaml.safe_load(config_path.read_text())["runtime_info"]["output"]
+    assert written["checkpoint_path"]["value"] == str(run / "checkpoint-identity")
+    assert written["round_receipt"]["value"] == str(run / "round_receipt.json")
+    assert written["training_metrics"]["value"]["final_loss"] is None
+    # the dataset was really registered, and no weights were written anywhere
+    assert (block / "artifacts" / "data" / "lf_data" / "dataset_info.json").is_file()
+    assert sorted(p.name for p in (run / "checkpoint-identity").iterdir()) == ["legoflow_identity_checkpoint.json"]
+
+
+def test_fake_train_refuses_a_non_boolean_flag(tmp_path):
+    block = tmp_path / "trainer"
+    shutil.copytree(TRAINER_SCRIPTS, block / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    config_path = block / "config.yaml"
+    config_path.write_text((REPO_ROOT / "blocks" / "trainer" / "config.yaml").read_text().replace(
+        "fake_train: false", "fake_train: maybe"))
+    proc = subprocess.run(["bash", str(block / "scripts" / "train.sh")], env={**os.environ, "SFT_CONFIG": str(config_path), "CUDA_MODULE": ""},
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode != 0 and "training.fake_train must be true or false" in proc.stderr

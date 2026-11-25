@@ -75,8 +75,15 @@ blocks/curator/artifacts/attach/manifest.json.tmp
 # The --from-dir source is a nested git clone of the HF dataset (GBs). Left
 # unignored, `git add -A` would record it as an embedded repository gitlink.
 blocks/curator/artifacts/attach/legoflow-swe-git/
+# Targeted training pools are rebuildable views (task symlinks with absolute
+# paths); only each pool's selection report is loop memory.
+blocks/curator/artifacts/targeting/pool_*/**
+!blocks/curator/artifacts/targeting/pool_*/selection_report.json
 blocks/curator/scripts/jobs/*
 blocks/curator/scripts/.legoflow-curator-*/
+
+# Trainer block — per-run artifacts (checkpoints, data, private profiles, logs)
+blocks/trainer/artifacts/*
 
 # Tracer block — runtime mount and per-run artifacts
 blocks/tracer/artifacts/*

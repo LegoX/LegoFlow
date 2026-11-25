@@ -433,8 +433,11 @@ def test_directives_carry_the_contract_keys_only(workspace):
     assert result.returncode == 0, result.stdout + result.stderr
     directives = yaml.safe_load(
         (workspace["out_dir"] / "directives_round_001.yaml").read_text())
-    assert set(directives) == {"round", "source_report_sha256", "language_quotas",
+    assert set(directives) == {"round", "source_report_sha256", "target_tags", "language_quotas",
                                "filter_overrides", "skip_pr_files", "holdout_tags", "placebo"}
+    # directives are only written for a non-empty target set, and the selector reads them
+    assert isinstance(directives["target_tags"], list) and directives["target_tags"]
+    assert set(directives["holdout_tags"]) <= set(directives["target_tags"])
     assert directives["placebo"] is False
     assert directives["round"] == 1
     assert directives["skip_pr_files"]
@@ -1130,3 +1133,119 @@ def test_difficulty_tier_drift_tag_is_blocked_as_unknown(workspace):
     assert result.returncode == 0, result.stdout + result.stderr
     assert null_round_blocks(result)["difficulty_tier:very_hard"]["reason"] \
         == "unknown_tag_key"
+
+
+# --- trained supply and first-round actuation -----------------------------------
+#
+# The pool check could never fire on a real pool: a tag needs >= min_tag_n
+# evaluated tasks, and the evaluated set is a sample of the pool, so any tag
+# with enough evaluations has far more than the threshold's tasks in the pool.
+# Counting what a round actually trained on makes "supplied" mean "has data".
+
+
+def receipt(tmp_path: Path, instances: list[str], round_no: int = 1) -> Path:
+    path = tmp_path / "round_receipt.json"
+    path.write_text(json.dumps({"schema": "legoflow.round_receipt.v1", "round": round_no,
+                                "training": "identity", "instances": instances}))
+    return path
+
+
+def test_sft_supply_basis_lets_a_pool_supplied_but_untrained_tag_through(workspace, tmp_path):
+    ws = workspace
+    make_report(ws["report"], SUPPLIED_TAGS)
+    # pool basis: the weak python tag is blocked, six pool tasks is "supplied"
+    result = run_targeting(ws, "--supply-satisfaction-threshold", "6", "--min-tag-n", "20", "--dry-run")
+    assert null_round_blocks(result)["language:py"]["reason"] == "already_supplied"
+    # sft basis, nothing trained yet: it is a target
+    result = run_targeting(ws, "--supply-satisfaction-threshold", "6", "--min-tag-n", "20",
+                           "--supply-basis", "sft")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ledger = yaml.safe_load(ws["ledger"].read_text())
+    assert "language:py" in ledger[0]["hypothesis"]["target_tags"]
+    assert ledger[0]["hypothesis"]["supply_basis"] == "sft"
+    assert "zero SFT supply" in result.stdout
+
+
+def test_sft_supply_basis_counts_what_the_receipt_trained(workspace, tmp_path):
+    ws = workspace
+    make_report(ws["report"], SUPPLIED_TAGS)
+    trained = receipt(tmp_path, [f"acme__pyproj-{n}" for n in range(100, 104)])   # 4 < threshold 6
+    result = run_targeting(ws, "--supply-satisfaction-threshold", "6", "--min-tag-n", "20",
+                           "--supply-basis", "sft", "--receipt", str(trained))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert gate_blocks(ws["ledger"]).get("language:py") is None            # a target now
+    assert "receipt round 1" in result.stdout
+
+
+def test_sft_supply_basis_blocks_a_tag_once_enough_is_trained(workspace, tmp_path):
+    ws = workspace
+    make_report(ws["report"], SUPPLIED_TAGS)
+    trained = receipt(tmp_path, [f"acme__pyproj-{n}" for n in range(100, 106)])   # 6 >= threshold 6
+    run_targeting(ws, "--supply-satisfaction-threshold", "6", "--min-tag-n", "20",
+                  "--supply-basis", "sft", "--receipt", str(trained))
+    blocked = gate_blocks(ws["ledger"])
+    assert blocked["language:py"]["reason"] == "already_supplied" and blocked["language:py"]["supply"] == 6
+
+
+def test_sft_supply_basis_ignores_receipt_tasks_outside_the_pool(workspace, tmp_path):
+    ws = workspace
+    make_report(ws["report"], SUPPLIED_TAGS)
+    trained = receipt(tmp_path, [f"acme__pyproj-{n}" for n in range(100, 103)] + ["other__repo-1", "acme__pyproj-999"])
+    run_targeting(ws, "--supply-satisfaction-threshold", "4", "--min-tag-n", "20",
+                  "--supply-basis", "sft", "--receipt", str(trained))
+    # three pool tasks are trained: below the threshold of four
+    assert gate_blocks(ws["ledger"]).get("language:py") is None
+
+
+def test_sft_supply_basis_refuses_a_receipt_without_trained_task_ids(workspace, tmp_path):
+    ws = workspace
+    trained = tmp_path / "round_receipt.json"
+    trained.write_text(json.dumps({"schema": "legoflow.round_receipt.v1", "n_instances": 8}))
+    result = run_targeting(ws, "--supply-basis", "sft", "--receipt", str(trained), "--dry-run")
+    assert result.returncode != 0 and "no `instances` list" in result.stderr
+
+
+def test_sft_supply_basis_refuses_a_missing_receipt_file(workspace, tmp_path):
+    result = run_targeting(workspace, "--supply-basis", "sft", "--receipt", str(tmp_path / "nope.json"), "--dry-run")
+    assert result.returncode != 0 and "not at" in result.stderr
+
+
+FIRST_ROUND_TAGS = [
+    tag("language:go", 40, 0.10, None, None),          # weakest
+    tag("area:cli", 50, 0.20, None, None),
+    tag("language:rust", 30, 0.45, None, None),        # weak but above the others
+    tag("language:TypeScript", 60, 0.80, None, None),  # not weak (report mean 0.5)
+    tag("language:js", 10, 0.20, None, None),          # too few samples
+]
+
+
+def test_first_round_is_a_null_without_the_fallback(workspace):
+    ws = workspace
+    make_report(ws["report"], FIRST_ROUND_TAGS)
+    result = run_targeting(ws, "--min-tag-n", "20", "--dry-run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    blocked = null_round_blocks(result)
+    assert {blocked[key]["reason"] for key in ("language:go", "area:cli", "language:rust")} == {"no_baseline"}
+
+
+def test_first_round_can_act_on_weakness_alone_and_says_so(workspace):
+    ws = workspace
+    make_report(ws["report"], FIRST_ROUND_TAGS)
+    result = run_targeting(ws, "--min-tag-n", "20", "--allow-absolute-weakness")
+    assert result.returncode == 0, result.stdout + result.stderr
+    ledger = yaml.safe_load(ws["ledger"].read_text())
+    hypothesis = ledger[0]["hypothesis"]
+    assert hypothesis["target_tags"] == ["language:go", "area:cli", "language:rust"]   # weakest first
+    assert hypothesis["actuation_basis"] == "absolute_weakness" and hypothesis["supply_basis"] == "pool"
+    blocked = gate_blocks(ws["ledger"])
+    assert blocked["language:TypeScript"]["reason"] == "not_weak"       # weakness is still required
+    assert blocked["language:js"]["reason"] == "n_too_small"            # and so is the sample floor
+    directives = yaml.safe_load((ws["out_dir"] / "directives_round_001.yaml").read_text())
+    assert directives["target_tags"] == hypothesis["target_tags"]
+
+
+def test_later_round_keeps_its_learning_delta_basis(workspace):
+    ws = workspace
+    run_targeting(ws, "--min-tag-n", "20", "--allow-absolute-weakness")
+    hypothesis = yaml.safe_load(ws["ledger"].read_text())[0]["hypothesis"]
+    assert hypothesis["actuation_basis"] == "learning_delta"

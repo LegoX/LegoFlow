@@ -10,7 +10,10 @@ loop ledger can key measurement rows onto exactly what was trained:
   checkpoint_sha256     cheap deterministic manifest hash of the checkpoint dir
   mix_manifest_sha256   sha256 of the LF data file (lf.json) actually used
   n_instances, tokens   from the converter's `<lf>.stats.json` sidecar
+  instances             sorted task ids trained on (the LF records' `_instance_id`)
   final_loss            `loss` of the last trainer_log.jsonl entry
+  training              "identity" (+ base_model) when the checkpoint is an identity
+                        checkpoint from training.fake_train: the base model, unchanged
 
 Every input except the checkpoint dir is optional: a missing LF file, stats
 sidecar, or trainer log is tolerated and recorded as null rather than failing
@@ -168,6 +171,25 @@ def read_mix_stats(lf_file: Path | None) -> tuple[int | None, int | None]:
     return n_instances, tokens
 
 
+def read_mix_instances(lf_file: Path | None) -> list[str] | None:
+    """Sorted unique task ids (`_instance_id`) in the LF data; None if unreadable.
+
+    The curator's supply check turns these into per-tag counts, so "supplied"
+    can mean *trained on* rather than merely present in the task pool.
+    """
+    if lf_file is None or not lf_file.is_file():
+        return None
+    try:
+        with lf_file.open(encoding="utf-8") as fh:
+            records = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(records, list):
+        return None
+    return sorted({str(record["_instance_id"]) for record in records
+                   if isinstance(record, dict) and record.get("_instance_id")})
+
+
 def final_loss_from_trainer_log(checkpoint: Path) -> tuple[float | None, Path | None]:
     """`loss` of the last usable trainer_log.jsonl entry near the checkpoint.
 
@@ -238,7 +260,7 @@ def build_receipt(args: argparse.Namespace) -> dict[str, Any]:
     n_instances, tokens = read_mix_stats(lf_file)
     final_loss, trainer_log = final_loss_from_trainer_log(checkpoint)
 
-    return {
+    receipt = {
         "schema": SCHEMA,
         "round": resolve_round(args.round),
         "checkpoint_path": str(checkpoint),
@@ -248,10 +270,26 @@ def build_receipt(args: argparse.Namespace) -> dict[str, Any]:
         "mix_manifest_sha256": mix_manifest_sha,
         "n_instances": n_instances,
         "tokens": tokens,
+        "instances": read_mix_instances(lf_file),
         "final_loss": final_loss,
         "trainer_log_path": str(trainer_log) if trainer_log is not None else None,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    # An identity checkpoint (training.fake_train) is the base model unchanged;
+    # every consumer of the receipt must be able to tell, so say it here.
+    identity = checkpoint / "legoflow_identity_checkpoint.json"
+    if identity.is_file():
+        receipt["training"] = "identity"
+        receipt["base_model"] = _identity_base_model(identity)
+    return receipt
+
+
+def _identity_base_model(identity: Path) -> str | None:
+    try:
+        with identity.open(encoding="utf-8") as fh:
+            return json.load(fh).get("base_model")
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def parse_args() -> argparse.Namespace:

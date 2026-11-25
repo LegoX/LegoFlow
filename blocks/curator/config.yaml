@@ -18,6 +18,21 @@ meta_info:
         from: evaluator.output.benchmark_identity_index
         when: {decontam.enabled: true}
         required: false
+      # Evaluator, Tracer and Trainer each tell the curator something it cannot
+      # see itself: which tasks are off-limits for training, which ones its
+      # rollouts showed to be learnable, and which tags have SFT data at all.
+      selection.eval_split_path:
+        from: evaluator.output.eval_split
+        when: {selection.exclude_eval_split: true}
+        required: false
+      selection.frontier_path:
+        from: tracer.output.frontier_bands
+        when: {selection.use_frontier: true}
+        required: false
+      targeting.receipt_path:
+        from: trainer.output.round_receipt
+        when: {targeting.supply_basis: sft}
+        required: false
     to:
       merged_tasks_dir:
         to: tracer.input.task_source.dataset_name
@@ -103,6 +118,13 @@ runtime_info:
     # unchanged pool reproduces the same manifest.
     selection:
       count: null
+      # Targeted mode (RSI loop; all off by default — the coverage-first selection is unchanged).
+      eval_split_path: ""                # evaluator's frozen eval split (eval_task_ids.txt): never selected for training
+      frontier_path: ""                  # tracer's outcome bands: frontier tasks first, never-solved ones last
+      target_boost: 1.0                  # extra share for strata of a language the plan targets (1.0 = double)
+      exclude_eval_split: false          # true = never select a task of the evaluator's frozen eval split (eval_split_path)
+      exclude_level: task                # task = leave out the split's tasks; repo = leave out every task of their repositories
+      use_frontier: false                # true = order candidates by tracer's outcome bands (frontier_path)
 
     # RSI loop feedback inputs (both default-off; flipping enabled: true
     # activates the mirrored conditional dependencies.from edges above).
@@ -112,6 +134,9 @@ runtime_info:
       min_tag_n: 20                           # tags with fewer samples never receive directives
       noise_gate_multiplier: 2.0              # |delta| must clear multiplier x measured noise floor
       supply_satisfaction_threshold: 40       # already-well-supplied tags are not targeted
+      supply_basis: pool                     # pool = count pool tasks per tag; sft = count only tasks in the trainer's round receipt (receipt_path)
+      receipt_path: ""                       # trainer round receipt (written back to trainer.output.round_receipt each round)
+      allow_absolute_weakness: false         # true = a first round may target tags on weakness alone (no baseline delta yet)
 
     decontam:
       enabled: false                          # enable per-profile only once the identity index exists
