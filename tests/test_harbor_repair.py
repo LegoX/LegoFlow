@@ -51,6 +51,44 @@ def job(tmp_path):
     return job
 
 
+def capped(job: Path, task: str, *, final_event: bool, turns: int, suffix: str = "capped1"):
+    """A trial that ran out of turns: one assistant message per API turn, optionally Claude Code's final event."""
+    folder = job / f"{task}__{suffix}"
+    (folder / "agent").mkdir(parents=True)
+    result = {"task_name": task, "exception_info": {"exception_type": "NonZeroAgentExitCodeError"}}
+    (folder / "result.json").write_text(json.dumps(result))
+    lines = [json.dumps({"type": "assistant", "message": {"id": f"msg_{index:04d}", "role": "assistant", "content": []}}) for index in range(turns)]
+    if final_event:
+        lines.append(json.dumps({"type": "result", "subtype": "error_max_turns", "num_turns": turns + 1, "is_error": True}))
+    else:
+        lines.append('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"cut mid-lin')   # the process exited during the write
+    (folder / "agent" / "claude-code.txt").write_text("\n".join(lines))
+
+
+@pytest.mark.parametrize("final_event", [True, False])
+def test_a_trial_that_ran_out_of_turns_is_not_repaired(tmp_path, final_event):
+    job = tmp_path / "main"
+    job.mkdir()
+    (job / "config.json").write_text(json.dumps({"agents": [{"kwargs": {"max_turns": 80}}]}))
+    capped(job, "cap__reported-1", final_event=final_event, turns=80)
+    capped(job, "crash__early-1", final_event=False, turns=12)                      # a real crash well inside the budget
+
+    result = status.classify(job)
+
+    assert result["retry"] == ["crash__early-1"] and result["keep"] == ["cap__reported-1"]
+    assert result["reasons"] == {"infrastructure_failure": 1, "turn_cap": 1}
+
+
+def test_without_a_turn_budget_only_claude_codes_own_event_marks_the_cap(tmp_path):
+    job = tmp_path / "main"
+    capped(job, "cap__reported-1", final_event=True, turns=80)                     # no job config: the final event is enough
+    capped(job, "crash__early-1", final_event=False, turns=80)                     # nothing says these were the budget
+
+    result = status.classify(job)
+
+    assert result["keep"] == ["cap__reported-1"] and result["retry"] == ["crash__early-1"]
+
+
 def test_only_tasks_with_no_usable_trial_are_retried(job):
     result = status.classify(job)
     assert result["retry"] == ["retry__build-1", "retry__crashed-1", "retry__gaveup-1"]

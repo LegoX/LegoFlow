@@ -12,6 +12,10 @@ Per task, over all of its trials in the job directory:
   keep    at least one trial produced a verifier reward (pass, fail, or a
           timed-out agent that was still scored). Not re-run: the existing
           policy is that a timed-out trial would only time out again.
+          Also kept: every trial ran out of the agent's turn budget. Claude
+          Code then exits with an error code, which Harbor records as an
+          agent error, but a re-run is handed the same budget and stops at
+          the same place. REASONS counts these tasks as `turn_cap`.
 
 Tasks of the dataset that have no trial directory at all (the job was cut
 short) are in neither list and so are not excluded: a re-run picks them up.
@@ -71,13 +75,40 @@ def transcript_events(path: Path):
     return events
 
 
+def job_max_turns(job_dir: Path) -> int | None:
+    """The agent's turn budget, from the job's own config (None when the scaffold has none)."""
+    try:
+        agents = json.loads((job_dir / "config.json").read_text(encoding="utf-8")).get("agents") or []
+        max_turns = (agents[0].get("kwargs") or {}).get("max_turns")
+        return int(max_turns) if max_turns is not None else None
+    except (OSError, ValueError, IndexError, AttributeError, TypeError):
+        return None
+
+
+def hit_turn_cap(trial: Path, max_turns: int | None) -> bool:
+    """The agent stopped because it ran out of turns.
+
+    Claude Code may lose its final `error_max_turns` event: it exits with a
+    large line still being written, and the transcript ends mid-line. So the
+    turns are also counted from the assistant messages that did arrive, each
+    API turn having its own message id."""
+    events = transcript_events(trial / "agent" / "claude-code.txt")
+    if any(event.get("type") == "result" and event.get("subtype") == "error_max_turns" for event in events):
+        return True
+    if not max_turns:
+        return False
+    ids = {event.get("message").get("id") for event in events
+           if event.get("type") == "assistant" and isinstance(event.get("message"), dict)}
+    return len(ids - {None, ""}) >= max_turns
+
+
 def transcript_steps(path: Path) -> int | None:
     events = transcript_events(path)
     return sum(1 for event in events if event.get("type") == "step_start") if events else None
 
 
-def trial_state(trial: Path, max_one_turn: int) -> str:
-    """'valid', 'infra' or 'give_up' for one trial directory."""
+def trial_state(trial: Path, max_one_turn: int, max_turns: int | None = None) -> str:
+    """'valid', 'infra', 'give_up' or 'turn_cap' for one trial directory."""
     try:
         result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -88,6 +119,8 @@ def trial_state(trial: Path, max_one_turn: int) -> str:
     exception = (result.get("exception_info") or {}).get("exception_type")
     if exception in NOT_REPAIRED:
         return "keep"           # a full budget was spent and would only be spent again
+    if exception and hit_turn_cap(trial, max_turns):
+        return "turn_cap"       # the turn budget was spent; a re-run stops at the same place
     if exception:
         # The agent process died (crash, killed by the stall watchdog, lost its
         # environment). The verifier still scores the repository it left behind,
@@ -103,8 +136,9 @@ def trial_state(trial: Path, max_one_turn: int) -> str:
 
 def classify(job_dir: Path, max_one_turn: int = 1) -> dict:
     states: dict[str, list[str]] = collections.defaultdict(list)
+    max_turns = job_max_turns(job_dir)
     for result in sorted(job_dir.glob("*/result.json")):
-        states[result.parent.name].append(trial_state(result.parent, max_one_turn))
+        states[result.parent.name].append(trial_state(result.parent, max_one_turn, max_turns))
     by_task: dict[str, list[str]] = collections.defaultdict(list)
     for trial_name, trial_states in states.items():
         task = trial_name.rsplit("__", 1)[0]
@@ -115,6 +149,9 @@ def classify(job_dir: Path, max_one_turn: int = 1) -> dict:
         trial_states = by_task[task]
         if "valid" in trial_states or "keep" in trial_states:
             keep.append(task)
+        elif "turn_cap" in trial_states:
+            keep.append(task)
+            reasons["turn_cap"] += 1
         else:
             retry.append(task)
             reasons["give_up" if "give_up" in trial_states else "infrastructure_failure"] += 1
