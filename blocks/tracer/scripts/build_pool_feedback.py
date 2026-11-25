@@ -9,14 +9,19 @@ each task (legoflow.frontier_bands.v1):
   frontier    solved in some trials and not others — the learnable zone: best-of-n
               pays off here and every rollout is informative
   saturated   solved in every trial — cheap positives, little left to learn
-  impossible  ran in enough trials, never solved — costs rollouts and yields no
-              positive trajectory
-  unknown     fewer than --min-trials scored trials (unexplored, or mostly
-              environment failures)
+  impossible  the agent ran to completion often enough and never solved it —
+              costs rollouts and yields no positive trajectory
+  unknown     not enough evidence yet (unexplored, or mostly trials that never
+              got to the end)
 
-A timed-out trial counts as a scored, unsolved trial: whether the agent ran out
-of time or gave up, the task has not produced a usable trajectory. The counts
-behind each band travel with it so a consumer can apply a stricter rule.
+Only a trial in which the agent ran to completion is evidence that a task
+cannot be solved. A trial that hit the time limit, crashed or lost its
+environment says nothing about the task — on a slow gateway most failures are
+time limits — so such trials never push a task into `impossible`. Replaying the
+3,000 s baseline: "two failures of any kind" would have skipped 35% of later
+trials and lost 19% of later passes; "two failures to complete" skips 1% and
+loses none. The counts behind each band travel with it so a consumer can apply
+a different rule.
 
 Usage:
   python3 scripts/build_pool_feedback.py --out artifacts/pool_feedback/frontier_bands.json \
@@ -77,10 +82,12 @@ def read_trials(jobs: list[Path]) -> dict[str, dict]:
 
 
 def band(entry: dict, min_trials: int) -> str:
+    """`impossible` needs min_trials completed, unsolved trials; the other bands min_trials scored trials."""
+    finished = entry["trials"] - entry["timeouts"] - entry["agent_errors"]
+    if entry["solved"] == 0:
+        return "impossible" if finished >= min_trials else "unknown"
     if entry["trials"] < min_trials:
         return "unknown"
-    if entry["solved"] == 0:
-        return "impossible"
     return "saturated" if entry["solved"] == entry["trials"] else "frontier"
 
 

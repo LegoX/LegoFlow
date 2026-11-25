@@ -237,8 +237,12 @@ def test_tasks_are_banded_by_what_the_rollouts_showed(tmp_path):
     trial(jobs / "j1", "a__frontier-1", 0.0, name="2")
     trial(jobs / "j2", "b__saturated-2", 1.0)
     trial(jobs / "j2", "b__saturated-2", 1.0, name="2")
-    trial(jobs / "j1", "c__impossible-3", 0.0, "AgentTimeoutError")
+    trial(jobs / "j1", "c__impossible-3", 0.0, name="1")
     trial(jobs / "j1", "c__impossible-3", 0.0, name="2")
+    trial(jobs / "j1", "f__unknown-6", 0.0, "AgentTimeoutError")   # twice out of time: no evidence
+    trial(jobs / "j1", "f__unknown-6", 0.0, "AgentTimeoutError", name="2")
+    trial(jobs / "j1", "g__frontier-7", 0.0, "AgentTimeoutError")  # a single solve among few finished trials
+    trial(jobs / "j1", "g__frontier-7", 1.0, name="2")
     trial(jobs / "j1", "d__unknown-4", 0.0)                        # a single trial: not enough
     trial(jobs / "j1", "e__unknown-5", None, "RuntimeError")       # the environment never ran
     trial(jobs / "j1", "e__unknown-5", None, "RuntimeError", name="2")
@@ -249,9 +253,11 @@ def test_tasks_are_banded_by_what_the_rollouts_showed(tmp_path):
     report = json.loads(out.read_text())
     bands = {task: entry["band"] for task, entry in report["bands"].items()}
     assert bands == {"a__frontier-1": "frontier", "b__saturated-2": "saturated", "c__impossible-3": "impossible",
-                     "d__unknown-4": "unknown", "e__unknown-5": "unknown"}
-    assert report["band_counts"] == {"frontier": 1, "impossible": 1, "saturated": 1, "unknown": 2}
-    assert report["bands"]["c__impossible-3"]["timeouts"] == 1 and report["bands"]["e__unknown-5"]["environment_failures"] == 2
+                     "d__unknown-4": "unknown", "e__unknown-5": "unknown", "f__unknown-6": "unknown",
+                     "g__frontier-7": "frontier"}
+    assert report["band_counts"] == {"frontier": 2, "impossible": 1, "saturated": 1, "unknown": 3}
+    assert report["bands"]["f__unknown-6"]["timeouts"] == 2            # kept out of `impossible` on purpose
+    assert report["bands"]["e__unknown-5"]["environment_failures"] == 2
 
 
 def test_bands_need_results(tmp_path):
