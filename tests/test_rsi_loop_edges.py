@@ -264,10 +264,10 @@ def test_bands_need_results(tmp_path):
 # --- stopping a Harbor job without orphaning its agents ---------------------------------
 
 
-def spawn_fake_harbor(block_dir: Path) -> subprocess.Popen:
+def spawn_fake_harbor(block_dir: Path, job: str = "job-20260101000000") -> subprocess.Popen:
     """A sleeper whose command line reads like a Harbor job of `block_dir`."""
     return subprocess.Popen(["bash", "-c",
-                             f'exec -a "uv run harbor run --jobs-dir {block_dir}/artifacts/jobs x" sleep 300'])
+                             f'exec -a "uv run harbor run --jobs-dir {block_dir}/artifacts/jobs --job-name {job} x" sleep 300'])
 
 
 def reap(proc: subprocess.Popen) -> int:
@@ -304,3 +304,20 @@ def test_every_harbor_block_ships_a_stop_script():
         path = REPO / "blocks" / block / "scripts" / "stop.sh"
         assert path.is_file() and os.access(path, os.X_OK)
         assert "stop_harbor_job.sh" in path.read_text()
+
+
+def test_stop_can_target_one_job_of_a_block_and_leave_its_siblings(tmp_path):
+    block = tmp_path / "evaluator"
+    block.mkdir()
+    victim = spawn_fake_harbor(block, "arm-a-20260101000000")
+    sibling = spawn_fake_harbor(block, "arm-b-20260101000000")
+    try:
+        time.sleep(0.5)
+        script = REPO / "scripts" / "stop_harbor_job.sh"
+        real = subprocess.run(["bash", str(script), str(block), "--job", "arm-a", "--grace", "10"], capture_output=True, text=True)
+        assert real.returncode == 0, real.stderr
+        assert victim.poll() is not None and sibling.poll() is None
+        assert "pid=%d" % victim.pid in real.stdout and "pid=%d" % sibling.pid not in real.stdout
+    finally:
+        reap(victim)
+        reap(sibling)

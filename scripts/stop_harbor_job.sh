@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Stop every running Harbor job of one block, in the order that loses nothing.
 #
-#   bash scripts/stop_harbor_job.sh <block-dir> [--dry-run] [--grace SECONDS]
+#   bash scripts/stop_harbor_job.sh <block-dir> [--job NAME] [--dry-run] [--grace SECONDS]
+#
+#   --job stops only the jobs whose name starts with NAME (their proxies and
+#   leftovers included) and leaves the block's other jobs running.
 #
 #   1. Harbor (`harbor run`) gets SIGINT, its own cancellation path: it stops
 #      accepting trials and tears down the environments it built.
@@ -18,12 +21,14 @@
 # line names that block's paths, so a job of another block is never touched.
 set -uo pipefail
 
-BLOCK_DIR="${1:?usage: stop_harbor_job.sh <block-dir> [--dry-run] [--grace SECONDS]}"
+BLOCK_DIR="${1:?usage: stop_harbor_job.sh <block-dir> [--job NAME] [--dry-run] [--grace SECONDS]}"
 shift
 DRY_RUN=0
 GRACE=180
+JOB=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --job) JOB="${2:?--job needs a job name}"; shift ;;
         -n|--dry-run) DRY_RUN=1 ;;
         --grace) GRACE="${2:?--grace needs a value}"; shift ;;
         *) echo "stop_harbor_job.sh: unknown arg: $1" >&2; exit 2 ;;
@@ -71,7 +76,11 @@ stop_pids() {  # stop_pids <label> <signal> <pids...>
     for pid in "$@"; do kill -KILL "$pid" 2>/dev/null || true; done
 }
 
-HARBOR_PIDS="$(pids_of "harbor run .*${BLOCK_RE}")"
+# A job filter narrows every match: Harbor's command line names its job, and
+# the proxy's names the job's LiteLLM artifact directory.
+JOB_RE=".*--job-name ${JOB//./\\.}"
+PROXY_JOB_RE=".*artifacts/litellm/${JOB//./\\.}"
+HARBOR_PIDS="$(pids_of "harbor run .*${BLOCK_RE}${JOB_RE}")"
 stop_pids "Harbor job(s) of $(basename "$BLOCK_DIR")" INT $HARBOR_PIDS
 # Anything that ignored the interrupt (or was listed in a dry run) is terminated.
 left="$(for pid in $HARBOR_PIDS; do kill -0 "$pid" 2>/dev/null && echo "$pid"; done)"
@@ -79,8 +88,8 @@ left="$(for pid in $HARBOR_PIDS; do kill -0 "$pid" 2>/dev/null && echo "$pid"; d
 
 # The proxy runs from this block's own Harbor checkout; match the launcher and
 # the litellm server under it.
-PROXY_PIDS="$(pids_of "serve_litellm\.sh.*${BLOCK_RE}" ; pids_of "litellm.*--port.*" | while IFS= read -r pid; do
-    ps -o command= -p "$pid" 2>/dev/null | grep -q -- "${BLOCK_RE}" && echo "$pid"; done)"
+PROXY_PIDS="$(pids_of "serve_litellm\.sh.*${BLOCK_RE}${PROXY_JOB_RE}" ; pids_of "litellm.*--port.*" | while IFS= read -r pid; do
+    ps -o command= -p "$pid" 2>/dev/null | grep -q -- "${BLOCK_RE}${PROXY_JOB_RE}" && echo "$pid"; done)"
 # Harbor gets the full grace to tear environments down; a proxy has no state
 # to lose once no agent is left to serve.
 GRACE_OVERRIDE=30 stop_pids "LiteLLM proxy (es) of $(basename "$BLOCK_DIR")" TERM $PROXY_PIDS
@@ -92,14 +101,16 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         for container in $leftovers; do
             workdir="$(docker inspect "$container" --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' 2>/dev/null)"
             case "$workdir" in
-                "$BLOCK_DIR"/*) say "removing leftover trial container $(docker inspect "$container" --format '{{.Name}}')"; run docker rm -f "$container" >/dev/null ;;
+                "$BLOCK_DIR"/*) [[ -z "$JOB" || "$(basename "$workdir")" == "$JOB"* ]] || continue
+                           say "removing leftover trial container $(docker inspect "$container" --format '{{.Name}}')"; run docker rm -f "$container" >/dev/null ;;
             esac
         done
     fi
     for network in $(docker network ls -q --filter 'label=com.docker.compose.network' 2>/dev/null); do
         workdir="$(docker network inspect "$network" --format '{{ index .Labels "com.docker.compose.project.working_dir" }}' 2>/dev/null)"
         case "$workdir" in
-            "$BLOCK_DIR"/*) say "removing leftover trial network $(docker network inspect "$network" --format '{{.Name}}')"; run docker network rm "$network" >/dev/null ;;
+            "$BLOCK_DIR"/*) [[ -z "$JOB" || "$(basename "$workdir")" == "$JOB"* ]] || continue
+                       say "removing leftover trial network $(docker network inspect "$network" --format '{{.Name}}')"; run docker network rm "$network" >/dev/null ;;
         esac
     done
 fi

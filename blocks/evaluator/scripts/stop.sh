@@ -3,7 +3,7 @@
 # its environments are torn down while the proxy is still up), then remove any
 # leftover trial containers and networks.
 #
-#   bash scripts/stop.sh [--dry-run] [--grace SECONDS]
+#   bash scripts/stop.sh [--job NAME] [--dry-run] [--grace SECONDS]
 #
 # Stops every running job of this block. See scripts/stop_harbor_job.sh at the
 # repo root for the order of operations and why it matters.
