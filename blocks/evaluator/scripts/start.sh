@@ -237,8 +237,18 @@ echo ""
 
 if [[ "$PRINT_COMMAND_ONLY" != "1" ]]; then
   echo "=== upstream completion launch gate ==="
-  PROBE_RC=0
-  bash "$BLOCK_DIR/scripts/probe_llm_completion.sh" || PROBE_RC=$?
+  # Transient upstream latency (measured 3s p50 with 70s outliers on flash
+  # gateways) must not kill a launch: retry the gate a few times before
+  # refusing, per the probe's own "re-probe after ~60s" guidance.
+  PROBE_RC=1
+  PROBE_ATTEMPTS="${EVAL_PROBE_ATTEMPTS:-3}"
+  for _attempt in $(seq 1 "$PROBE_ATTEMPTS"); do
+    PROBE_RC=0
+    bash "$BLOCK_DIR/scripts/probe_llm_completion.sh" && break || PROBE_RC=$?
+    [[ "$_attempt" -lt "$PROBE_ATTEMPTS" ]] || break
+    echo "probe attempt $_attempt/$PROBE_ATTEMPTS failed (rc=$PROBE_RC); retrying in 20s…" >&2
+    sleep 20
+  done
   case "$PROBE_RC" in
     0)
       ;;
@@ -474,7 +484,16 @@ case "$AGENT_NAME" in
   custom-openhands-sdk)  export EVAL_CUSTOM_AGENT_PYTHON="$EVAL_RUNTIME_ROOT/bin/python" ;;
   custom-opencode)       export EVAL_CUSTOM_AGENT_OPENCODE="$EVAL_RUNTIME_ROOT/bin/opencode" ;;
 esac
-LITELLM_HOST_IP="${LITELLM_HOST_IP:-$(hostname -I | awk '{print $1}')}"
+# Portable host IP: hostname -I is Linux-only; macOS uses ipconfig; fall back
+# to host.docker.internal (OrbStack / Docker Desktop both route it to the host).
+if [[ -z "${LITELLM_HOST_IP:-}" ]]; then
+  if hostname -I >/dev/null 2>&1; then
+    LITELLM_HOST_IP="$(hostname -I | awk '{print $1}')"
+  elif command -v ipconfig >/dev/null 2>&1; then
+    LITELLM_HOST_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+  fi
+fi
+LITELLM_HOST_IP="${LITELLM_HOST_IP:-host.docker.internal}"
 [[ -n "$LITELLM_HOST_IP" ]] || { echo "ERROR: could not determine LiteLLM host IP; set LITELLM_HOST_IP explicitly" >&2; exit 1; }
 LITELLM_PORT_RESOLVED="${LITELLM_PORT:-$(cfg runtime_info.input.litellm_proxy.port)}"
 export EVAL_LITELLM_ANTHROPIC_BASE_URL="http://$LITELLM_HOST_IP:$LITELLM_PORT_RESOLVED"

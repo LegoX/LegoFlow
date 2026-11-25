@@ -64,7 +64,7 @@ req = urllib.request.Request(
     },
 )
 try:
-    with urllib.request.urlopen(req, timeout=25) as r:
+    with urllib.request.urlopen(req, timeout=float(os.environ.get("PROBE_TIMEOUT", "25"))) as r:
         server = (r.headers.get("server") or "").lower()
         body = r.read()
         try:

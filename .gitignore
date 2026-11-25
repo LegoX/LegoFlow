@@ -72,6 +72,9 @@ blocks/curator/artifacts/*
 blocks/curator/artifacts/attach/.manifest.lock
 # Crash-leftover atomic-replace temp of the attach manifest.
 blocks/curator/artifacts/attach/manifest.json.tmp
+# The --from-dir source is a nested git clone of the HF dataset (GBs). Left
+# unignored, `git add -A` would record it as an embedded repository gitlink.
+blocks/curator/artifacts/attach/legoflow-swe-git/
 blocks/curator/scripts/jobs/*
 blocks/curator/scripts/.legoflow-curator-*/
 

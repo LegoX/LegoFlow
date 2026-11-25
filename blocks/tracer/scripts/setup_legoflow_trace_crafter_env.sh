@@ -174,8 +174,13 @@ fi
 # Temporarily make the read-only worktree writable so uv can write uv.lock and
 # any cached metadata, then restore the read-only state. Trap on EXIT so we
 # don't leave the worktree writable if uv sync crashes.
+# Owner lookup is portable: GNU stat uses -c '%U', BSD/macOS stat uses -f '%Su'.
+_dir_owner() {
+  if stat -c '%U' "$1" >/dev/null 2>&1; then stat -c '%U' "$1"
+  else stat -f '%Su' "$1"; fi
+}
 SWE_DP_OWNED_BY_US=1
-if [[ ! -w "$SWE_DP_DIR" ]] && [[ "$(stat -c '%U' "$SWE_DP_DIR")" != "$(id -un)" ]]; then
+if [[ ! -w "$SWE_DP_DIR" ]] && [[ "$(_dir_owner "$SWE_DP_DIR")" != "$(id -un)" ]]; then
   SWE_DP_OWNED_BY_US=0
 fi
 relock_swe_dp() {

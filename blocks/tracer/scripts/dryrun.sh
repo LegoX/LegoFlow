@@ -609,6 +609,9 @@ fi
 # shell (see memory: project-legoflow-curator-llm-endpoint) — we downgrade to WARN in that
 # case so the rest of the report stays useful.
 if [[ -n "$MODEL_API_BASE_URL" && -n "$MODEL_API_MODEL" ]]; then
+  # Transient upstream latency (measured 3s p50 with 70s outliers on flash
+  # gateways) must not fail a read-only preflight: retry before concluding.
+  for _probe_attempt in 1 2 3; do
   LLM_PROBE_RESULT="$(MODEL_API_BASE_URL="$MODEL_API_BASE_URL" MODEL_API_KEY="$MODEL_API_KEY" MODEL_API_MODEL="$MODEL_API_MODEL" python3 - <<'PY' 2>&1
 import json, os, sys, urllib.request, urllib.error
 base = os.environ["MODEL_API_BASE_URL"].rstrip("/")
@@ -625,7 +628,7 @@ req  = urllib.request.Request(
     },
 )
 try:
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=float(__import__("os").environ.get("PROBE_TIMEOUT", "12"))) as resp:
         body = json.loads(resp.read().decode("utf-8", "replace"))
 except urllib.error.HTTPError as e:
     print(f"HTTP:{e.code}")
@@ -641,6 +644,9 @@ names = {i for i in ids if i} | {i.rsplit("/", 1)[-1] for i in ids if i}
 print(f"OK:{len(ids)}:{int(want in names)}")
 PY
 )"
+  case "$LLM_PROBE_RESULT" in OK:*|HTTP:*) break ;; esac
+  [[ "$_probe_attempt" == "3" ]] || { sleep 20; continue; }
+  done
   case "$LLM_PROBE_RESULT" in
     OK:*)
       IFS=':' read -r _ n_models has_model <<<"$LLM_PROBE_RESULT"
