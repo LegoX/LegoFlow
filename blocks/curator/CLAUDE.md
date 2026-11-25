@@ -300,6 +300,35 @@ optionality is the cycle-breaker that keeps `/root:run` dispatch deadlock-free):
   `/curator:create-tasks` agent gate: the agent audits the directives, the
   user confirms, then the numbers are applied to the next-run config/profile
   as a reviewable diff — the terminal-curator semantic-audit pattern.
+  - **What counts as supplied.** By default a tag is "already supplied" when
+    the pool holds `supply_satisfaction_threshold` tasks carrying it. That
+    could never fire on a real pool: a tag needs `min_tag_n` evaluated tasks,
+    the evaluated set is a sample of the pool, so any measured tag has far
+    more pool tasks than the threshold. With `targeting.supply_basis: sft` (or
+    `--supply-basis sft`) only tasks a round actually trained on count — the
+    instance list in the trainer's round receipt (`targeting.receipt_path`).
+    Without a receipt nothing is trained yet and every tag has zero supply.
+  - **A first round.** No earlier report means no delta. With
+    `targeting.allow_absolute_weakness: true` (or
+    `--allow-absolute-weakness`) the gate acts on weakness alone (still
+    sample-gated, supply-gated and weak-gated), weakest first. Both choices
+    are recorded in the pre-registered hypothesis (`actuation_basis`,
+    `supply_basis`).
+- **Actuation is mechanical.** Directives carry `target_tags`;
+  `python3 scripts/select_stratified_tasks.py --plan directives_round_NNN.yaml
+  --exclude-ids <eval split> --exclude-level repo --count N --out
+  artifacts/targeting/pool_round_NNN` builds the training pool toward them:
+  strata of a targeted language get `(1 + selection.target_boost)` times their
+  share and tasks carrying a target tag are taken first. `--bands` orders
+  candidates by Tracer's outcome bands (`selection.frontier_path`). Tasks of
+  the frozen evaluation split are never selected — at `task` level, or at
+  `repo` level, which also leaves out every other task of their repositories
+  (training on the repository an evaluation task comes from inflates the score
+  through familiarity alone). A configured split that cannot be read is an
+  error, never a silent skip.
+- **The verdict** (`--close-round --new-report`) records each target tag's
+  sample size on both sides (`n_baseline`, `n_closing`): a tag delta over a
+  few trials, or over two different task sets, should be visible as such.
 - **`runtime_info.input.decontam`** (`enabled: false` until the evaluator's
   identity index exists; `benchmark_index` →
   `../evaluator/artifacts/bench_identity/<base>.identity.json`):

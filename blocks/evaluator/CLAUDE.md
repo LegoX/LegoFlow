@@ -282,6 +282,26 @@ uncommitted loop memory does not survive `--all`); default-mode `clean.sh`
 keeps them unconditionally. Everything else under `artifacts/` stays
 ignored.
 
+## Launch resilience and retries (on by default)
+
+- `runtime_info.input.harbor_job.agent_timeout_multiplier` (default null = follow `timeout_multiplier`): stretches only the agent's execution timeout (Harbor `--agent-timeout-multiplier`). A slow gateway needs hours per trial — 50 gives 30,000 s — without also stretching build and verifier waits.
+- `runtime_info.input.harbor_job.max_concurrent` (default null): operator cap on `n_concurrent`. Independent of it, every launch counts Docker's free network pools (`scripts/docker_capacity.sh`): a trial holds one pool, leaks from interrupted runs are pruned, and `n_concurrent` is lowered to what is free.
+- `runtime_info.input.harbor_job.platform` (default null): one image platform for every environment of the job, e.g. `linux/amd64` on an arm64 host for tasks whose Dockerfiles only build for amd64. The agent then needs an amd64 runtime too — leave `agent.runtime_host_path` empty so the runtime image is mounted.
+- `runtime_info.input.harbor_job.repair_passes` (default 0): after the run, re-run the tasks whose every trial died of infrastructure or gave up after one turn (`scripts/harbor_repair.sh` at the repo root, deciding with `scripts/harbor_trial_status.py`). Each pass is a job of its own named `<job>-rpr<N>`; hand consumers every job that should count.
+- `runtime_info.input.agent.env` (default `{}`): extra agent environment, passed as Harbor `--ae`. For Claude Code: `CLAUDE_CODE_MAX_RETRIES`, `API_TIMEOUT_MS`, `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`.
+- `runtime_info.input.litellm_proxy.guard.enabled` (default true): the proxy never hands the agent a response whose upstream stream was cut. `scripts/legoflow_proxy_guard.py` (repo root) is a LiteLLM callback that re-issues such a request through the proxy before the agent sees it; a text-only first turn of a tool-bearing conversation is re-issued with a forced tool call. Without it a cut stream arrives as HTTP 200 with `stop_reason: end_turn`, the agent takes a one-line preamble as its final answer, and no retry ever sees an error. Its log is `artifacts/litellm/<job>/logs/proxy_guard.jsonl`.
+
+Stop a job with `bash scripts/stop.sh [--job NAME] [--dry-run]`: Harbor first (its own cancellation path tears down the environments it built), then the proxy, then leftover trial containers and networks. The other order leaves agents running against a dead proxy ("Unable to connect to API (ConnectionRefused)"). Without `--job` it stops every running job of this block.
+
+## Evaluation split and paired arms
+
+- **`scripts/freeze_eval_split.py --registry <registry.json> --name <dataset> --out artifacts/eval_split`** freezes the task ids of the benchmark this block evaluates. Tracer and Evaluator draw from the same pool, so without a boundary a model can be trained on the tasks it is scored on; the curator's pool selector excludes the split from every training pool (`selection.eval_split_path`), down to the repository. A frozen split never changes on its own: a second run that would move it is refused unless `--refreeze` is given. `runtime_info.output.eval_split` is the edge; the split is git-tracked loop memory.
+- **`scripts/make_eval_arm.py --baseline-jobs <job> ... --per-stratum 20 --out artifacts/eval_arms/<arm> --name <arm>`** samples a paired arm from prior job outcomes — 20 tasks the baseline solved, 20 it finished without passing, 20 that hit its time limit — round-robin over languages. An ablation is only readable when the new arm re-runs the same tasks. `--rescue` instead picks tasks no baseline trial ever scored (their environment failed every time), for a run under `harbor_job.platform: linux/amd64`. Build the arm's Harbor registry with `scripts/build_pool_registry.py --manifest <arm>/task_ids.txt`.
+
+## RSI loop: the closing evaluation
+
+A round's closing eval must be attributable to what was trained: set `local_model_serving.from_trainer_checkpoint` to the checkpoint the trainer wrote back (`runtime_info.output.checkpoint_path.value` in its profile). `prepare_repeat` copies the round receipt next to it into every trial directory, and `build_weakness_report.py --receipt` keys the measurement to `checkpoint_sha256`. `scripts/rsi_round.sh` (repo root) refuses a closing eval whose profile points elsewhere.
+
 ## Repository Policy
 
 Harbor is a managed local dependency. Do not edit Harbor source inside this Live block. Use `scripts/update_repos.sh` to clone/fetch/checkout the configured ref. The script refuses to update if the Harbor worktree has local modifications.

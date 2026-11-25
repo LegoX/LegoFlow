@@ -57,6 +57,29 @@ instruction-ambiguity audit), `frontier` (mixed → keep mining). Proposals are
 accepted retirements are appended to git-tracked `excluded_tasks.txt` — the
 existing `HARBOR_EXCLUDE_TASKS` namespace — never acted on silently.
 
+## Launch resilience and retries (on by default)
+
+- `runtime_info.input.harbor_job.agent_timeout_multiplier` (default null = follow `timeout_multiplier`): stretches only the agent's execution timeout (Harbor `--agent-timeout-multiplier`). A slow gateway needs hours per trial — 50 gives 30,000 s — without also stretching build and verifier waits.
+- `runtime_info.input.harbor_job.max_concurrent` (default null): operator cap on `n_concurrent`. Independent of it, every launch counts Docker's free network pools (`scripts/docker_capacity.sh`): a trial holds one pool, leaks from interrupted runs are pruned, and `n_concurrent` is lowered to what is free.
+- `runtime_info.input.harbor_job.platform` (default null): one image platform for every environment of the job, e.g. `linux/amd64` on an arm64 host for tasks whose Dockerfiles only build for amd64. The agent then needs an amd64 runtime too — leave `agent.runtime_host_path` empty so the runtime image is mounted.
+- `runtime_info.input.harbor_job.repair_passes` (default 0): after the run, re-run the tasks whose every trial died of infrastructure or gave up after one turn (`scripts/harbor_repair.sh` at the repo root, deciding with `scripts/harbor_trial_status.py`). Each pass is a job of its own named `<job>-rpr<N>`; hand consumers every job that should count.
+- `runtime_info.input.agent.env` (default `{}`): extra agent environment, passed as Harbor `--ae`. For Claude Code: `CLAUDE_CODE_MAX_RETRIES`, `API_TIMEOUT_MS`, `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`.
+- `runtime_info.input.litellm_proxy.guard.enabled` (default true): the proxy never hands the agent a response whose upstream stream was cut. `scripts/legoflow_proxy_guard.py` (repo root) is a LiteLLM callback that re-issues such a request through the proxy before the agent sees it; a text-only first turn of a tool-bearing conversation is re-issued with a forced tool call. Without it a cut stream arrives as HTTP 200 with `stop_reason: end_turn`, the agent takes a one-line preamble as its final answer, and no retry ever sees an error. Its log is `artifacts/litellm/<job>/logs/proxy_guard.jsonl`.
+
+Stop a job with `bash scripts/stop.sh [--job NAME] [--dry-run]` — Harbor first, then the proxy, then leftovers. Without `--job` it stops every running job of this block.
+
+## SFT conversion on real logs
+
+- **OpenCode** reaches the proxy through the OpenAI Responses API. LiteLLM logs those calls as role-less `function_call` / `function_call_output` items with an empty `choices`, which the trace-crafter converter cannot read: every solved OpenCode trial was discarded ("last conversation role must be assistant; got: user") and the yield was 0. `scripts/normalize_oc_responses.py` rebuilds chat-shaped records in a shadow job directory (`<out_dir>/<job>/.oc_shadow`; the source job is read-only) and `convert_trajectories.sh` converts that view for `scaffold: open_code`.
+- **`scripts/sft_quality_gate.py`** runs after every conversion and drops records that cannot teach: fewer than `sft_conversion.min_tool_calls` tool calls, fewer than `min_assistant_turns` assistant turns, an empty final turn, or a final answer that is a bare announcement of an action. IM and LF files stay index-aligned; the counts are in `lf.stats.json` under `quality_gate`.
+- `merge_sft_data.py` and `select_trajectories.py` read the per-record metadata where the LF writer puts it (top of the row) as well as under `meta_info.unique_info`.
+
+Reasoning text is not recoverable on the OpenCode path: the gateway returns reasoning items without text and the Responses-API bridge drops `reasoning_content`, so these records are fast-mode (no `<think>`). Claude Code trajectories keep their reasoning.
+
+## RSI loop: outcome bands
+
+`python3 scripts/build_pool_feedback.py --out artifacts/pool_feedback/frontier_bands.json [--jobs NAME ...]` bands every task Tracer rolled out on by what the rollouts showed — `frontier` (solved in some trials, not others), `saturated`, `impossible`, `unknown` — with the trial counts behind each band. The curator's pool selector uses it to prefer frontier tasks and defer never-solved ones (`runtime_info.output.frontier_bands`). A band describes the harness that produced the trials: build it from jobs with comparable time limits.
+
 ## Repos
 
 - `repos/harbor/` — trajectory generation runtime (managed local-only dependency, gitignored, read-only after checkout)

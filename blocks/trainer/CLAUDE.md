@@ -80,6 +80,28 @@ optional `local_model_serving.from_trainer_checkpoint` edge (the `to:` mirror
 declared in this block's `config.yaml`); serve it with evaluator's
 `scripts/serve_local_model.sh`, never from this block.
 
+## Fake-train (no GPU): the identity checkpoint
+
+`runtime_info.input.training.fake_train: true` runs every data step — dataset
+registration, the train YAML — and then writes no weights: the checkpoint is
+the base model, unchanged. It needs neither a GPU nor the SFT environment (the
+dryrun treats both as warnings in this mode), so the loop can be exercised
+end to end on a CPU-only host. Everything it writes says so:
+
+- `<output_dir>/checkpoint-identity/legoflow_identity_checkpoint.json`
+  (`legoflow.identity_checkpoint.v1`: `fake_train`, `mode: identity`,
+  `base_model`, the round, the data mix and the task ids trained on)
+- `train_results.json` (`fake_train: true`, `train_loss: null`) and
+  `trainer_state.json` (`global_step: 0`), the files STEP 3 and the dashboard
+  read
+- the round receipt, which then carries `training: "identity"` and
+  `base_model`
+
+STEP 3 also writes `runtime_info.output.round_receipt.value` — the receipt's
+path, consumed by the curator's trained-supply check. The receipt lists the
+trained task ids (`instances`, from the LF records' `_instance_id`) so the
+curator can count SFT data per tag.
+
 ## Dashboard
 
 `dashboard/` is a real-time, read-only web UI (React + a Python `server.py`) for

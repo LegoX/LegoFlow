@@ -113,6 +113,14 @@ Required external values per block:
 - `tracer.output.raw_trajectories_dir`: raw agent trajectories under `blocks/tracer/artifacts/jobs/<job>/<task>/agent/litellm-trajectory.jsonl`
 - `tracer.output.sft_data_dir`: LLaMA-Factory LF-format SFT JSON converted from those trajectories at `blocks/tracer/artifacts/sft_data/<job>/lf.json` (produced by `blocks/tracer/scripts/convert_trajectories.sh`, which runs the `legoflow_trace_crafter` converters under their own uv env at `blocks/tracer/artifacts/env/legoflow-trace-crafter-uv`)
 
+**The loop's other outputs** (all conditional, mirrored both ends, inactive by
+default): `evaluator.output.eval_split` (the frozen evaluation split, never
+trained on), `tracer.output.frontier_bands` (what the rollouts showed about each
+task) and `trainer.output.round_receipt` (checkpoint identity and the task ids
+trained on) all feed the curator; `scripts/rsi_round.sh <stage>` runs a round
+as ordered stages. See
+`RSI_RUNBOOK.md`.
+
 **Producer→consumer contract**: tracer consumes tasks from the selected
 local producer's `verifiable_tasks.txt`. SWE selects
 `curator.output.merged_tasks_dir`; terminal curation selects
