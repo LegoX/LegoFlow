@@ -58,6 +58,14 @@ def test_only_tasks_with_no_usable_trial_are_retried(job):
     assert result["reasons"] == {"give_up": 1, "infrastructure_failure": 2}
 
 
+def test_a_dead_agent_scored_zero_by_the_verifier_is_still_a_failure_of_infrastructure(job):
+    trial(job, "retry__killed-1", 0.0, "NonZeroAgentExitCodeError")            # ended by the stall watchdog
+    trial(job, "retry__killed-1", 0.0, "NonZeroAgentExitCodeError", suffix="ghijkl2")
+    trial(job, "retry__crashed-1", 0.0, "NonZeroAgentExitCodeError", suffix="zzzzzz9")   # Harbour retried it; scored 0
+    retry = status.classify(job)["retry"]                                      # keep__failed-1: the agent finished, tests failed
+    assert "retry__killed-1" in retry and "retry__crashed-1" in retry and "keep__failed-1" not in retry
+
+
 def test_a_one_turn_pass_is_a_result_not_a_failure(job):
     trial(job, "keep__quick-1", 1.0, turns=1)
     assert "keep__quick-1" in status.classify(job)["keep"]

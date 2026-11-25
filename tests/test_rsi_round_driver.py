@@ -197,19 +197,23 @@ def test_closing_eval_and_report_follow_the_trained_checkpoint(tree):
     for job in ("closing-20260101000000", "closing-20260101000000-rpr1", "closing-20260101000001"):
         (jobs / job).mkdir(parents=True)
         write(jobs / job / "config.yaml", yaml.safe_dump({"runtime_info": {"input": {"task_source": {"dataset_name": "legoflow-core60"}}}}))
-    write(jobs / "closing-20260101000000" / "result.json", "{}")
-    write(jobs / "closing-20260101000000-rpr1" / "result.json", "{}")
+    # Harbor writes a job's result.json when its first trial finishes; only finished_at ends it
+    write(jobs / "closing-20260101000000" / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
+    write(jobs / "closing-20260101000000-rpr1" / "result.json", json.dumps({"finished_at": "2026-01-01T02:00:00"}))
+    (jobs / "closing-20260101000002").mkdir()
+    write(jobs / "closing-20260101000002" / "result.json", json.dumps({"finished_at": None}))     # still running
     write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "directives_round_001.yaml", "round: 1\n")
     proc = run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing)
     assert proc.returncode == 0, proc.stderr
     call = calls(record)[-1]
     assert f"--jobs {jobs}/closing-20260101000000 {jobs}/closing-20260101000000-rpr1 --dataset legoflow-core60" in call
-    assert f"--receipt {checkpoint.parent}/round_receipt.json" in call and "--prev-directives" in call and "20260101000001" not in call
+    assert f"--receipt {checkpoint.parent}/round_receipt.json" in call and "--prev-directives" in call
+    assert "20260101000001" not in call and "20260101000002" not in call
     # job names given by hand resolve under the jobs directory; an unfinished one is refused
     run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing, RSI_EVAL_CLOSING_JOBS="closing-20260101000000")
     assert f"--jobs {jobs}/closing-20260101000000 --dataset" in calls(record)[-1]
     unfinished = run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing, RSI_EVAL_CLOSING_JOBS="closing-20260101000001")
-    assert unfinished.returncode == 1 and "has no result.json" in unfinished.stderr
+    assert unfinished.returncode == 1 and "has not finished" in unfinished.stderr
 
 
 def test_close_records_the_audit_note_then_the_verdict(tree):

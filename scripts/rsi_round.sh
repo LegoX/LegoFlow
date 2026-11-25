@@ -103,11 +103,17 @@ jobs_of() {  # jobs_of <jobs-dir> <main job name>: the job and its repair passes
     (cd "$1" && ls -d "$main" "$main"-rpr* 2>/dev/null || ls -d "$main") | paste -sd, -
 }
 
-closing_jobs() {  # closing jobs that finished (a job-level result.json)
+# Harbor writes a job's result.json as soon as its first trial finishes; only a
+# non-null finished_at means the job is over.
+job_finished() {  # job_finished <job dir>
+    [[ -f "$1/result.json" ]] && python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("finished_at") else 1)' "$1/result.json" 2>/dev/null
+}
+
+closing_jobs() {  # closing jobs that finished
     local prefix="$1" job
     [[ -n "$prefix" ]] || die "the closing profile sets no harbor_job.job_name_prefix; set RSI_EVAL_CLOSING_JOBS"
     for job in "$evaluator/artifacts/jobs/$prefix"-20*; do
-        [[ -f "$job/result.json" ]] && echo "$job"
+        job_finished "$job" && echo "$job"
     done
     return 0            # "none yet" is a finding for the caller, not a failure here
 }
@@ -189,11 +195,12 @@ case "$STAGE" in
     jobs="$(closing_jobs "$(cfg "$closing" "$evaluator" runtime_info.input.harbor_job.job_name_prefix)" | paste -sd' ' -)"
     [[ -z "${RSI_EVAL_CLOSING_JOBS:-}" ]] || jobs="$RSI_EVAL_CLOSING_JOBS"
     [[ -n "$jobs" ]] || die "no finished closing-eval job under $evaluator/artifacts/jobs"
+    say "closing jobs: $jobs"
     # Job names given by hand resolve under the jobs directory.
     paths=()
     for job in $jobs; do
         [[ -f "$job/result.json" ]] || job="$evaluator/artifacts/jobs/$(basename "$job")"
-        [[ -f "$job/result.json" ]] || die "closing-eval job has no result.json: $job"
+        job_finished "$job" || die "closing-eval job has not finished (no finished_at in $job/result.json)"
         paths+=("$job")
     done
     jobs="${paths[*]}"

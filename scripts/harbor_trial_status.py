@@ -85,18 +85,20 @@ def trial_state(trial: Path, max_one_turn: int) -> str:
     if not isinstance(result, dict) or not result.get("task_name"):
         return "infra"
     reward = (result.get("verifier_result") or {}).get("rewards", {}).get("reward")
-    if reward is not None:
-        exception = (result.get("exception_info") or {}).get("exception_type")
-        if exception in NOT_REPAIRED:
-            return "keep"
-        turns = agent_turns(trial)
-        if reward != 1.0 and turns is not None and turns <= max_one_turn:
-            return "give_up"
-        return "valid"
     exception = (result.get("exception_info") or {}).get("exception_type")
     if exception in NOT_REPAIRED:
-        return "keep"
-    return "infra"
+        return "keep"           # a full budget was spent and would only be spent again
+    if exception:
+        # The agent process died (crash, killed by the stall watchdog, lost its
+        # environment). The verifier still scores the repository it left behind,
+        # but that 0 is not a measurement of the model.
+        return "infra"
+    if reward is None:
+        return "infra"
+    turns = agent_turns(trial)
+    if reward != 1.0 and turns is not None and turns <= max_one_turn:
+        return "give_up"
+    return "valid"
 
 
 def classify(job_dir: Path, max_one_turn: int = 1) -> dict:

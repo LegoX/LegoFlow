@@ -96,6 +96,8 @@ runtime_info:
       platform: null                      # image platform for every environment of the job, e.g. linux/amd64 on an
                                         # arm64 host for tasks whose images only build for amd64 (then use an
                                         # amd64 agent runtime image, not a host path)
+      stall_timeout_minutes: 45          # an agent with no LLM call and no command running this long has stalled
+                                        # (scripts/harbor_stall_watchdog.sh ends it so Harbor retries the trial); 0 = off
       repair_passes: 0                    # >0 = after the run, re-run tasks whose every trial died of infrastructure
                                         # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
       samples_per_task: 1              # >=2 = best-of-n campaign: that many sequential sample jobs re-run every

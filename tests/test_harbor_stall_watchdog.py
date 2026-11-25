@@ -1,0 +1,174 @@
+"""scripts/harbor_stall_watchdog.sh: end a stalled agent so Harbor reruns the trial.
+
+Docker is a stand-in that answers from files, so these tests say nothing about
+Harbor and everything about what the watchdog decides and who it kills.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+WATCHDOG = REPO / "scripts" / "harbor_stall_watchdog.sh"
+
+FAKE_DOCKER = """#!/usr/bin/env bash
+# stand-in for docker: state and process tables come from the directory in FAKE_DIR
+set -euo pipefail
+case "$1" in
+    inspect) [[ -f "$FAKE_DIR/${@: -1}.running" ]] && echo true || echo false ;;
+    exec)
+        if [[ "$3" == kill ]]; then echo "$2 $4 $5" >>"$FAKE_DIR/kills.log"; exit 0; fi
+        cat "$FAKE_DIR/$2.ps" ;;
+    *) exit 0 ;;
+esac
+"""
+AGENT = "/opt/custom-agent-runtime/opencode/opencode-home/glibc/bin/opencode --model=openai/m run"
+PS_IDLE = f"""  PID  PPID COMMAND
+    1     0 sleep infinity
+  148     0 bash -c set -o pipefail; CUSTOM_AGENT_RUNTIME_ROOT=/opt/custom-agent-runtime/opencode; ... | tee /logs/agent/opencode.txt
+  169   148 {AGENT}
+  170   148 tee /logs/agent/opencode.txt
+"""
+PS_BUSY = PS_IDLE + "  200   169 bash -c mvn -q test\n"
+
+
+@pytest.fixture
+def world(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text(FAKE_DOCKER)
+    (bin_dir / "docker").chmod(0o755)
+    job = tmp_path / "job"
+    sixty_minutes_ago = time.time() - 3600
+
+    def trial(name: str, idle: bool, ps: str | None = None, finished: bool = False) -> None:
+        folder = job / f"{name}__abcdef1"
+        (folder / "agent").mkdir(parents=True)
+        (folder / "trial.log").write_text("")
+        (folder / "agent" / "litellm-trajectory.jsonl").write_text("{}\n")
+        if idle:
+            for path in folder.rglob("*"):
+                os.utime(path, (sixty_minutes_ago, sixty_minutes_ago))
+            os.utime(folder, (sixty_minutes_ago, sixty_minutes_ago))
+        if ps is not None:
+            (tmp_path / f"{name.lower()}__abcdef1-main-1.ps").write_text(ps)
+            (tmp_path / f"{name.lower()}__abcdef1-main-1.running").write_text("")
+        if finished:
+            (folder / "result.json").write_text("{}")
+
+    return tmp_path, job, trial
+
+
+def start(tmp_path: Path, *args: str) -> subprocess.Popen:
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "FAKE_DIR": str(tmp_path)}
+    command = " ".join(f"'{part}'" for part in (str(WATCHDOG), str(REPO / "blocks/tracer"), "--job", str(tmp_path / "job"),
+                                                 "--interval", "1", "--grace", "1", *args))
+    # a starter that lives as long as the test needs it
+    return subprocess.Popen(["bash", "-c", f"({command}) & wd=$!; sleep 8; kill $wd 2>/dev/null; wait $wd; true"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def kills(tmp_path: Path) -> list[str]:
+    path = tmp_path / "kills.log"
+    # one line per signal: "<container> <-TERM|-KILL> <pid>"
+    return [line.removeprefix("exec ") for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_it_ends_only_the_agent_of_a_stalled_trial(world):
+    tmp_path, job, trial = world
+    trial("stalled__task-1", idle=True, ps=PS_IDLE)
+    trial("busy__task-2", idle=True, ps=PS_BUSY)          # a build is running under the agent
+    trial("fresh__task-3", idle=False, ps=PS_IDLE)
+    trial("finished__task-4", idle=True, ps=PS_IDLE, finished=True)
+    proc = start(tmp_path)
+    proc.wait(timeout=40)
+    log = (job / "stall_watchdog.log").read_text()
+    # ended once — TERM, then KILL when the agent is still there — not on every pass
+    assert sorted(kills(tmp_path)) == ["stalled__task-1__abcdef1-main-1 -KILL 169", "stalled__task-1__abcdef1-main-1 -TERM 169"]
+    assert all("task-1" in line for line in kills(tmp_path)), kills(tmp_path)
+    assert "busy__task-2__abcdef1: idle" in log and "a command is running; left alone" in log
+    assert "task-3" not in log and "task-4" not in log
+
+
+def test_a_trial_whose_container_is_gone_is_left_alone(world):
+    tmp_path, job, trial = world
+    trial("stalled__task-1", idle=True)                   # no process table, not running
+    proc = start(tmp_path)
+    proc.wait(timeout=40)
+    assert kills(tmp_path) == [] and "stalled" not in (job / "stall_watchdog.log").read_text()
+
+
+def test_dry_run_decides_but_does_nothing(world):
+    tmp_path, job, trial = world
+    trial("stalled__task-1", idle=True, ps=PS_IDLE)
+    proc = start(tmp_path, "--dry-run")
+    proc.wait(timeout=40)
+    assert kills(tmp_path) == []
+    assert "would end agent pid(s) 169" in (job / "stall_watchdog.log").read_text()
+
+
+def test_a_running_job_counts_as_unfinished_however_early_harbor_wrote_its_result(world):
+    tmp_path, job, trial = world
+    trial("stalled__task-1", idle=True, ps=PS_IDLE)
+    # Harbor writes the job's result.json when the first trial finishes and fills finished_at at the end
+    (job / "result.json").write_text('{"finished_at": null, "stats": {"n_trials": 1}}')
+    proc = start(tmp_path, "--dry-run")
+    proc.wait(timeout=40)
+    assert "would end agent pid(s) 169" in (job / "stall_watchdog.log").read_text()
+    assert "job finished; exiting" not in (job / "stall_watchdog.log").read_text()
+
+
+def test_a_finished_job_needs_no_watchdog(world):
+    tmp_path, job, trial = world
+    trial("stalled__task-1", idle=True, ps=PS_IDLE)
+    (job / "result.json").write_text('{"finished_at": "2026-01-01T01:00:00"}')
+    proc = start(tmp_path)
+    proc.wait(timeout=40)
+    assert kills(tmp_path) == [] and "job finished; exiting" in (job / "stall_watchdog.log").read_text()
+
+
+@pytest.mark.parametrize("flag,value", [("--idle-minutes", "0"), ("--idle-minutes", "x"), ("--grace", "-1"), ("--interval", "0")])
+def test_it_refuses_settings_that_would_kill_eagerly(tmp_path, flag, value):
+    (tmp_path / "job").mkdir()
+    proc = subprocess.run(["bash", str(WATCHDOG), str(REPO / "blocks/tracer"), "--job", str(tmp_path / "job"), flag, value],
+                         capture_output=True, text=True)
+    assert proc.returncode == 2 and "positive integers" in proc.stderr
+
+
+def copy_into_harness(block: Path, root: Path) -> None:
+    root.mkdir(exist_ok=True)
+    shutil.copy2(REPO / "scripts" / "harbor_stall_watchdog.sh", root / "harbor_stall_watchdog.sh")
+
+
+def test_the_evaluator_starts_it_only_when_configured(tmp_path):
+    from test_evaluator_repeats import make_stub_tree, run_start_sh
+    import yaml
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    copy_into_harness(block, block.parents[1] / "scripts")
+    config_path = block / "config.yaml"
+    config = yaml.safe_load(config_path.read_text())
+
+    config["runtime_info"]["input"]["harbor_job"]["stall_timeout_minutes"] = 0
+    config_path.write_text(yaml.safe_dump(config))
+    proc = run_start_sh(block, state)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    job = next((block / "artifacts" / "jobs").glob("harnessjob-*"))
+    assert not (job / "stall_watchdog.log").exists()
+
+    config["runtime_info"]["input"]["harbor_job"]["stall_timeout_minutes"] = 5
+    config_path.write_text(yaml.safe_dump(config))
+    proc = run_start_sh(block, state)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    newest = max((block / "artifacts" / "jobs").glob("harnessjob-*"), key=lambda path: path.stat().st_mtime)
+    log = (newest / "stall_watchdog.log").read_text()
+    assert "watchdog started: idle threshold 5 min" in log
+    # and it was stopped again when the launcher finished
+    time.sleep(1)
+    alive = subprocess.run(["pgrep", "-f", f"harbor_stall_watchdog.sh .* --job {newest} "], capture_output=True, text=True).stdout
+    assert alive.strip() == "", alive

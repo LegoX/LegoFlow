@@ -957,7 +957,18 @@ PY
   fi
   echo "" | tee -a "$LOG_FILE"
 
+  # Stall watchdog (harbor_job.stall_timeout_minutes): an agent with no LLM call
+  # and no command running for that long is waiting on a connection that will
+  # never answer; ending it lets Harbor's own retry rerun the trial.
+  local stall_watchdog_pid=""
+  local stall_minutes
+  stall_minutes="$(cfg runtime_info.input.harbor_job.stall_timeout_minutes)"
+  if [[ "$stall_minutes" =~ ^[1-9][0-9]*$ ]]; then
+    bash "$BLOCK_DIR/../../scripts/harbor_stall_watchdog.sh" "$BLOCK_DIR" --job "$SAMPLE_JOB_DIR" --idle-minutes "$stall_minutes" &
+    stall_watchdog_pid=$!
+  fi
   (cd "$HARBOR_DIR" && bash -lc "$RUN_COMMAND") 2>&1 | tee -a "$LOG_FILE"
+  [[ -z "$stall_watchdog_pid" ]] || kill "$stall_watchdog_pid" 2>/dev/null || true
 
   # Stop this job's proxy before converting and before the next job starts:
   # the next proxy reuses the same port, and a lingering listener would be

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# End the agent of a trial that has stalled, so Harbor's own retry reruns it.
+#
+#   bash scripts/harbor_stall_watchdog.sh <block-dir> --job <job-dir> [--idle-minutes N] [--interval S] [--grace S] [--dry-run]
+#
+# An agent is stalled when it has completed no LLM call and written nothing to
+# its transcript for --idle-minutes, AND no command of its own is running. That
+# combination has exactly one cause: the agent is waiting on a connection that
+# will never answer. OpenCode has no request timeout, so once such a request
+# is sent it waits until the agent time limit — with a 30,000 s budget that is
+# eight hours of a container slot for a trial that can only end as a timeout.
+#
+# A long command (a build, a test suite) has a process of its own under the
+# agent and is never touched. A slow LLM call returns within the proxy's own
+# per-attempt timeout, well under the default idle threshold.
+#
+# The agent process is sent SIGTERM, then SIGKILL after a grace period. Harbor
+# sees the agent exit non-zero, records a retryable agent error and reruns the
+# trial (its own max_retries; scripts/harbor_repair.sh afterwards). Every action
+# is appended to <job-dir>/stall_watchdog.log.
+#
+# The loop ends when the job is finished, or when the process that started it is
+# gone. Harbor writes the job's result.json as soon as the first trial finishes
+# and keeps updating it; only a non-null finished_at marks the end.
+set -uo pipefail
+
+BLOCK_DIR="${1:?usage: harbor_stall_watchdog.sh <block-dir> --job <job-dir> [--idle-minutes N] [--interval S] [--dry-run]}"
+shift
+JOB=""
+IDLE_MINUTES=45
+INTERVAL=60
+GRACE=20
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --job) JOB="${2:?--job needs a job directory}"; shift ;;
+        --idle-minutes) IDLE_MINUTES="${2:?--idle-minutes needs a number}"; shift ;;
+        --interval) INTERVAL="${2:?--interval needs a number}"; shift ;;
+        --grace) GRACE="${2:?--grace needs a number}"; shift ;;
+        --dry-run) DRY_RUN=1 ;;
+        *) echo "harbor_stall_watchdog.sh: unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+[[ -n "$JOB" && -d "$JOB" ]] || { echo "harbor_stall_watchdog.sh: --job must name an existing job directory" >&2; exit 2; }
+[[ "$IDLE_MINUTES" =~ ^[1-9][0-9]*$ && "$INTERVAL" =~ ^[1-9][0-9]*$ && "$GRACE" =~ ^[0-9]+$ ]] || {
+    echo "harbor_stall_watchdog.sh: --idle-minutes and --interval must be positive integers, --grace a non-negative one" >&2; exit 2; }
+DOCKER="${HARBOR_DOCKER:-docker}"
+LOG="$JOB/stall_watchdog.log"
+PARENT=$PPID
+KILLED=" "      # trials already ended in this run: Harbor needs a moment to react
+
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"; }
+command -v "$DOCKER" >/dev/null 2>&1 || { echo "harbor_stall_watchdog.sh: $DOCKER not found" >&2; exit 2; }
+
+job_finished() {
+    [[ -f "$JOB/result.json" ]] && python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("finished_at") else 1)' "$JOB/result.json" 2>/dev/null
+}
+
+# container <trial name>: Harbor names the trial's compose project after the
+# trial (lower-cased, any other character becomes "-").
+container_of() { printf '%s' "$1" | tr -c 'a-zA-Z0-9_-' '-' | tr 'A-Z' 'a-z'; }
+
+# running <container>: 0 when the container exists and is running.
+running() { [[ "$("$DOCKER" inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]; }
+
+# processes <container>: "pid ppid args" lines from inside the container.
+processes() { "$DOCKER" exec "$1" sh -c 'ps -eo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args' 2>/dev/null; }
+
+# True when a command of the agent's own is running under it.
+has_tool_running() {  # <ps lines> <agent pids...>
+    local lines="$1"; shift
+    local pid ppid _
+    while read -r pid ppid _; do
+        [[ -n "${pid:-}" ]] || continue
+        for agent in "$@"; do [[ "$ppid" == "$agent" ]] && return 0; done
+    done <<<"$lines"
+    return 1
+}
+
+# agent_pids <ps lines>: the agent processes — they run from the mounted
+# runtime; their wrappers (bash -c, tee) do not match.
+agent_pids() {
+    local pid _ args
+    while read -r pid _ args; do
+        [[ -n "${pid:-}" && "$args" == *"/opt/custom-agent-runtime/"* && "$args" != *"bash -c"* && "$args" != *"ps -eo"* ]] && echo "$pid"
+    done <<<"$1"
+}
+
+newest_write() {  # newest_write <trial dir>: seconds since the agent last wrote anything
+    local newest="" path
+    for path in "$1/agent/litellm-trajectory.jsonl" "$1"/agent/*.txt "$1/trial.log"; do
+        [[ -f "$path" ]] || continue
+        [[ -z "$newest" || "$path" -nt "$newest" ]] && newest="$path"
+    done
+    [[ -n "$newest" ]] && echo "$(( $(date +%s) - $(stat -f %m "$newest" 2>/dev/null || stat -c %Y "$newest") ))" || echo 0
+}
+
+log "watchdog started: idle threshold ${IDLE_MINUTES} min, every ${INTERVAL} s$( [[ "$DRY_RUN" == 1 ]] && echo ' (dry run)')"
+while ! job_finished; do
+    kill -0 "$PARENT" 2>/dev/null || { log "starter is gone; exiting"; exit 0; }
+    for trial in "$JOB"/*/; do
+        trial="${trial%/}"
+        [[ -f "$trial/trial.log" && ! -f "$trial/result.json" && -d "$trial/agent" ]] || continue
+        name="$(basename "$trial")"
+        [[ " $KILLED " == *" $name "* ]] && continue
+        idle=$(( $(newest_write "$trial") / 60 ))
+        (( idle >= IDLE_MINUTES )) || continue
+        container="$(container_of "$name")-main-1"
+        running "$container" || continue
+        ps_lines="$(processes "$container")"
+        pids=($(agent_pids "$ps_lines"))
+        [[ ${#pids[@]} -gt 0 ]] || continue
+        if has_tool_running "$ps_lines" "${pids[@]}"; then
+            log "$name: idle ${idle} min but a command is running; left alone"
+            continue
+        fi
+        if [[ "$DRY_RUN" == 1 ]]; then
+            log "$name: stalled ${idle} min with no command running; would end agent pid(s) ${pids[*]}"
+            echo "$name stalled ${idle} min; would end agent pid(s) ${pids[*]}"
+            continue
+        fi
+        log "$name: stalled ${idle} min with no command running; ending agent pid(s) ${pids[*]}"
+        KILLED+="$name "
+        for pid in "${pids[@]}"; do "$DOCKER" exec "$container" kill -TERM "$pid" >/dev/null 2>&1 || true; done
+        sleep "$GRACE"
+        for pid in "${pids[@]}"; do "$DOCKER" exec "$container" kill -KILL "$pid" >/dev/null 2>&1 || true; done
+    done
+    sleep "$INTERVAL"
+done
+log "job finished; exiting"

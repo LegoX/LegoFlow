@@ -1030,6 +1030,17 @@ run_single_repeat() {
     python3 "$BLOCK_DIR/../terminal-curator/scripts/publication.py" --registry "$REGISTRY_ABS" || return $?
   fi
 
+  # Stall watchdog (harbor_job.stall_timeout_minutes): an agent with no LLM call
+  # and no command running for that long is waiting on a connection that will
+  # never answer; ending it lets Harbor's own retry rerun the trial.
+  # (Plain assignments, not `local`: this launch section is also executed on its
+  # own by tests/test_evaluator_terminal_registry.py.)
+  stall_watchdog_pid=""
+  stall_minutes="$(cfg runtime_info.input.harbor_job.stall_timeout_minutes 2>/dev/null || true)"
+  if [[ "$stall_minutes" =~ ^[1-9][0-9]*$ ]]; then
+    bash "$BLOCK_DIR/../../scripts/harbor_stall_watchdog.sh" "$BLOCK_DIR" --job "$REPEAT_JOB_DIR" --idle-minutes "$stall_minutes" &
+    stall_watchdog_pid=$!
+  fi
   set +e
   (cd "$HARBOR_DIR" && bash -c "$RUN_COMMAND") 2>&1 | tee -a "$LOG_FILE"
   PIPE_STATUS=("${PIPESTATUS[@]}")
@@ -1046,6 +1057,7 @@ run_single_repeat() {
     echo "WARNING: Harbor command exited with rc=$HARBOR_RC (tee rc=$TEE_RC); analyzing any partial results before exit." | tee -a "$LOG_FILE"
   fi
   echo "Expected trajectory files: $EVAL_TRAJECTORY_FILE_PATTERN" | tee -a "$LOG_FILE"
+  [[ -z "$stall_watchdog_pid" ]] || kill "$stall_watchdog_pid" 2>/dev/null || true
 
   # Post-hoc job analysis: write attribution/scoring into <job_dir>/analysis/ so the
   # dashboard can render it. Opt-out via runtime_info.input.job_analysis.enabled: false.
