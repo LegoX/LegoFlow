@@ -21,6 +21,9 @@ meta_info:
       benchmark_identity_index:
         to: curator.input.decontam.benchmark_index
         when: {curator.input.decontam.enabled: true}
+      eval_split:
+        to: curator.input.selection.eval_split_path
+        when: {curator.input.selection.exclude_eval_split: true}
 
   resources:
     ip: local
@@ -69,6 +72,9 @@ runtime_info:
       config_template: scripts/serve_llm/litellm_config.example.yaml
       port: 4101
       master_key: legoflow-local-proxy-key     # local proxy credential; not an upstream secret
+      guard:
+        enabled: true                           # never hand the agent a response whose upstream stream was cut; the
+                                                # callback re-issues it (scripts/legoflow_proxy_guard.py at the repo root)
 
     task_source:
       provider: harbor_registry                # benchmark catalog: CLAUDE.md "Benchmark Selection"
@@ -85,6 +91,11 @@ runtime_info:
       n_tasks: null                            # null = full benchmark; int = smoke cap
       max_retries: 2
       timeout_multiplier: 1
+      agent_timeout_multiplier: null          # null = follow timeout_multiplier; a number stretches only the agent's
+                                              # execution timeout (e.g. 50 = 30,000 s on a slow gateway), not build/verifier waits
+      max_concurrent: null                    # optional operator cap on n_concurrent (host container limit)
+      repair_passes: 0                        # >0 = after the run, re-run tasks whose every trial died of infrastructure
+                                            # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
       repeats: 1                               # RSI loop: k variance-gated repeats of the same (checkpoint, dataset);
                                                # 1 = pre-loop single pass
 
@@ -103,6 +114,8 @@ runtime_info:
       runtime_host_path: artifacts/runtime/openhands-sdk
       max_turns: 200
       temperature: 1.0
+      env: {}                                 # extra agent environment, passed as Harbor --ae (scaffold-specific knobs;
+                                              # for Claude Code e.g. CLAUDE_CODE_MAX_RETRIES, API_TIMEOUT_MS, CLAUDE_CODE_EFFORT_LEVEL)
 
     env_extra:
       HARBOR_EXCLUDE_TASKS: ""                 # space-separated task IDs to skip (prior timeouts/OOMs)
@@ -121,3 +134,6 @@ runtime_info:
     benchmark_identity_index:
       description: Identity decontamination index (per-benchmark task identity keyed on owner__repo-pr-N; built by scripts/build_identity_index.py) — consumed conditionally by curator's decontam
       path: artifacts/bench_identity
+    eval_split:
+      description: Frozen evaluation split (eval_task_ids.txt + eval_split.meta.json; scripts/freeze_eval_split.py) — the tasks the loop scores on and the curator's pool selector never trains on
+      path: artifacts/eval_split

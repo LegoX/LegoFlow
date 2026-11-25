@@ -183,9 +183,13 @@ general_settings.update({
 })
 data["general_settings"] = general_settings
 litellm_settings = data.get("litellm_settings") or {}
+callbacks = ["trajectory_logger.trajectory_logger"]
+if (proxy.get("guard") or {}).get("enabled", True):
+    # Never hand the agent a cut upstream stream as a finished answer.
+    callbacks.append("legoflow_proxy_guard.proxy_guard")
 litellm_settings.update({
     "drop_params": True,
-    "callbacks": "trajectory_logger.trajectory_logger",
+    "callbacks": callbacks,
     "use_chat_completions_url_for_anthropic_messages": True,
 })
 data["litellm_settings"] = litellm_settings
@@ -197,8 +201,9 @@ with os.fdopen(fd, "w", encoding="utf-8") as fh:
 PY
 }
 
+# Print KEY=VALUE lines for one config mapping (default: env_extra).
 export_run_environment() {
-  python3 - "$CONFIG" <<'PY'
+  python3 - "$CONFIG" "${1:-runtime_info.input.env_extra}" <<'PY'
 import re
 import sys
 
@@ -211,9 +216,12 @@ except ImportError:
 with open(sys.argv[1], encoding="utf-8") as fh:
     data = yaml.safe_load(fh) or {}
 
-env = (((data.get("runtime_info") or {}).get("input") or {}).get("env_extra") or {})
+env = data
+for part in sys.argv[2].split("."):
+    env = env.get(part) if isinstance(env, dict) else None
+env = env or {}
 if not isinstance(env, dict):
-    print("ERROR: runtime_info.input.env_extra must be a mapping", file=sys.stderr)
+    print(f"ERROR: runtime_info.input.{sys.argv[2].split('.', 1)[-1]} must be a mapping", file=sys.stderr)
     sys.exit(2)
 
 for key, value in env.items():
@@ -310,6 +318,24 @@ TIMEOUT_MULTIPLIER="$(cfg runtime_info.input.harbor_job.timeout_multiplier)"
 REPEATS_RAW="$(cfg runtime_info.input.harbor_job.repeats)"
 MAX_TURNS="$(cfg runtime_info.input.agent.max_turns)"
 TEMPERATURE="$(cfg runtime_info.input.agent.temperature)"
+# Optional: stretch only the agent's execution timeout (a slow gateway needs
+# hours per trial, but build/verifier waits should not grow with it).
+AGENT_TIMEOUT_MULTIPLIER="$(cfg runtime_info.input.harbor_job.agent_timeout_multiplier)"
+MAX_CONCURRENT="$(cfg runtime_info.input.harbor_job.max_concurrent)"
+# Optional operator cap: a host can only run so many task containers at once.
+CAPACITY_ARGS=()
+[[ "$PRINT_COMMAND_ONLY" == "1" ]] || CAPACITY_ARGS=(--prune)
+DOCKER_CAPACITY="$(bash "$BLOCK_DIR/../../scripts/docker_capacity.sh" ${CAPACITY_ARGS[@]+"${CAPACITY_ARGS[@]}"} 2>/dev/null || true)"
+if [[ "$DOCKER_CAPACITY" =~ ^[0-9]+$ ]]; then
+  [[ "$DOCKER_CAPACITY" -ge 1 ]] || { echo "ERROR: Docker has no free network pool for a new trial environment (leaked networks? see docker network ls)" >&2; exit 1; }
+  if [[ "$DOCKER_CAPACITY" -lt "$N_CONCURRENT" ]]; then
+    echo "WARNING: n_concurrent lowered from $N_CONCURRENT to $DOCKER_CAPACITY: that is how many Docker network pools are free" >&2
+    N_CONCURRENT="$DOCKER_CAPACITY"
+  fi
+fi
+if [[ "$MAX_CONCURRENT" =~ ^[1-9][0-9]*$ && "$N_CONCURRENT" -gt "$MAX_CONCURRENT" ]]; then
+  N_CONCURRENT="$MAX_CONCURRENT"
+fi
 
 [[ -n "$HARBOR_PATH_RAW" ]] || { echo "ERROR: meta_info.repositories.harbor.path is empty" >&2; exit 1; }
 [[ -n "$DATASET_NAME" ]] || { echo "ERROR: runtime_info.input.task_source.dataset_name is empty" >&2; exit 1; }
@@ -536,11 +562,22 @@ build_run_command() {
       EXTRA_ARGS="$EXTRA_ARGS --exclude-task-name $(printf '%q' "$_excl_task")"
     done
   fi
+  EXTRA_ARGS="$EXTRA_ARGS${REPAIR_EXCLUDE_ARGS:+ $REPAIR_EXCLUDE_ARGS}"
   # no_hack: allow agent egress only to the LiteLLM host (task.toml allowlist is empty by default).
   if [[ "$NO_HACK" == "true" ]]; then
     AGENT_ALLOWED_LLM_HOST="${AGENT_ALLOWED_LLM_HOST:-$LITELLM_HOST_IP}"
     EXTRA_ARGS="$EXTRA_ARGS --agent-extra-allowed-host $(printf '%q' "$AGENT_ALLOWED_LLM_HOST")"
   fi
+  AGENT_TIMEOUT_ARG=""
+  if [[ -n "$AGENT_TIMEOUT_MULTIPLIER" ]]; then
+    AGENT_TIMEOUT_ARG=" --agent-timeout-multiplier $(printf '%q' "$AGENT_TIMEOUT_MULTIPLIER")"
+  fi
+  # Optional scaffold knobs passed as agent environment (for Claude Code e.g.
+  # CLAUDE_CODE_MAX_RETRIES, API_TIMEOUT_MS, CLAUDE_CODE_EFFORT_LEVEL).
+  EXTRA_AGENT_ENV_ARGS=""
+  while IFS= read -r agent_env_kv; do
+    [[ -n "$agent_env_kv" ]] && EXTRA_AGENT_ENV_ARGS+=" --ae $(printf '%q' "$agent_env_kv")"
+  done < <(export_run_environment runtime_info.input.agent.env)
   # Per-agent kwargs/env flags. MAX_TURNS is reused as max_iterations for openhands-sdk (same semantics).
   # openhands-sdk uses litellm internally and needs a provider-prefixed model name.
   case "$AGENT_NAME" in
@@ -638,7 +675,7 @@ else:
     }]
 print(json.dumps(mounts))
 PY
-)\" --model $(printf '%q' "$HARBOR_MODEL_NAME") --n-concurrent $(printf '%q' "$N_CONCURRENT")${EXTRA_ARGS} --timeout-multiplier $(printf '%q' "$TIMEOUT_MULTIPLIER") --max-retries $(printf '%q' "$MAX_RETRIES") --ak version=$(printf '%q' "$AGENT_VERSION")${AGENT_FLAGS}"
+)\" --model $(printf '%q' "$HARBOR_MODEL_NAME") --n-concurrent $(printf '%q' "$N_CONCURRENT")${EXTRA_ARGS} --timeout-multiplier $(printf '%q' "$TIMEOUT_MULTIPLIER")${AGENT_TIMEOUT_ARG} --max-retries $(printf '%q' "$MAX_RETRIES") --ak version=$(printf '%q' "$AGENT_VERSION")${AGENT_FLAGS} ${EXTRA_AGENT_ENV_ARGS}"
 }
 
 LITELLM_TEMPLATE_RAW="$(cfg runtime_info.input.litellm_proxy.config_template)"
@@ -665,6 +702,24 @@ prepare_repeat() {
   REPEAT_JOB_NAME="${JOB_NAME}${suffix}"
   REPEAT_JOB_DIR_RAW="${JOB_DIR_RAW}${suffix}"
   REPEAT_JOB_DIR="$(abspath "$REPEAT_JOB_DIR_RAW")"
+  # scripts/harbor_repair.sh sets EVAL_REPAIR_OF to re-run, as a job of their
+  # own, the tasks a finished job could not measure.
+  REPAIR_EXCLUDE_ARGS=""
+  if [[ -n "${EVAL_REPAIR_OF:-}" ]]; then
+    local main_dir main_name
+    main_dir="$(abspath "$EVAL_REPAIR_OF")"
+    main_name="$(basename "$main_dir")"
+    main_name="${main_name%-rpr*}"
+    [[ -d "$main_dir" && "$main_name" == "$JOB_NAME_PREFIX"-* ]] || {
+      echo "ERROR: EVAL_REPAIR_OF=$EVAL_REPAIR_OF is not a job of this profile (prefix $JOB_NAME_PREFIX)" >&2; return 1; }
+    local repair_pass
+    repair_pass=$(( $(find "$HARBOR_JOBS_DIR" -maxdepth 1 -name "${main_name}-rpr*" | wc -l | tr -d ' ') + 1 ))
+    REPEAT_JOB_NAME="${main_name}-rpr${repair_pass}"
+    REPEAT_JOB_DIR_RAW="${HARBOR_JOBS_DIR_RAW%/}/${REPEAT_JOB_NAME}"
+    REPEAT_JOB_DIR="$(abspath "$REPEAT_JOB_DIR_RAW")"
+    REPAIR_EXCLUDE_ARGS="$(python3 "$BLOCK_DIR/../../scripts/harbor_trial_status.py" --job-dir "$main_dir" | sed -n 's/^EXCLUDE_ARGS=//p')" || return 1
+    echo "repair job for $main_name: re-running what it could not measure; excluding $(wc -w <<<"$REPAIR_EXCLUDE_ARGS" | tr -d ' ') task argument(s)" >&2
+  fi
   export EVAL_JOB_NAME="$REPEAT_JOB_NAME"
   export EVAL_JOB_DIR="$REPEAT_JOB_DIR"
   export EVAL_TRAJECTORY_FILE_PATTERN="$REPEAT_JOB_DIR/<task-id>/agent/litellm-trajectory.jsonl"
@@ -690,6 +745,11 @@ prepare_repeat() {
   LITELLM_CONFIG_PATH="$LITELLM_ARTIFACT_DIR/${LITELLM_CONFIG_NAME}.yaml"
   mkdir -p "$LITELLM_ARTIFACT_DIR" || return 1
   cp "$TRAJECTORY_LOGGER_SOURCE" "$LITELLM_ARTIFACT_DIR/trajectory_logger.py" || return 1
+  PROXY_GUARD_ENABLED="$(cfg runtime_info.input.litellm_proxy.guard.enabled)"
+  if [[ "$PROXY_GUARD_ENABLED" != "false" ]]; then
+    # LiteLLM imports config callbacks from the config file's directory.
+    cp "$BLOCK_DIR/../../scripts/legoflow_proxy_guard.py" "$LITELLM_ARTIFACT_DIR/legoflow_proxy_guard.py" || return 1
+  fi
   write_litellm_config "$LITELLM_CONFIG_PATH" "$LITELLM_TEMPLATE_PATH" || return 1
   export EVAL_LITELLM_CONFIG="$LITELLM_CONFIG_PATH"
 
@@ -772,6 +832,7 @@ start_litellm_proxy() {
     PATH="$(dirname "$EVAL_LITELLM_BIN"):$PATH" \
       LITELLM_CONFIG="$2" \
       LITELLM_LOG_FOLDER="$3/logs" \
+      LEGOFLOW_PROXY_GUARD_LOG="$3/logs/proxy_guard.jsonl" \
       LITELLM_PORT="$4" \
       API_KEY="$5" \
       LITELLM_NUM_WORKERS="$6" \
@@ -1011,6 +1072,20 @@ run_single_repeat() {
     else
       echo "WARNING: repeat ${repeat_index}/${REPEATS} wrote no per-trial result.json; excluded from the weakness report" | tee -a "$LOG_FILE"
     fi
+  fi
+  # Repair pass (harbor_job.repair_passes): tasks whose every trial died of
+  # infrastructure get one more run, in a job of their own. Never from inside a
+  # repair job — the driver owns the passes.
+  local repair_passes
+  repair_passes="$(cfg runtime_info.input.harbor_job.repair_passes)"
+  if [[ "$repair_passes" =~ ^[1-9][0-9]*$ && -z "${EVAL_REPAIR_OF:-}" ]]; then
+    if ! bash "$BLOCK_DIR/../../scripts/harbor_repair.sh" "$BLOCK_DIR" --job "$REPEAT_JOB_DIR" --passes "$repair_passes" 2>&1 | tee -a "$LOG_FILE"; then
+      echo "WARNING: repair pass failed; the main job's results are unaffected." | tee -a "$LOG_FILE"
+    fi
+    local _repair_dir
+    for _repair_dir in "$REPEAT_JOB_DIR"-rpr*; do
+      [[ -f "$_repair_dir/result.json" ]] && REPEAT_JOB_DIRS+=("$_repair_dir")
+    done
   fi
   cleanup_litellm || true
   return "$RUN_RC"

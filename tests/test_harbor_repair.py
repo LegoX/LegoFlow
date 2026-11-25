@@ -1,0 +1,162 @@
+"""Repair pass: re-run only the tasks a Harbor job could not measure."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from test_evaluator_repeats import make_stub_tree, run_start_sh, state_lines
+from test_terminal_curator_integration import staging  # noqa: F401  (fixture)
+
+REPO = Path(__file__).resolve().parents[1]
+STATUS = REPO / "scripts" / "harbor_trial_status.py"
+spec = importlib.util.spec_from_file_location("harbor_trial_status", STATUS)
+status = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(status)
+
+
+def trial(job: Path, task: str, reward, exception: str | None = None, turns: int | None = None, suffix: str = "abcdef1"):
+    folder = job / f"{task}__{suffix}"
+    folder.mkdir(parents=True)
+    result = {"task_name": task}
+    if reward is not None:
+        result["verifier_result"] = {"rewards": {"reward": reward}}
+    if exception:
+        result["exception_info"] = {"exception_type": exception}
+    (folder / "result.json").write_text(json.dumps(result))
+    if turns is not None:  # what Claude Code prints as its last line
+        (folder / "agent").mkdir()
+        (folder / "agent" / "claude-code.txt").write_text(json.dumps({"type": "result", "num_turns": turns, "is_error": False}) + "\n")
+
+
+@pytest.fixture
+def job(tmp_path):
+    job = tmp_path / "main"
+    trial(job, "keep__passed-1", 1.0, turns=40)
+    trial(job, "keep__failed-1", 0.0, turns=60)
+    trial(job, "keep__timedout-1", 0.0, "AgentTimeoutError")
+    trial(job, "retry__build-1", None, "RuntimeError")
+    trial(job, "retry__build-1", None, "RuntimeError", suffix="ghijkl2")        # Harbor's own retries also failed
+    trial(job, "retry__crashed-1", None, "NonZeroAgentExitCodeError")
+    trial(job, "retry__gaveup-1", 0.0, turns=1)                                  # scored 0 after one turn
+    trial(job, "keep__env_once-1", 0.0, turns=30)
+    trial(job, "keep__env_once-1", None, "RuntimeError", suffix="ghijkl2")      # ...but a usable trial exists
+    return job
+
+
+def test_only_tasks_with_no_usable_trial_are_retried(job):
+    result = status.classify(job)
+    assert result["retry"] == ["retry__build-1", "retry__crashed-1", "retry__gaveup-1"]
+    assert result["keep"] == ["keep__env_once-1", "keep__failed-1", "keep__passed-1", "keep__timedout-1"]
+    assert result["reasons"] == {"give_up": 1, "infrastructure_failure": 2}
+
+
+def test_a_one_turn_pass_is_a_result_not_a_failure(job):
+    trial(job, "keep__quick-1", 1.0, turns=1)
+    assert "keep__quick-1" in status.classify(job)["keep"]
+
+
+def test_unscored_verifier_timeouts_are_not_repaired(job):
+    trial(job, "keep__verifier-1", None, "VerifierTimeoutError")
+    assert "keep__verifier-1" in status.classify(job)["keep"]
+
+
+def test_cli_prints_shell_ready_lines(job):
+    proc = subprocess.run([sys.executable, str(STATUS), "--job-dir", str(job)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0] == "RETRY=3"
+    assert lines[1].startswith("EXCLUDE_ARGS=--exclude-task-name ")
+    assert "--exclude-task-name keep__passed-1" in lines[1] and "retry__" not in lines[1]
+    assert json.loads(lines[2].split("=", 1)[1]) == {"give_up": 1, "infrastructure_failure": 2}
+    missing = subprocess.run([sys.executable, str(STATUS), "--job-dir", str(job / "nowhere")], capture_output=True, text=True)
+    assert missing.returncode == 2
+
+
+def test_evaluator_repair_run_excludes_what_the_main_job_measured(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    main = block / "artifacts" / "jobs" / "harnessjob-00000000000000"      # this profile's job-name prefix
+    trial(main, "harness__keep-1", 0.0, turns=20)
+    trial(main, "harness__retry-1", None, "RuntimeError")
+
+    proc = run_start_sh(block, state, extra_env={"EVAL_REPAIR_OF": str(main)})
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    command = " ".join(state_lines(state, "uv_calls.txt"))
+    assert "--job-name harnessjob-00000000000000-rpr1" in command
+    assert "--exclude-task-name harness__keep-1" in command
+    assert "--exclude-task-name harness__retry-1" not in command
+    assert sorted(path.name for path in (block / "artifacts" / "litellm").iterdir()) == ["harnessjob-00000000000000-rpr1"]
+
+
+def test_evaluator_repair_run_refuses_a_job_of_another_profile(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    other = block / "artifacts" / "jobs" / "someone-elses-job"
+    trial(other, "harness__retry-1", None, "RuntimeError")
+    proc = run_start_sh(block, state, extra_env={"EVAL_REPAIR_OF": str(other)})
+    assert proc.returncode != 0 and "is not a job of this profile" in proc.stderr
+
+
+def test_without_the_hint_nothing_is_excluded_beyond_the_configured_ones(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    proc = run_start_sh(block, state)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "--exclude-task-name" not in " ".join(state_lines(state, "uv_calls.txt"))
+    assert not list((block / "artifacts" / "jobs").glob("*-rpr*"))
+
+
+def test_tracer_repair_run_is_named_and_scoped_the_same_way(staging):
+    block, source, config_path, _ = staging
+    (block / "scripts").mkdir(exist_ok=True)
+    for name in ("start.sh", "resolve_exclude_tasks.py", "prepare_tasks.sh", "stage_tasks.py", "task_source.py"):
+        shutil.copy2(REPO / "blocks" / "tracer" / "scripts" / name, block / "scripts" / name)
+    root_scripts = block.parents[1] / "scripts"
+    root_scripts.mkdir(exist_ok=True)
+    for name in ("redact_archive_config.py", "legoflow_proxy_guard.py", "harbor_trial_status.py", "docker_capacity.sh"):
+        shutil.copy2(REPO / "scripts" / name, root_scripts / name)
+    # the committed tracer config, with this fixture's task source plugged in
+    import yaml
+    defaults = yaml.safe_load((REPO / "blocks" / "tracer" / "config.yaml").read_text())
+    current = yaml.safe_load(config_path.read_text())
+    defaults["meta_info"] = current["meta_info"]
+    defaults["runtime_info"]["input"]["task_source"] = current["runtime_info"]["input"]["task_source"]
+    defaults["runtime_info"]["input"]["litellm_proxy"]["config_template"] = "proxy.example.yaml"
+    defaults["runtime_info"]["input"]["llm_api"] = {"model": "openai/fake", "api_key": "fake-fixture"}
+    defaults["runtime_info"]["input"]["env_extra"] = {}
+    config_path.write_text(yaml.safe_dump(defaults))
+    harbor = block / "repos" / "harbor"
+    (harbor / "proxy.example.yaml").write_text("{}\n")
+    (harbor / "scripts" / "serve_llm").mkdir(parents=True, exist_ok=True)
+    (harbor / "scripts" / "serve_llm" / "trajectory_logger.py").write_text("# fixture\n")
+    (block / "scripts" / "dryrun.sh").write_text("#!/bin/bash\nexit 0\n")
+
+    def dry(env_extra: dict | None = None) -> tuple[int, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_MODEL", "ANTHROPIC_MODEL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                                                               "OPENAI_API_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_AUTH_TOKEN")}
+        env.update({"TRAJGEN_CONFIG": str(config_path)})
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run(["bash", str(block / "scripts" / "start.sh"), "--dry-run-command"], env=env, cwd=block,
+                              text=True, capture_output=True, timeout=120)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    code, output = dry()
+    assert code == 0, output
+    command = next(line for line in output.splitlines() if line.startswith("uv run harbor run --path "))
+    main_name = command.split("--job-name ", 1)[1].split(" ", 1)[0].strip("\"'")
+    main = block / "artifacts" / "jobs" / main_name
+    trial(main, "tc-verified-keep", 1.0, turns=9)
+    trial(main, "tc-verified-retry", None, "EnvironmentStartTimeoutError")
+
+    code, output = dry({"TRAJGEN_REPAIR_OF": str(main)})
+    assert code == 0, output
+    command = output[output.index("uv run harbor run --path "):]           # spans the embedded heredoc
+    assert f"--job-name {main_name}-rpr1" in command
+    assert "--exclude-task-name tc-verified-keep" in command and "--exclude-task-name tc-verified-retry" not in command

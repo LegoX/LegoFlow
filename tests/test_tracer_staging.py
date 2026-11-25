@@ -246,6 +246,7 @@ def test_start_passes_the_invocation_version_to_harbor_after_public_pointer_move
     root_scripts = block.parents[1] / "scripts"
     root_scripts.mkdir()
     shutil.copy2(TRACER_SCRIPTS.parents[2] / "scripts/redact_archive_config.py", root_scripts)
+    shutil.copy2(TRACER_SCRIPTS.parents[2] / "scripts/legoflow_proxy_guard.py", root_scripts)
     defaults = yaml.safe_load((TRACER_SCRIPTS.parent / "config.yaml").read_text())
     current = yaml.safe_load(config_path.read_text())
     defaults["meta_info"] = current["meta_info"]

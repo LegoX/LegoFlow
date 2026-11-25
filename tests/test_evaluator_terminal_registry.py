@@ -106,6 +106,7 @@ def test_only_terminal_registry_is_frozen_when_publication_changes_before_execut
     (block / "config.local.yaml").write_text(yaml.safe_dump(config))
     scripts = tmp_path / "scripts"
     scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/legoflow_proxy_guard.py", scripts)
     # Snapshotting occurs after registry selection and before proxy rendering.
     # Simulate a concurrent producer publication at precisely that point.
     (scripts / "redact_archive_config.py").write_text(

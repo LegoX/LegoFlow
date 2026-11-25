@@ -529,6 +529,8 @@ def make_stub_tree(tmp_path: Path, repeats: int, command_override: str, *,
     write(scripts / "archive_run.sh", STUB_ARCHIVE, executable=True)
     write(scripts / "build_weakness_report.py", STUB_BUILDER, executable=True)
     write(root / "scripts" / "redact_archive_config.py", STUB_REDACT, executable=True)
+    shutil.copy2(REPO_ROOT / "scripts" / "legoflow_proxy_guard.py", root / "scripts")
+    shutil.copy2(REPO_ROOT / "scripts" / "harbor_trial_status.py", root / "scripts")
 
     harbor = block / "repos" / "harbor"
     serve = harbor / "scripts" / "serve_llm"
@@ -586,8 +588,11 @@ def run_start_sh(block: Path, state: Path, extra_env: dict | None = None) -> sub
         "HARNESS_STATE": str(state),
         "HOME": os.environ.get("HOME", "/tmp"),
     }
-    for var in ("EVAL_CONFIG", "EVAL_UPDATE_REPOS", "LITELLM_PORT"):
+    for var in ("EVAL_CONFIG", "EVAL_UPDATE_REPOS"):
         env.pop(var, None)
+    # Never the configured default port: the port guard under test sweeps any
+    # LiteLLM listener it finds, which would kill a live evaluator on this host.
+    env["LITELLM_PORT"] = str(_free_port())
     env.pop("UV_PROJECT_ENVIRONMENT", None)
     if extra_env:
         env.update(extra_env)
@@ -950,7 +955,9 @@ def _spawn_listener_holder(tmp_path: Path, port: int, script_name: str) -> subpr
         "s = socket.socket()\n"
         "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
         "s.bind(('127.0.0.1', int(sys.argv[1])))\n"
-        "s.listen(1)\n"
+        # The holder never accepts, so every probe leaves a connection in the
+        # backlog; a backlog of 1 made the next probe look like a free port.
+        "s.listen(128)\n"
         "time.sleep(120)\n",
         encoding="utf-8")
     proc = subprocess.Popen([sys.executable, str(script), str(port)])

@@ -20,6 +20,9 @@ meta_info:
       raw_trajectories_dir:
         to: trainer.input.source.job_dir
         when: {trainer.input.source.type: harbor_job}
+      frontier_bands:
+        to: curator.input.selection.frontier_path
+        when: {curator.input.selection.use_frontier: true}
 
   resources:
     ip: local        # CPU-only; runs on any node with Docker available
@@ -68,6 +71,9 @@ runtime_info:
       config_template: scripts/serve_llm/litellm_config.example.yaml
       port: 4003
       master_key: legoflow-local-proxy-key
+      guard:
+        enabled: true                     # never hand the agent a response whose upstream stream was cut; the
+                                          # callback re-issues it (scripts/legoflow_proxy_guard.py at the repo root)
 
     task_source:
       provider: local                  # local | huggingface
@@ -84,6 +90,11 @@ runtime_info:
       n_tasks: 40                      # null = all manifest tasks
       max_retries: 2
       timeout_multiplier: 5
+      agent_timeout_multiplier: null      # null = follow timeout_multiplier; a number stretches only the agent's
+                                          # execution timeout (e.g. 50 = 30,000 s on a slow gateway), not build/verifier waits
+      max_concurrent: null                # optional operator cap on n_concurrent (host container limit)
+      repair_passes: 0                    # >0 = after the run, re-run tasks whose every trial died of infrastructure
+                                        # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
       samples_per_task: 1              # >=2 = best-of-n campaign: that many sequential sample jobs re-run every
                                        # staged task (cost multiplies linearly); ledger exclusion is suppressed so
                                        # every sample re-runs; scripts/select_trajectories.py picks winners after
@@ -95,6 +106,8 @@ runtime_info:
       runtime_host_path: artifacts/agent-runtime/claude-code   # pre-extracted; see /tracer:check reference
       max_turns: 80
       temperature: 0.7
+      env: {}                             # extra agent environment, passed as Harbor --ae (scaffold-specific knobs;
+                                          # for Claude Code e.g. CLAUDE_CODE_MAX_RETRIES, API_TIMEOUT_MS, CLAUDE_CODE_EFFORT_LEVEL)
       # Multi-scaffold campaign (opt-in; null = single-agent mode using the four
       # identity fields above, byte-identical to the pre-campaign behavior).
       # When set, start.sh validates every entry (known name, all fields
@@ -130,6 +143,8 @@ runtime_info:
       exclude_repos_file: ""           # "" = repo default artifacts/excluded_repos.txt
       reasoning_check_mode: adaptive
       reasoning_content_ratio_threshold: 0.2
+      min_tool_calls: 1                   # post-conversion quality gate (scripts/sft_quality_gate.py): drop records with
+      min_assistant_turns: 2              # fewer tool calls / assistant turns; 0 disables either check
 
     env_extra:
       HARBOR_EXCLUDE_TASKS: excluded_tasks.txt artifacts/processed_tasks.yaml   # exclusion sources; literal ids also accepted; per-sample TRAJGEN_JOB_NAME / TRAJGEN_JOB_DIR / TRAJGEN_TRAJECTORY_FILE_PATTERN / TRAJGEN_LITELLM_CONFIG are overridden by start.sh
@@ -144,3 +159,6 @@ runtime_info:
       path: artifacts/sft_data
       format: llamafactory_lf_v0.1
       trajectory_format: "artifacts/sft_data/<job>/lf.json"
+    frontier_bands:
+      description: Per-task outcome bands over every tracer rollout (legoflow.frontier_bands.v1; scripts/build_pool_feedback.py) — lets the curator's pool selector prefer frontier tasks and defer never-solved ones
+      path: artifacts/pool_feedback

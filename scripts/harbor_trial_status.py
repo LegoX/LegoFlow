@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Which tasks of a finished Harbor job should run again?
+
+A trial that died of infrastructure measures nothing about the model: the
+environment never built or started, the agent process crashed, or the agent
+gave up after a single turn without acting. Counting such a trial as a failure
+(or dropping the task) silently shrinks and biases the evaluation.
+
+Per task, over all of its trials in the job directory:
+
+  retry   every trial is an infrastructure failure — nothing was measured
+  keep    at least one trial produced a verifier reward (pass, fail, or a
+          timed-out agent that was still scored). Not re-run: the existing
+          policy is that a timed-out trial would only time out again.
+
+Tasks of the dataset that have no trial directory at all (the job was cut
+short) are in neither list and so are not excluded: a re-run picks them up.
+
+Output (two lines, made for a shell to read):
+  RETRY=<n>
+  EXCLUDE_ARGS=<--exclude-task-name ... for every task to keep>
+  REASONS=<json: reason -> task count>
+
+Usage:
+  python3 scripts/harbor_trial_status.py --job-dir <job> [--max-one-turn 1]
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import sys
+from pathlib import Path
+
+# The agent was given its full budget and still produced nothing scorable:
+# re-running spends the same budget for the same result.
+NOT_REPAIRED = {"AgentTimeoutError", "VerifierTimeoutError", "RewardFileNotFoundError",
+                "RewardFileEmptyError", "VerifierOutputParseError", "VerifierError"}
+
+
+def agent_turns(trial: Path) -> int | None:
+    """Turns the agent took, from whatever transcript the scaffold left."""
+    claude = trial / "agent" / "claude-code.txt"
+    if claude.is_file():
+        turns = []
+        for event in transcript_events(claude):
+            if event.get("type") == "result":
+                try:
+                    turns.append(int(event.get("num_turns")))
+                except (ValueError, TypeError):
+                    continue
+        return max(turns) if turns else None
+    return transcript_steps(trial / "agent" / "opencode.txt")
+
+
+def transcript_events(path: Path):
+    """JSON objects, one per line, from a scaffold transcript; anything else is skipped."""
+    if not path.is_file():
+        return []
+    events = []
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+    return events
+
+
+def transcript_steps(path: Path) -> int | None:
+    events = transcript_events(path)
+    return sum(1 for event in events if event.get("type") == "step_start") if events else None
+
+
+def trial_state(trial: Path, max_one_turn: int) -> str:
+    """'valid', 'infra' or 'give_up' for one trial directory."""
+    try:
+        result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "infra"
+    if not isinstance(result, dict) or not result.get("task_name"):
+        return "infra"
+    reward = (result.get("verifier_result") or {}).get("rewards", {}).get("reward")
+    if reward is not None:
+        exception = (result.get("exception_info") or {}).get("exception_type")
+        if exception in NOT_REPAIRED:
+            return "keep"
+        turns = agent_turns(trial)
+        if reward != 1.0 and turns is not None and turns <= max_one_turn:
+            return "give_up"
+        return "valid"
+    exception = (result.get("exception_info") or {}).get("exception_type")
+    if exception in NOT_REPAIRED:
+        return "keep"
+    return "infra"
+
+
+def classify(job_dir: Path, max_one_turn: int = 1) -> dict:
+    states: dict[str, list[str]] = collections.defaultdict(list)
+    for result in sorted(job_dir.glob("*/result.json")):
+        states[result.parent.name].append(trial_state(result.parent, max_one_turn))
+    by_task: dict[str, list[str]] = collections.defaultdict(list)
+    for trial_name, trial_states in states.items():
+        task = trial_name.rsplit("__", 1)[0]
+        by_task[task].extend(trial_states)
+    retry, keep = [], []
+    reasons: collections.Counter = collections.Counter()
+    for task in sorted(by_task):
+        trial_states = by_task[task]
+        if "valid" in trial_states or "keep" in trial_states:
+            keep.append(task)
+        else:
+            retry.append(task)
+            reasons["give_up" if "give_up" in trial_states else "infrastructure_failure"] += 1
+    return {"retry": retry, "keep": keep, "reasons": dict(sorted(reasons.items()))}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--job-dir", required=True, type=Path)
+    parser.add_argument("--max-one-turn", type=int, default=1,
+                        help="a scored-0 trial with at most this many agent turns counts as giving up (default 1)")
+    args = parser.parse_args()
+    if not args.job_dir.is_dir():
+        print(f"ERROR: job dir not found: {args.job_dir}", file=sys.stderr)
+        return 2
+    status = classify(args.job_dir, args.max_one_turn)
+    print(f"RETRY={len(status['retry'])}")
+    print("EXCLUDE_ARGS=" + " ".join(f"--exclude-task-name {task}" for task in status["keep"]))
+    print("REASONS=" + json.dumps(status["reasons"], sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

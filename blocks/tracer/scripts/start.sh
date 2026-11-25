@@ -213,9 +213,13 @@ general_settings.update({
 })
 data["general_settings"] = general_settings
 litellm_settings = data.get("litellm_settings") or {}
+callbacks = ["trajectory_logger.trajectory_logger"]
+if (proxy.get("guard") or {}).get("enabled", True):
+    # Never hand the agent a cut upstream stream as a finished answer.
+    callbacks.append("legoflow_proxy_guard.proxy_guard")
 litellm_settings.update({
     "drop_params": True,
-    "callbacks": "trajectory_logger.trajectory_logger",
+    "callbacks": callbacks,
     "use_chat_completions_url_for_anthropic_messages": True,
 })
 data["litellm_settings"] = litellm_settings
@@ -227,8 +231,9 @@ with os.fdopen(fd, "w", encoding="utf-8") as fh:
 PY
 }
 
+# Print KEY=VALUE lines for one config mapping (default: env_extra).
 export_run_environment() {
-  python3 - "$CONFIG" <<'PY'
+  python3 - "$CONFIG" "${1:-runtime_info.input.env_extra}" <<'PY'
 import re
 import sys
 
@@ -241,9 +246,12 @@ except ImportError:
 with open(sys.argv[1], encoding="utf-8") as fh:
     data = yaml.safe_load(fh) or {}
 
-env = (((data.get("runtime_info") or {}).get("input") or {}).get("env_extra") or {})
+env = data
+for part in sys.argv[2].split("."):
+    env = env.get(part) if isinstance(env, dict) else None
+env = env or {}
 if not isinstance(env, dict):
-    print("ERROR: runtime_info.input.env_extra must be a mapping", file=sys.stderr)
+    print(f"ERROR: runtime_info.input.{sys.argv[2].split('.', 1)[-1]} must be a mapping", file=sys.stderr)
     sys.exit(2)
 
 for key, value in env.items():
@@ -451,6 +459,24 @@ MAX_RETRIES="$(cfg runtime_info.input.harbor_job.max_retries)"
 TIMEOUT_MULTIPLIER="$(cfg runtime_info.input.harbor_job.timeout_multiplier)"
 MAX_TURNS="$(cfg runtime_info.input.agent.max_turns)"
 TEMPERATURE="$(cfg runtime_info.input.agent.temperature)"
+# Optional: stretch only the agent's execution timeout (a slow gateway needs
+# hours per trial, but build/verifier waits should not grow with it).
+AGENT_TIMEOUT_MULTIPLIER="$(cfg runtime_info.input.harbor_job.agent_timeout_multiplier)"
+MAX_CONCURRENT="$(cfg runtime_info.input.harbor_job.max_concurrent)"
+# Optional operator cap: a host can only run so many task containers at once.
+CAPACITY_ARGS=()
+[[ "$PRINT_COMMAND_ONLY" == "1" ]] || CAPACITY_ARGS=(--prune)
+DOCKER_CAPACITY="$(bash "$BLOCK_DIR/../../scripts/docker_capacity.sh" ${CAPACITY_ARGS[@]+"${CAPACITY_ARGS[@]}"} 2>/dev/null || true)"
+if [[ "$DOCKER_CAPACITY" =~ ^[0-9]+$ ]]; then
+  [[ "$DOCKER_CAPACITY" -ge 1 ]] || { echo "ERROR: Docker has no free network pool for a new trial environment (leaked networks? see docker network ls)" >&2; exit 1; }
+  if [[ "$DOCKER_CAPACITY" -lt "$N_CONCURRENT" ]]; then
+    echo "WARNING: n_concurrent lowered from $N_CONCURRENT to $DOCKER_CAPACITY: that is how many Docker network pools are free" >&2
+    N_CONCURRENT="$DOCKER_CAPACITY"
+  fi
+fi
+if [[ "$MAX_CONCURRENT" =~ ^[1-9][0-9]*$ && "$N_CONCURRENT" -gt "$MAX_CONCURRENT" ]]; then
+  N_CONCURRENT="$MAX_CONCURRENT"
+fi
 
 [[ -n "$HARBOR_PATH_RAW" ]] || { echo "ERROR: meta_info.repositories.harbor.path is empty" >&2; exit 1; }
 [[ -n "$PRODUCER_BLOCK" ]] || { echo "ERROR: producer_block is empty" >&2; exit 1; }
@@ -650,6 +676,7 @@ resolve_job_exclude_args() {
   for exclude_task in $EXCLUDE_IDS; do
     EXTRA_ARGS="$EXTRA_ARGS --exclude-task-name $(printf '%q' "$exclude_task")"
   done
+  EXTRA_ARGS="$EXTRA_ARGS${REPAIR_EXCLUDE_ARGS:+ $REPAIR_EXCLUDE_ARGS}"
 }
 
 # One sample of a rollout: job naming/dirs, per-job config snapshot, exclusion
@@ -671,6 +698,24 @@ prepare_job_sample() {
     else
       SAMPLE_JOB_DIR_RAW="${HARBOR_JOBS_DIR_RAW%/}/$SAMPLE_JOB_NAME"
     fi
+  fi
+  # scripts/harbor_repair.sh sets TRAJGEN_REPAIR_OF to re-run, as a job of
+  # their own, the tasks a finished job could not measure.
+  REPAIR_EXCLUDE_ARGS=""
+  if [[ -n "${TRAJGEN_REPAIR_OF:-}" ]]; then
+    [[ "$CAMPAIGN" != "1" && "$sample_total" -eq 1 ]] || {
+      echo "ERROR: TRAJGEN_REPAIR_OF repairs one single-sample job of a single-scaffold profile" >&2; exit 1; }
+    local main_dir main_name
+    main_dir="$(abspath "$TRAJGEN_REPAIR_OF")"
+    main_name="$(basename "$main_dir")"
+    main_name="${main_name%-rpr*}"
+    [[ -d "$main_dir" && "$main_name" == "$JOB_NAME_PREFIX"-* ]] || {
+      echo "ERROR: TRAJGEN_REPAIR_OF=$TRAJGEN_REPAIR_OF is not a job of this profile (prefix $JOB_NAME_PREFIX)" >&2; exit 1; }
+    local repair_pass
+    repair_pass=$(( $(find "$HARBOR_JOBS_DIR" -maxdepth 1 -name "${main_name}-rpr*" | wc -l | tr -d ' ') + 1 ))
+    SAMPLE_JOB_NAME="${main_name}-rpr${repair_pass}"
+    SAMPLE_JOB_DIR_RAW="${HARBOR_JOBS_DIR_RAW%/}/${SAMPLE_JOB_NAME}"
+    REPAIR_EXCLUDE_ARGS="$(python3 "$BLOCK_DIR/../../scripts/harbor_trial_status.py" --job-dir "$main_dir" | sed -n 's/^EXCLUDE_ARGS=//p')"
   fi
   SAMPLE_JOB_DIR="$(abspath "$SAMPLE_JOB_DIR_RAW")"
   mkdir -p "$SAMPLE_JOB_DIR"
@@ -715,6 +760,16 @@ prepare_job_sample() {
         AGENT_TURNS_AK="max_turns"
         ;;
     esac
+    AGENT_TIMEOUT_ARG=""
+    if [[ -n "$AGENT_TIMEOUT_MULTIPLIER" ]]; then
+      AGENT_TIMEOUT_ARG=" --agent-timeout-multiplier $(printf '%q' "$AGENT_TIMEOUT_MULTIPLIER")"
+    fi
+    # Optional scaffold knobs passed as agent environment (for Claude Code e.g.
+    # CLAUDE_CODE_MAX_RETRIES, API_TIMEOUT_MS, CLAUDE_CODE_EFFORT_LEVEL).
+    EXTRA_AGENT_ENV_ARGS=""
+    while IFS= read -r agent_env_kv; do
+      [[ -n "$agent_env_kv" ]] && EXTRA_AGENT_ENV_ARGS+=" --ae $(printf '%q' "$agent_env_kv")"
+    done < <(export_run_environment runtime_info.input.agent.env)
     TURNS_AK_ARG=""
     if [[ -n "$AGENT_TURNS_AK" ]]; then
       TURNS_AK_ARG=" --ak ${AGENT_TURNS_AK}=$(printf '%q' "$MAX_TURNS")"
@@ -742,13 +797,18 @@ else:
     }]
 print(json.dumps(mounts))
 PY
-)\" --model $(printf '%q' "$HARBOR_MODEL_ARG") --n-concurrent $(printf '%q' "$N_CONCURRENT")${EXTRA_ARGS} --timeout-multiplier $(printf '%q' "$TIMEOUT_MULTIPLIER") --max-retries $(printf '%q' "$MAX_RETRIES") --ak version=$(printf '%q' "$AGENT_VERSION")${TURNS_AK_ARG} --ak temperature=$(printf '%q' "$TEMPERATURE") $AGENT_LLM_AE --ae CUSTOM_AGENT_RUNTIME_ROOT=\$TRAJGEN_CUSTOM_AGENT_RUNTIME_ROOT $CUSTOM_AGENT_EXECUTABLE_AE --ae CUSTOM_AGENT_RUNTIME_ENV_SCRIPT=\$TRAJGEN_CUSTOM_AGENT_RUNTIME_ENV_SCRIPT"
+)\" --model $(printf '%q' "$HARBOR_MODEL_ARG") --n-concurrent $(printf '%q' "$N_CONCURRENT")${EXTRA_ARGS} --timeout-multiplier $(printf '%q' "$TIMEOUT_MULTIPLIER")${AGENT_TIMEOUT_ARG} --max-retries $(printf '%q' "$MAX_RETRIES") --ak version=$(printf '%q' "$AGENT_VERSION")${TURNS_AK_ARG} --ak temperature=$(printf '%q' "$TEMPERATURE") $AGENT_LLM_AE ${EXTRA_AGENT_ENV_ARGS} --ae CUSTOM_AGENT_RUNTIME_ROOT=\$TRAJGEN_CUSTOM_AGENT_RUNTIME_ROOT $CUSTOM_AGENT_EXECUTABLE_AE --ae CUSTOM_AGENT_RUNTIME_ENV_SCRIPT=\$TRAJGEN_CUSTOM_AGENT_RUNTIME_ENV_SCRIPT"
   fi
 
   LITELLM_ARTIFACT_DIR="$BLOCK_DIR/artifacts/litellm/$SAMPLE_JOB_NAME"
   mkdir -p "$LITELLM_ARTIFACT_DIR"
   LITELLM_CONFIG_PATH="$LITELLM_ARTIFACT_DIR/${LITELLM_CONFIG_NAME}.yaml"
   cp "$TRAJECTORY_LOGGER_SOURCE" "$LITELLM_ARTIFACT_DIR/trajectory_logger.py"
+  PROXY_GUARD_ENABLED="$(cfg runtime_info.input.litellm_proxy.guard.enabled)"
+  if [[ "$PROXY_GUARD_ENABLED" != "false" ]]; then
+    # LiteLLM imports config callbacks from the config file's directory.
+    cp "$BLOCK_DIR/../../scripts/legoflow_proxy_guard.py" "$LITELLM_ARTIFACT_DIR/legoflow_proxy_guard.py"
+  fi
   write_litellm_config "$LITELLM_CONFIG_PATH" "$LITELLM_TEMPLATE_PATH"
   export TRAJGEN_LITELLM_CONFIG="$LITELLM_CONFIG_PATH"
 }
@@ -824,6 +884,7 @@ launch_job_sample() {
     PATH="$(dirname "$TRAJGEN_LITELLM_BIN"):$PATH" \
       LITELLM_CONFIG="$2" \
       LITELLM_LOG_FOLDER="$3/logs" \
+      LEGOFLOW_PROXY_GUARD_LOG="$3/logs/proxy_guard.jsonl" \
       LITELLM_PORT="$4" \
       API_KEY="$5" \
       LITELLM_STICKY_ROUTING_ALIASES="${LITELLM_STICKY_ROUTING_ALIASES:-}" \
@@ -905,6 +966,16 @@ PY
       # Campaign jobs ran a scaffold other than agent.name; auto-derivation
       # would read the wrong scaffold from config, so pass the key explicitly.
       bash "$BLOCK_DIR/scripts/convert_trajectories.sh" --job "$SAMPLE_JOB_NAME" --scaffold "$convert_scaffold" 2>&1 | tee -a "$LOG_FILE"
+    fi
+  fi
+  # Repair pass (harbor_job.repair_passes): tasks whose every trial died of
+  # infrastructure get one more run, in a job of their own. Never from inside a
+  # repair job — the driver owns the passes.
+  local repair_passes
+  repair_passes="$(cfg runtime_info.input.harbor_job.repair_passes)"
+  if [[ "$repair_passes" =~ ^[1-9][0-9]*$ && -z "${TRAJGEN_REPAIR_OF:-}" ]]; then
+    if ! TRAJGEN_PREPARE_TASKS=0 bash "$BLOCK_DIR/../../scripts/harbor_repair.sh" "$BLOCK_DIR" --job "$SAMPLE_JOB_DIR" --passes "$repair_passes" 2>&1 | tee -a "$LOG_FILE"; then
+      echo "WARNING: repair pass failed; the main job's results are unaffected." | tee -a "$LOG_FILE"
     fi
   fi
 }

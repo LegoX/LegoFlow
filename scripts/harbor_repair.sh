@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Re-run the tasks of a finished Harbor job whose trials measured nothing.
+#
+#   bash scripts/harbor_repair.sh <block-dir> --job <job-dir> [--passes N] [--max-one-turn 1]
+#
+# For each pass, scripts/harbor_trial_status.py decides which tasks of the
+# latest job directory need another run; if there are none, it stops. Otherwise
+# the block's own start.sh is invoked with <BLOCK>_REPAIR_OF pointing at that
+# job directory, so the repair runs through the exact launch path of a normal
+# job (preflight, proxy and its guard, trajectory logging, conversion) and only
+# differs in two ways: the job is named <main job>-rpr<N> and every task that
+# already has a usable trial is excluded.
+#
+# A repair is a job of its own on purpose: the main job's result.json keeps
+# describing the main run, which is what the converter and the weakness report
+# read. Hand a consumer every job that should count:
+#   build_weakness_report.py --jobs <main> <main>-rpr1 ...
+#   merge_sft_data.py --jobs <main>,<main>-rpr1
+set -euo pipefail
+
+BLOCK_DIR="${1:?usage: harbor_repair.sh <block-dir> --job <job-dir> [--passes N]}"
+shift
+BLOCK_DIR="$(cd "$BLOCK_DIR" && pwd)"
+BLOCK="$(basename "$BLOCK_DIR")"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JOB=""
+PASSES=2
+MAX_ONE_TURN=1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --job) JOB="${2:?--job needs a job directory}"; shift ;;
+        --passes) PASSES="${2:?--passes needs a number}"; shift ;;
+        --max-one-turn) MAX_ONE_TURN="${2:?--max-one-turn needs a number}"; shift ;;
+        *) echo "harbor_repair.sh: unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+[[ -n "$JOB" ]] || { echo "harbor_repair.sh: --job is required" >&2; exit 2; }
+[[ "$PASSES" =~ ^[0-9]+$ && "$MAX_ONE_TURN" =~ ^[0-9]+$ ]] || { echo "harbor_repair.sh: --passes/--max-one-turn must be integers" >&2; exit 2; }
+[[ -f "$BLOCK_DIR/scripts/start.sh" ]] || { echo "harbor_repair.sh: $BLOCK_DIR has no scripts/start.sh" >&2; exit 2; }
+LATEST="$(cd "$JOB" && pwd)"
+HINT_VAR="$(printf '%s' "$BLOCK" | tr '[:lower:]-' '[:upper:]_')_REPAIR_OF"
+
+for ((pass = 1; pass <= PASSES; pass++)); do
+    status="$(python3 "$ROOT/harbor_trial_status.py" --job-dir "$LATEST" --max-one-turn "$MAX_ONE_TURN")"
+    retry="$(sed -n 's/^RETRY=//p' <<<"$status")"
+    reasons="$(tr -d '{}' <<<"$(sed -n 's/^REASONS=//p' <<<"$status")")"
+    echo "harbor_repair.sh: pass $pass/$PASSES — $(basename "$LATEST"): $retry task(s) to re-run ($reasons)"
+    [[ "$retry" =~ ^[0-9]+$ && "$retry" -gt 0 ]] || { echo "harbor_repair.sh: nothing left to repair."; break; }
+
+    jobs_root="$(dirname "$LATEST")"
+    main="$(basename "$LATEST")"
+    main="${main%-rpr*}"
+    env "$HINT_VAR=$LATEST" bash "$BLOCK_DIR/scripts/start.sh"
+    repair="$(ls -dt "$jobs_root/$main"-rpr* 2>/dev/null | head -1 || true)"
+    [[ -n "$repair" && -d "$repair" ]] || { echo "harbor_repair.sh: start.sh left no $main-rpr* job directory in $jobs_root" >&2; exit 1; }
+    echo "REPAIR_JOB_DIR=$repair"
+    LATEST="$repair"
+done

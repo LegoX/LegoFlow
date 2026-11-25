@@ -1,0 +1,227 @@
+"""End-to-end check of the proxy guard on the real LiteLLM proxy build.
+
+Runs only where a block's LiteLLM venv exists (a developer checkout); CI has no
+LiteLLM and skips. A mock upstream reproduces the gateway failure shapes and an
+Anthropic-format streaming client observes what the agent would receive.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+LITELLM = ROOT / "blocks" / "tracer" / "artifacts" / "env" / "litellm-venv" / "bin" / "litellm"
+MASTER_KEY = "legoflow-local-proxy-key"
+
+pytestmark = pytest.mark.skipif(not LITELLM.is_file(), reason="needs a block LiteLLM venv")
+
+BASE = {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 1, "model": "mock-model"}
+STATE = {"left": 0, "mode": "ok", "calls": []}
+
+
+def sse(payload) -> bytes:
+    return ("data: " + json.dumps(payload) + "\n\n").encode()
+
+
+def content_pieces():
+    yield sse({**BASE, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+    for part in ["I'll start by ", "exploring the repository ", "structure to understand the codebase."]:
+        yield sse({**BASE, "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}]})
+    yield sse({**BASE, "choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": 0, "id": "call_mock1", "type": "function", "function": {"name": "Bash", "arguments": ""}}]},
+        "finish_reason": None}]})
+    for argument in ['{"com', 'mand":', ' "ls ', '-la &&', ' git st', 'atus"}']:
+        yield sse({**BASE, "choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": argument}}]}, "finish_reason": None}]})
+
+
+def finish(reason):
+    yield sse({**BASE, "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+    yield b"data: [DONE]\n\n"
+
+
+class Upstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        STATE["calls"].append(body.get("tool_choice"))
+        mode = "ok"
+        if STATE["left"]:
+            mode, STATE["left"] = STATE["mode"], STATE["left"] - 1
+
+        if mode == "abort":  # chunked body closed before its terminating chunk
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for piece in list(content_pieces())[:6]:
+                self.wfile.write(("%x\r\n" % len(piece)).encode() + piece + b"\r\n")
+                self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if mode == "text":  # a bare preamble offered as the whole answer
+            self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {"content": "I'll start by exploring the repository."}, "finish_reason": None}]}))
+            self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
+            self.wfile.write(b"data: [DONE]\n\n")
+        else:
+            for piece in content_pieces():
+                self.wfile.write(piece)
+            self.wfile.flush()
+            if mode != "trunc":  # trunc: close without the finish chunk
+                for piece in finish("tool_calls"):
+                    self.wfile.write(piece)
+        self.wfile.flush()
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.close_connection = True
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_port(port: int, process: subprocess.Popen, seconds: int = 180) -> None:
+    for _ in range(seconds):
+        if process.poll() is not None:
+            raise AssertionError("proxy exited early")
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(1)
+    raise AssertionError("proxy never listened")
+
+
+def agent_view(port: int) -> dict:
+    """Send a Claude-Code-style Messages request and summarise the SSE reply."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/messages?beta=true",
+        data=json.dumps({
+            "model": "mock-model", "max_tokens": 1024, "system": "You are a coding agent. Use tools.",
+            "tools": [{"name": "Bash", "description": "run a shell command",
+                       "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+            "messages": [{"role": "user", "content": "Fix the failing test."}],
+            "stream": True, "temperature": 0.7,
+        }).encode(),
+        headers={"Content-Type": "application/json", "x-api-key": MASTER_KEY, "anthropic-version": "2023-06-01"})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        raw = response.read()
+    view = {"stop_reason": None, "tool_use": 0, "arg_deltas": 0, "message_stop": False}
+    for line in raw.decode().splitlines():
+        if not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line[5:].strip())
+        except ValueError:
+            continue
+        kind = event.get("type")
+        if kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
+            view["tool_use"] += 1
+        elif kind == "content_block_delta" and event["delta"].get("type") == "input_json_delta":
+            view["arg_deltas"] += 1
+        elif kind == "message_delta":
+            view["stop_reason"] = event["delta"].get("stop_reason")
+        elif kind == "message_stop":
+            view["message_stop"] = True
+    return view
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory):
+    work = tmp_path_factory.mktemp("proxy_guard")
+    upstream_port, proxy_port = free_port(), free_port()
+    config = work / "litellm_guard.yaml"
+    config.write_text(
+        "model_list:\n"
+        "  - model_name: mock-model\n"
+        "    litellm_params:\n"
+        "      model: openai/mock-model\n"
+        f"      api_base: http://127.0.0.1:{upstream_port}/v1\n"
+        "      api_key: mock-key\n"
+        "general_settings:\n"
+        f"  master_key: {MASTER_KEY}\n"
+        "  disable_spend_logs: true\n"
+        "litellm_settings:\n"
+        "  drop_params: true\n"
+        "  use_chat_completions_url_for_anthropic_messages: true\n"
+        '  callbacks: ["trajectory_logger.trajectory_logger", "legoflow_proxy_guard.proxy_guard"]\n')
+    (work / "legoflow_proxy_guard.py").write_text((ROOT / "scripts" / "legoflow_proxy_guard.py").read_text())
+    # LiteLLM loads callbacks by file path, so the stand-in imports only LiteLLM.
+    (work / "trajectory_logger.py").write_text(
+        "from litellm.integrations.custom_logger import CustomLogger\n\n\n"
+        "class TrajectoryLogger(CustomLogger):\n    pass\n\n\ntrajectory_logger = TrajectoryLogger()\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1", upstream_port), Upstream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proxy = subprocess.Popen(
+        [str(LITELLM), "--config", str(config), "--host", "127.0.0.1", "--port", str(proxy_port), "--num_workers", "1"],
+        stdout=subprocess.DEVNULL, stderr=(work / "proxy.log").open("wb"),
+        env={**os.environ, "LITELLM_MASTER_KEY": MASTER_KEY, "LITELLM_PORT": str(proxy_port),
+             "LITELLM_CONFIG": str(config)})
+    try:
+        wait_port(proxy_port, proxy)
+        yield proxy_port
+    finally:
+        proxy.terminate()
+        try:
+            proxy.wait(15)
+        except subprocess.TimeoutExpired:
+            proxy.kill()
+        server.shutdown()
+
+
+def run(stack, mode: str, failures: int):
+    STATE.update(left=failures, mode=mode, calls=[])
+    return agent_view(stack), len(STATE["calls"]), STATE["calls"]
+
+
+def test_healthy_stream_is_untouched(stack):
+    view, calls, _ = run(stack, "ok", 0)
+    assert (calls, view["stop_reason"], view["tool_use"], view["arg_deltas"]) == (1, "tool_use", 1, 6)
+
+
+def test_cut_before_the_finish_chunk_is_reissued(stack):
+    view, calls, choices = run(stack, "trunc", 1)
+    assert calls == 2 and "required" not in choices          # same request, sent again
+    assert (view["stop_reason"], view["tool_use"], view["arg_deltas"]) == ("tool_use", 1, 6)
+
+
+def test_hard_cut_inside_the_body_is_reissued(stack):
+    view, calls, _ = run(stack, "abort", 2)
+    assert calls == 3
+    assert (view["stop_reason"], view["tool_use"], view["arg_deltas"]) == ("tool_use", 1, 6)
+
+
+def test_bare_preamble_is_reissued_forcing_a_tool_call(stack):
+    view, calls, choices = run(stack, "text", 1)
+    assert calls == 2 and choices == [None, "required"]
+    assert (view["stop_reason"], view["tool_use"]) == ("tool_use", 1)
+
+
+def test_reissue_is_bounded(stack):
+    view, calls, _ = run(stack, "trunc", 9)                    # 1 + 3 re-issues, then the unguarded reply
+    assert calls == 4 and view["stop_reason"] == "end_turn"
