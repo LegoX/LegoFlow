@@ -16,6 +16,12 @@ conversations. What still gets through is *complete but worthless*:
                   check ..."): the session stopped mid-flight
   not_assistant   the conversation does not end with an assistant message
 
+It also removes one line no record should carry: Claude Code's attribution
+text (`x-anthropic-billing-header: ...; cch=<hash>`) at the start of the system
+prompt. The hash differs from call to call; in Tracer runs it defeated the
+gateway's prompt cache (the launcher now switches the header off), and in a
+training record it is noise.
+
 Usage:
   python3 scripts/sft_quality_gate.py --im im.jsonl --lf lf.json [--stats lf.stats.json]
       [--min-tool-calls 1] [--min-assistant-turns 2]
@@ -28,6 +34,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -40,6 +47,20 @@ def load_preamble_check():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.is_preamble
+
+
+ATTRIBUTION = re.compile(r"\A\s*x-anthropic-billing-header:[^\n]*\n*")
+
+
+def strip_attribution(record: dict) -> dict:
+    """The record without Claude Code's attribution line in its system prompt (the same object when there is none)."""
+    messages = record.get("messages") or []
+    cleaned = [
+        {**message, "content": ATTRIBUTION.sub("", message["content"], count=1)}
+        if message.get("role") == "system" and isinstance(message.get("content"), str) else message
+        for message in messages
+    ]
+    return record if cleaned == messages else {**record, "messages": cleaned}
 
 
 def verdict(record: dict, *, min_tool_calls: int, min_assistant_turns: int, is_preamble) -> tuple[str | None, list[dict]]:
@@ -69,7 +90,7 @@ def verdict(record: dict, *, min_tool_calls: int, min_assistant_turns: int, is_p
 def gate(im_records: list[dict], lf_records: list[dict], *, min_tool_calls: int, min_assistant_turns: int, is_preamble):
     if len(im_records) != len(lf_records):
         raise SystemExit(f"ERROR: im.jsonl has {len(im_records)} records but lf.json has {len(lf_records)}; they must be index-aligned")
-    kept_im, kept_lf, trimmed, dropped = [], [], 0, {}
+    kept_im, kept_lf, trimmed, stripped, dropped = [], [], 0, 0, {}
     for index, record in enumerate(im_records):
         reason, messages = verdict(record, min_tool_calls=min_tool_calls, min_assistant_turns=min_assistant_turns, is_preamble=is_preamble)
         if reason:
@@ -78,9 +99,12 @@ def gate(im_records: list[dict], lf_records: list[dict], *, min_tool_calls: int,
         if len(messages) != len(record.get("messages") or []):
             record = {**record, "messages": messages}
             trimmed += 1
-        kept_im.append(record)
-        kept_lf.append(lf_records[index])
-    return kept_im, kept_lf, {"kept": len(kept_im), "dropped": dropped, "trimmed_empty_final": trimmed, "input": len(im_records)}
+        im_record, lf_record = strip_attribution(record), strip_attribution(lf_records[index])
+        stripped += (im_record is not record) or (lf_record is not lf_records[index])
+        kept_im.append(im_record)
+        kept_lf.append(lf_record)
+    return kept_im, kept_lf, {"kept": len(kept_im), "dropped": dropped, "trimmed_empty_final": trimmed,
+                              "stripped_attribution": stripped, "input": len(im_records)}
 
 
 def replace(path: Path, text: str) -> None:
@@ -104,7 +128,7 @@ def main() -> int:
     lf_records = json.loads(args.lf.read_text(encoding="utf-8"))
     kept_im, kept_lf, report = gate(im_records, lf_records, min_tool_calls=args.min_tool_calls,
                                     min_assistant_turns=args.min_assistant_turns, is_preamble=load_preamble_check())
-    if report["dropped"] or report["trimmed_empty_final"]:
+    if report["dropped"] or report["trimmed_empty_final"] or report["stripped_attribution"]:
         replace(args.im, "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in kept_im))
         replace(args.lf, json.dumps(kept_lf, ensure_ascii=False, indent=4))
     stats_path = args.stats or args.lf.with_suffix(".stats.json")
@@ -115,7 +139,7 @@ def main() -> int:
             stats["count"] = report["kept"]
         replace(stats_path, json.dumps(stats, ensure_ascii=False, indent=2))
     print(f"SFT quality gate: kept {report['kept']}/{report['input']} records, trimmed {report['trimmed_empty_final']}, "
-          f"dropped {json.dumps(report['dropped'], sort_keys=True)}")
+          f"stripped attribution text from {report['stripped_attribution']}, dropped {json.dumps(report['dropped'], sort_keys=True)}")
     return 0
 
 

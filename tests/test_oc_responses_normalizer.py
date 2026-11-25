@@ -189,7 +189,26 @@ def conversation(final, turns=3):
 def test_gate_keeps_a_complete_trajectory():
     good = conversation({"role": "assistant", "content": "Done. All tests pass."})
     kept_im, kept_lf, report = gate.gate([good], [{"messages": []}], min_tool_calls=1, min_assistant_turns=2, is_preamble=IS_PREAMBLE)
-    assert kept_im == [good] and len(kept_lf) == 1 and report == {"kept": 1, "dropped": {}, "trimmed_empty_final": 0, "input": 1}
+    assert kept_im == [good] and len(kept_lf) == 1 and report == {"kept": 1, "dropped": {}, "trimmed_empty_final": 0, "stripped_attribution": 0, "input": 1}
+
+
+def test_gate_removes_claude_codes_attribution_line_from_the_system_prompt():
+    line = "x-anthropic-billing-header: cc_version=2.1.118.689; cc_entrypoint=sdk-cli; cch=1d5dc;\n\n"
+    good = conversation({"role": "assistant", "content": "Done. All tests pass."})
+    good["messages"][0]["content"] = line + good["messages"][0]["content"]
+    lf = {"messages": [dict(m) for m in good["messages"]], "_instance_id": "owner__repo-1"}
+    lf["messages"][0]["content"] = line + "system"
+
+    kept_im, kept_lf, report = gate.gate([good], [lf], min_tool_calls=1, min_assistant_turns=2, is_preamble=IS_PREAMBLE)
+
+    assert report["stripped_attribution"] == 1 and report["kept"] == 1
+    assert kept_im[0]["messages"][0]["content"] == "s" and kept_lf[0]["messages"][0]["content"] == "system"
+    assert "x-anthropic-billing-header" not in json.dumps(kept_im) + json.dumps(kept_lf)
+    assert good["messages"][0]["content"].startswith(line)            # the input record is left alone
+    # a mention anywhere but at the very start of the system prompt is content and stays
+    talk = conversation({"role": "assistant", "content": "The header x-anthropic-billing-header: is documented."})
+    talk["messages"][1]["content"] = "What does x-anthropic-billing-header: do?"
+    assert gate.strip_attribution(talk) is talk
 
 
 def test_gate_trims_an_empty_final_turn_and_keeps_the_rest():
