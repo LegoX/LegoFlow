@@ -782,6 +782,13 @@ prepare_job_sample() {
     while IFS= read -r agent_env_kv; do
       [[ -n "$agent_env_kv" ]] && EXTRA_AGENT_ENV_ARGS+=" --ae $(printf '%q' "$agent_env_kv")"
     done < <(export_run_environment runtime_info.input.agent.env)
+    # Claude Code's attribution header carries a hash that changes with every
+    # call. The proxy passes it into the first message as text, where it defeats
+    # the upstream prompt cache: a tracer job lost the cache on 80% of its calls
+    # against 7% for an evaluator job with the header switched off.
+    if [[ "$AGENT_NAME" == "custom-claude-code" && "$EXTRA_AGENT_ENV_ARGS" != *CLAUDE_CODE_ATTRIBUTION_HEADER=* ]]; then
+      EXTRA_AGENT_ENV_ARGS+=" --ae CLAUDE_CODE_ATTRIBUTION_HEADER=0"
+    fi
     TURNS_AK_ARG=""
     if [[ -n "$AGENT_TURNS_AK" ]]; then
       TURNS_AK_ARG=" --ak ${AGENT_TURNS_AK}=$(printf '%q' "$MAX_TURNS")"

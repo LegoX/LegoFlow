@@ -282,6 +282,8 @@ def test_start_passes_the_invocation_version_to_harbor_after_public_pointer_move
 
     assert result.returncode == 0, result.stdout + result.stderr
     command = next(line for line in result.stdout.splitlines() if line.startswith("uv run harbor run --path "))
+    # the command continues on the following lines (its mounts heredoc)
+    assert " --ae CLAUDE_CODE_ATTRIBUTION_HEADER=0 " in result.stdout     # keeps the gateway's prompt cache intact
     import shlex
     fixed = Path(shlex.split(command.split(" --mounts-json ", 1)[0])[5])
     assert fixed != next_batch

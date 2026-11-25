@@ -318,6 +318,9 @@ def test_tracer_launcher_wires_the_same_knobs():
     assert 'LEGOFLOW_PROXY_GUARD_THINKING="$6" \\'
     assert '"$(cfg runtime_info.input.litellm_proxy.guard.repair_thinking)"' in start
     assert "MAX_CONCURRENT=\"$(cfg runtime_info.input.harbor_job.max_concurrent)\"" in start
+    # the attribution header defeats the gateway's prompt cache; a profile that sets it itself is left alone
+    assert 'EXTRA_AGENT_ENV_ARGS+=" --ae CLAUDE_CODE_ATTRIBUTION_HEADER=0"' in start
+    assert '"$EXTRA_AGENT_ENV_ARGS" != *CLAUDE_CODE_ATTRIBUTION_HEADER=*' in start
     assert 'data["model_list"][0]["litellm_params"]["request_timeout"] = int(proxy["request_timeout"])' in start
 
 
