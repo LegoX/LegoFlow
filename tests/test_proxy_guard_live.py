@@ -86,7 +86,11 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
-        if mode == "empty":  # the model reasons, then stops without a tool call
+        if mode == "silent":  # nothing at all: may be a filtered reply, which the bridge reports as end_turn
+            self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
+            self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
+            self.wfile.write(b"data: [DONE]\n\n")
+        elif mode == "empty":  # the model reasons, then stops without a tool call
             self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
             for piece in reasoning_pieces():
                 self.wfile.write(piece)
@@ -136,7 +140,7 @@ def wait_port(port: int, process: subprocess.Popen, seconds: int = 180) -> None:
     raise AssertionError("proxy never listened")
 
 
-def agent_view(port: int) -> dict:
+def agent_view(port: int, payload_extra: dict | None = None, headers_extra: dict | None = None) -> dict:
     """Send a Claude-Code-style Messages request and summarise the SSE reply."""
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/messages?beta=true",
@@ -147,9 +151,9 @@ def agent_view(port: int) -> dict:
             "messages": [{"role": "user", "content": "Fix the failing test."}],
             "stream": True, "temperature": 0.7,
             # Claude Code with a reasoning-effort setting; without it the proxy drops reasoning from the reply
-            "reasoning_effort": "high", "output_config": {"effort": "high"},
+            "reasoning_effort": "high", "output_config": {"effort": "high"}, **(payload_extra or {}),
         }).encode(),
-        headers={"Content-Type": "application/json", "x-api-key": MASTER_KEY, "anthropic-version": "2023-06-01"})
+        headers={"Content-Type": "application/json", "x-api-key": MASTER_KEY, "anthropic-version": "2023-06-01", **(headers_extra or {})})
     with urllib.request.urlopen(request, timeout=300) as response:
         raw = response.read()
     view = {"stop_reason": None, "tool_use": 0, "arg_deltas": 0, "message_stop": False, "blocks": [], "raw": raw}
@@ -290,6 +294,30 @@ def test_reply_without_text_or_tool_call_is_reissued_forcing_a_tool_call(stack):
 
     assert calls == 2 and choices == [None, "required"]
     assert (view["stop_reason"], view["tool_use"]) == ("tool_use", 1)
+
+
+def test_reply_with_nothing_at_all_is_not_reissued(stack):
+    view, calls, _ = run(stack, "silent", 1)                 # the bridge reports a filtered reply the same way
+
+    assert calls == 1 and (view["stop_reason"], view["tool_use"]) == ("end_turn", 0)
+
+
+def test_a_client_that_pinned_the_tool_choice_is_not_overridden(stack):
+    view, calls, choices = run(stack, "text", 1)
+
+    # the same bare preamble that is re-issued with a forced tool call when the choice is auto
+    STATE.update(left=1, mode="text", calls=[])
+    agent_view(stack, payload_extra={"tool_choice": {"type": "none"}})
+    assert STATE["calls"] == ["none"]                          # one request, the client's own choice forwarded
+
+
+def test_a_client_cannot_extend_the_reissue_chain_with_its_own_depth_header(stack):
+    view, calls, _ = run(stack, "trunc", 9)
+    assert calls == 4                                          # 1 + 3 re-issues, then the unguarded reply
+
+    STATE.update(left=9, mode="trunc", calls=[])
+    agent_view(stack, headers_extra={"x-legoflow-proxy-guard": "-999999"})
+    assert len(STATE["calls"]) == 4
 
 
 def test_reissue_is_bounded(stack):

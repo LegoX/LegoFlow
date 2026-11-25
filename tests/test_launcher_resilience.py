@@ -44,12 +44,22 @@ TOOL = {"type": "content_block_delta", "delta": {"type": "input_json_delta", "pa
 STOP = {"type": "message_stop"}
 
 
+@pytest.mark.parametrize("header, expected", [(None, 0), ("0", 0), ("2", 2), ("-9", 0), ("-999999", 0), ("abc", 0), ("", 0)])
+def test_reissue_depth_from_a_client_header_is_clamped(header, expected):
+    headers = {} if header is None else {"X-LegoFlow-Proxy-Guard": header}
+    assert guard.ProxyGuard._depth({"proxy_server_request": {"headers": headers}}) == expected
+
+
 @pytest.mark.parametrize("blob, expected", [
     (sse(start("text"), TEXT, {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, STOP),
-     {"events": 4, "tool_use": 0, "stop_reason": "end_turn", "text": "I'll start by exploring the repo.", "message_stop": True}),
-    (sse(start("tool_use"), TOOL), {"events": 2, "tool_use": 1, "stop_reason": None, "text": "", "message_stop": False}),
-    (b"data: not-json\n\ndata: [DONE]\n\n", {"events": 0, "tool_use": 0, "stop_reason": None, "text": "", "message_stop": False}),
-    (b"", {"events": 0, "tool_use": 0, "stop_reason": None, "text": "", "message_stop": False}),
+     {"events": 4, "tool_use": 0, "stop_reason": "end_turn", "text": "I'll start by exploring the repo.", "thinking": "", "message_stop": True}),
+    (sse(start("tool_use"), TOOL), {"events": 2, "tool_use": 1, "stop_reason": None, "text": "", "thinking": "", "message_stop": False}),
+    (b"data: not-json\n\ndata: [DONE]\n\n", {"events": 0, "tool_use": 0, "stop_reason": None, "text": "", "thinking": "", "message_stop": False}),
+    (b"", {"events": 0, "tool_use": 0, "stop_reason": None, "text": "", "thinking": "", "message_stop": False}),
+    # reasoning is kept apart from text: an empty reply is only rescued when it carried some
+    (sse(start("text"), {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Let me look. "}},
+         {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "At the tests."}}),
+     {"events": 3, "tool_use": 0, "stop_reason": None, "text": "", "thinking": "Let me look. At the tests.", "message_stop": False}),
 ])
 def test_parse_anthropic_sse(blob, expected):
     assert guard.parse_anthropic_sse(blob) == expected
@@ -75,11 +85,26 @@ def summary(**overrides):
     # a bare preamble at any turn announces a tool call the stream never delivered
     ({"text": "Let me check the parser before editing."}, {"first_turn": False}, "force_tool"),
     ({"text": "Now I'll run the test suite to confirm."}, {"first_turn": False}, "force_tool"),
-    # a reply with neither text nor a tool call ends a headless agent's session with an empty result
-    ({"text": "", "stop_reason": "end_turn"}, {"first_turn": False}, "force_tool"),
-    ({"text": "  \n", "stop_reason": None}, {"first_turn": False}, "force_tool"),
-    ({"text": "", "stop_reason": "max_tokens"}, {"first_turn": False}, None),     # a reasoning runaway: re-issuing would only pay for another
-    ({"text": "", "stop_reason": "end_turn"}, {"first_turn": False, "has_tools": False}, None),
+    # reasoning that stops without a text or a tool call ends a headless agent's session with an empty result
+    ({"text": "", "thinking": "Let me look at the tests.", "stop_reason": "end_turn"}, {"first_turn": False}, "force_tool"),
+    ({"text": "  \n", "thinking": "Let me look at the tests.", "stop_reason": None}, {"first_turn": False}, "force_tool"),
+    # a reply cut at the output limit is a reasoning runaway: re-issuing would only pay for another
+    ({"text": "", "thinking": "Let me look" * 5000, "stop_reason": "max_tokens"}, {"first_turn": False}, None),
+    # nothing at all may be a filtered reply, which the bridge reports as end_turn: never re-issued
+    ({"text": "", "thinking": "", "stop_reason": "end_turn"}, {"first_turn": False}, None),
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "stop_sequence"}, {"first_turn": False}, None),
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "refusal"}, {"first_turn": False}, None),
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"first_turn": False, "has_tools": False}, None),
+    # a client that constrained the choice itself is never overridden; auto or unset is left as before
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": {"type": "none"}}, None),
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": {"type": "tool", "name": "Bash"}}, None),
+    ({"text": "I'll start by exploring."}, {"first_turn": True, "tool_choice": {"type": "none"}}, None),
+    ({"text": "I'll start by exploring."}, {"first_turn": True, "tool_choice": "none"}, None),
+    ({"text": "I'll start by exploring."}, {"first_turn": False, "tool_choice": {"type": "any"}}, None),
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": "auto"}, "force_tool"),
+    ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": {"type": "auto"}}, "force_tool"),
+    # a cut stream is re-issued unchanged, so a pinned choice does not protect a broken reply
+    ({"tool_use": 1, "stop_reason": "end_turn"}, {"tool_choice": {"type": "none"}}, "cut"),
     # no tools in the request, or the rescue switched off: nothing to enforce
     ({"text": "I'll start by exploring."}, {"first_turn": True, "has_tools": False}, None),
     ({"text": "I'll start by exploring."}, {"first_turn": True, "force_tool": False}, None),

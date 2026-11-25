@@ -13,11 +13,15 @@ logging and routing see a normal call) before yielding anything to the client:
   cut         no terminal `message_stop`, or a `tool_use` block that does not end
               in `stop_reason: tool_use`  -> re-issue the request unchanged
   force_tool  text-only reply on the first turn of a tool-bearing conversation,
-              a bare preamble ("Let me ...", "I'll ..."), or a reply with
-              neither text nor a tool call -> re-issue with `tool_choice: any`
+              a bare preamble ("Let me ...", "I'll ..."), or reasoning that
+              stopped without a text or a tool call -> re-issue with
+              `tool_choice: any`. Never when the client constrained the choice
+              itself (`tool_choice` none or a named tool), and never for a
+              stop the model or a filter chose (output limit, refusal).
 
 Text-only replies later in a conversation are the agent's final answer and are
-left alone. Every other endpoint passes through untouched.
+left alone. Every other endpoint passes through untouched. A re-issue is the
+client's own request again, through the proxy, at most `RETRIES` times deep.
 
 A well-formed stream gets one repair first (thinking, default on):
 
@@ -79,7 +83,7 @@ PREAMBLE_MAX_CHARS = 240
 
 def parse_anthropic_sse(blob: bytes) -> dict:
     """Summarise an Anthropic Messages SSE stream (the `data:` payloads only)."""
-    out = {"events": 0, "tool_use": 0, "stop_reason": None, "text": "", "message_stop": False}
+    out = {"events": 0, "tool_use": 0, "stop_reason": None, "text": "", "thinking": "", "message_stop": False}
     for line in blob.split(b"\n"):
         line = line.strip()
         if not line.startswith(b"data:"):
@@ -99,6 +103,8 @@ def parse_anthropic_sse(blob: bytes) -> dict:
             delta = event.get("delta") or {}
             if delta.get("type") == "text_delta":
                 out["text"] += delta.get("text") or ""
+            elif delta.get("type") == "thinking_delta":
+                out["thinking"] += delta.get("thinking") or ""
         elif kind == "message_delta":
             out["stop_reason"] = (event.get("delta") or {}).get("stop_reason") or out["stop_reason"]
         elif kind == "message_stop":
@@ -111,7 +117,21 @@ def is_preamble(text: str) -> bool:
     return bool(text) and len(text) <= PREAMBLE_MAX_CHARS and "\n\n" not in text and bool(_PREAMBLE.match(text))
 
 
-def classify(summary: dict, *, has_tools: bool, first_turn: bool, force_tool: bool = True) -> str | None:
+def is_pinned(tool_choice) -> bool:
+    """True when the client constrained the choice itself: no tools, or one named tool."""
+    if tool_choice is None or tool_choice == "auto":
+        return False
+    return not (isinstance(tool_choice, dict) and tool_choice.get("type") == "auto")
+
+
+# Stops the model or a filter chose. The bridge reports an output limit as
+# max_tokens and collapses every other upstream finish reason (a content
+# filter included) into end_turn, which is why an empty reply is only ever
+# rescued when it carried reasoning.
+FINAL_STOP_REASONS = ("max_tokens", "stop_sequence", "refusal")
+
+
+def classify(summary: dict, *, has_tools: bool, first_turn: bool, force_tool: bool = True, tool_choice=None) -> str | None:
     """Rescue kind for a finished stream, or None when it is a well-formed answer."""
     if not summary["message_stop"]:
         return "cut"
@@ -119,15 +139,17 @@ def classify(summary: dict, *, has_tools: bool, first_turn: bool, force_tool: bo
         # A message that contains tool calls always ends in tool_use; any other
         # stop reason means LiteLLM closed a stream the gateway cut.
         return None if summary["stop_reason"] == "tool_use" else "cut"
-    if not force_tool or not has_tools:
+    # A client that pinned the choice (no tools, or one tool) is never overridden.
+    if not force_tool or not has_tools or is_pinned(tool_choice):
         return None
     if not summary["text"].strip():
-        # A reply with neither text nor a tool call ends a headless agent's
-        # session with an empty result: seen as a short reasoning that stops
-        # on its own (3 of 2,186 kept replies in one campaign; each ended a
-        # trial). One cut at the output limit is a reasoning runaway and is
-        # left alone.
-        return None if summary["stop_reason"] == "max_tokens" else "force_tool"
+        # Reasoning that stops without a text or a tool call ends a headless
+        # agent's session with an empty result (3 of 2,186 kept replies in one
+        # campaign; each ended a trial). A reply cut at the output limit is a
+        # reasoning runaway, and one with nothing at all may be a filtered
+        # reply the bridge reported as end_turn: both are left alone.
+        reasoning = summary.get("thinking", "").strip()
+        return "force_tool" if reasoning and summary["stop_reason"] not in FINAL_STOP_REASONS else None
     if first_turn:
         return "force_tool"
     return "force_tool" if is_preamble(summary["text"]) else None
@@ -238,10 +260,13 @@ class ProxyGuard(CustomLogger):
 
     @staticmethod
     def _depth(request_data: dict) -> int:
+        """Re-issue depth, as told by a request header. A client sends the first
+        request, so the value is theirs: clamped at 0 it can only shorten the
+        chain, never extend it past max_retries."""
         headers = (request_data.get("proxy_server_request") or {}).get("headers") or {}
         value = next((v for k, v in headers.items() if k.lower() == DEPTH_HEADER), "0")
         try:
-            return int(value)
+            return max(0, int(value))
         except (TypeError, ValueError):
             return 0
 
@@ -289,14 +314,17 @@ class ProxyGuard(CustomLogger):
         started = time.time()
         buffered: list[bytes] = []
         kind = None
+        summary: dict = {}
         try:
             async for chunk in response:
                 buffered.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
         except Exception as exc:  # a hard cut surfaces as an exception mid-stream
             kind = f"cut:{type(exc).__name__}"
+        body = self._original_body(request_data)        # what the client asked for
         if kind is None:
-            kind = classify(parse_anthropic_sse(b"".join(buffered)), has_tools=bool(request_data.get("tools")),
-                            first_turn=not any(m.get("role") == "assistant" for m in request_data.get("messages") or []),
+            summary = parse_anthropic_sse(b"".join(buffered))
+            kind = classify(summary, has_tools=bool(body.get("tools")), tool_choice=body.get("tool_choice"),
+                            first_turn=not any(m.get("role") == "assistant" for m in body.get("messages") or []),
                             force_tool=self.force_tool)
         if kind is None:
             if self.repair_thinking:
@@ -315,8 +343,7 @@ class ProxyGuard(CustomLogger):
             return
 
         self._log(event="rescue", kind=kind, depth=depth, buffered_bytes=sum(len(c) for c in buffered),
-                  wait_s=round(time.time() - started, 1), model=request_data.get("model"))
-        body = self._original_body(request_data)
+                  wait_s=round(time.time() - started, 1), model=request_data.get("model"), stop_reason=summary.get("stop_reason"))
         if kind == "force_tool":
             body["tool_choice"] = {"type": "any"}
         try:
