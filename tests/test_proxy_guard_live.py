@@ -46,6 +46,12 @@ def content_pieces():
             {"index": 0, "function": {"arguments": argument}}]}, "finish_reason": None}]})
 
 
+def reasoning_pieces():
+    """A thinking model's stream: reasoning first, then a normal answer (what the gateway sends)."""
+    for part in ["The test fails because ", "the index is off by one."]:
+        yield sse({**BASE, "choices": [{"index": 0, "delta": {"reasoning_content": part}, "finish_reason": None}]})
+
+
 def finish(reason):
     yield sse({**BASE, "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
     yield b"data: [DONE]\n\n"
@@ -80,7 +86,15 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
-        if mode == "text":  # a bare preamble offered as the whole answer
+        if mode == "reasoning":
+            for piece in reasoning_pieces():
+                self.wfile.write(piece)
+            for piece in content_pieces():
+                self.wfile.write(piece)
+            self.wfile.flush()
+            for piece in finish("tool_calls"):
+                self.wfile.write(piece)
+        elif mode == "text":  # a bare preamble offered as the whole answer
             self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {"content": "I'll start by exploring the repository."}, "finish_reason": None}]}))
             self.wfile.write(sse({**BASE, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
             self.wfile.write(b"data: [DONE]\n\n")
@@ -126,11 +140,14 @@ def agent_view(port: int) -> dict:
                        "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
             "messages": [{"role": "user", "content": "Fix the failing test."}],
             "stream": True, "temperature": 0.7,
+            # Claude Code with a reasoning-effort setting; without it the proxy drops reasoning from the reply
+            "reasoning_effort": "high", "output_config": {"effort": "high"},
         }).encode(),
         headers={"Content-Type": "application/json", "x-api-key": MASTER_KEY, "anthropic-version": "2023-06-01"})
     with urllib.request.urlopen(request, timeout=300) as response:
         raw = response.read()
-    view = {"stop_reason": None, "tool_use": 0, "arg_deltas": 0, "message_stop": False}
+    view = {"stop_reason": None, "tool_use": 0, "arg_deltas": 0, "message_stop": False, "blocks": [], "raw": raw}
+    open_block = None
     for line in raw.decode().splitlines():
         if not line.startswith("data:"):
             continue
@@ -139,10 +156,19 @@ def agent_view(port: int) -> dict:
         except ValueError:
             continue
         kind = event.get("type")
-        if kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
-            view["tool_use"] += 1
-        elif kind == "content_block_delta" and event["delta"].get("type") == "input_json_delta":
-            view["arg_deltas"] += 1
+        if kind == "content_block_start":
+            open_block = event["content_block"]["type"]
+            if open_block == "tool_use":
+                view["tool_use"] += 1
+        elif kind == "content_block_delta":
+            # Claude Code's rule: a delta must belong to the kind of block that is open
+            delta = event["delta"]["type"]
+            owner = {"thinking_delta": "thinking", "signature_delta": "thinking", "text_delta": "text",
+                     "input_json_delta": "tool_use"}[delta]
+            view["blocks"].append((open_block, delta))
+            assert open_block == owner, f"{delta} arrived in a {open_block} block"
+            if delta == "input_json_delta":
+                view["arg_deltas"] += 1
         elif kind == "message_delta":
             view["stop_reason"] = event["delta"].get("stop_reason")
         elif kind == "message_stop":
@@ -150,9 +176,8 @@ def agent_view(port: int) -> dict:
     return view
 
 
-@pytest.fixture(scope="module")
-def stack(tmp_path_factory):
-    work = tmp_path_factory.mktemp("proxy_guard")
+def launch_stack(work: Path, extra_env: dict | None = None):
+    """A mock upstream behind the real proxy build; returns the proxy port and a stop function."""
     upstream_port, proxy_port = free_port(), free_port()
     config = work / "litellm_guard.yaml"
     config.write_text(
@@ -181,17 +206,29 @@ def stack(tmp_path_factory):
         [str(LITELLM), "--config", str(config), "--host", "127.0.0.1", "--port", str(proxy_port), "--num_workers", "1"],
         stdout=subprocess.DEVNULL, stderr=(work / "proxy.log").open("wb"),
         env={**os.environ, "LITELLM_MASTER_KEY": MASTER_KEY, "LITELLM_PORT": str(proxy_port),
-             "LITELLM_CONFIG": str(config)})
-    try:
-        wait_port(proxy_port, proxy)
-        yield proxy_port
-    finally:
+             "LITELLM_CONFIG": str(config), **(extra_env or {})})
+
+    def stop():
         proxy.terminate()
         try:
             proxy.wait(15)
         except subprocess.TimeoutExpired:
             proxy.kill()
         server.shutdown()
+
+    try:
+        wait_port(proxy_port, proxy)
+    except BaseException:
+        stop()
+        raise
+    return proxy_port, stop
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory):
+    port, stop = launch_stack(tmp_path_factory.mktemp("proxy_guard"))
+    yield port
+    stop()
 
 
 def run(stack, mode: str, failures: int):
@@ -220,6 +257,26 @@ def test_bare_preamble_is_reissued_forcing_a_tool_call(stack):
     view, calls, choices = run(stack, "text", 1)
     assert calls == 2 and choices == [None, "required"]
     assert (view["stop_reason"], view["tool_use"]) == ("tool_use", 1)
+
+
+def test_reasoning_arrives_in_a_thinking_block(stack):
+    view, calls, _ = run(stack, "reasoning", 1)                  # the mock applies a mode only while failures are queued
+
+    assert calls == 1                                            # repaired in place, not re-issued
+    assert (view["stop_reason"], view["tool_use"], view["arg_deltas"]) == ("tool_use", 1, 6)
+    kinds = [owner for owner, _ in view["blocks"]]
+    assert kinds[0] == "thinking" and "text" in kinds and kinds[-1] == "tool_use"
+
+
+def test_thinking_repair_switch_leaves_the_proxy_builds_stream_alone(tmp_path_factory):
+    """The ablation switch off: LiteLLM 1.83 itself files the reasoning inside the text block."""
+    bare, stop = launch_stack(tmp_path_factory.mktemp("proxy_guard_bare"), {"LEGOFLOW_PROXY_GUARD_THINKING": "0"})
+    try:
+        STATE.update(left=1, mode="reasoning", calls=[])
+        with pytest.raises(AssertionError, match="thinking_delta arrived in a text block"):
+            agent_view(bare)
+    finally:
+        stop()
 
 
 def test_reissue_is_bounded(stack):

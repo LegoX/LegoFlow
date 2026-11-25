@@ -71,9 +71,13 @@ runtime_info:
       config_template: scripts/serve_llm/litellm_config.example.yaml
       port: 4003
       master_key: legoflow-local-proxy-key
+      request_timeout: 1800                # seconds of silence from one upstream call before it is cut and retried;
+                                          # null = LiteLLM's 6,000 s. A stream that keeps flowing is never cut
       guard:
         enabled: true                     # never hand the agent a response whose upstream stream was cut; the
                                           # callback re-issues it (scripts/legoflow_proxy_guard.py at the repo root)
+        repair_thinking: true             # move the model's reasoning into a `thinking` block; Claude Code throws on
+                                          # it inside a text block and sends the whole request again without streaming
 
     task_source:
       provider: local                  # local | huggingface

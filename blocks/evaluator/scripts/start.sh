@@ -170,6 +170,11 @@ data["model_list"] = [
         },
     }
 ]
+if proxy.get("request_timeout"):
+    # A silence limit on one upstream call (the proxy build's own default is
+    # 6,000 s). A stream the gateway stops answering otherwise holds the agent
+    # for 100 minutes; a call that keeps flowing is never cut.
+    data["model_list"][0]["litellm_params"]["request_timeout"] = int(proxy["request_timeout"])
 router_settings = data.get("router_settings") or {}
 router_settings["optional_pre_call_checks"] = [
     "prompt_caching",
@@ -840,11 +845,12 @@ start_litellm_proxy() {
       LITELLM_CONFIG="$2" \
       LITELLM_LOG_FOLDER="$3/logs" \
       LEGOFLOW_PROXY_GUARD_LOG="$3/logs/proxy_guard.jsonl" \
+      LEGOFLOW_PROXY_GUARD_THINKING="$7" \
       LITELLM_PORT="$4" \
       API_KEY="$5" \
       LITELLM_NUM_WORKERS="$6" \
       bash scripts/serve_llm/serve_litellm.sh
-  ' bash "$HARBOR_DIR" "$LITELLM_CONFIG_PATH" "$LITELLM_ARTIFACT_DIR" "$LITELLM_PORT_RESOLVED" "$EVAL_LITELLM_MASTER_KEY" "$LITELLM_NUM_WORKERS" >>"$LOG_FILE" 2>&1 &
+  ' bash "$HARBOR_DIR" "$LITELLM_CONFIG_PATH" "$LITELLM_ARTIFACT_DIR" "$LITELLM_PORT_RESOLVED" "$EVAL_LITELLM_MASTER_KEY" "$LITELLM_NUM_WORKERS" "$(cfg runtime_info.input.litellm_proxy.guard.repair_thinking)" >>"$LOG_FILE" 2>&1 &
   LITELLM_PID="$!"
 }
 

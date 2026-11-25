@@ -358,6 +358,7 @@ exit 0
 STUB_PROXY = """#!/usr/bin/env bash
 mkdir -p "$HARNESS_STATE"
 echo "$EVAL_JOB_NAME" >> "$HARNESS_STATE/proxy_starts.txt"
+echo "$LEGOFLOW_PROXY_GUARD_THINKING" >> "$HARNESS_STATE/proxy_guard_env.txt"
 exec sleep 20
 """
 

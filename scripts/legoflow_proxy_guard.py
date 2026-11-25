@@ -19,9 +19,20 @@ logging and routing see a normal call) before yielding anything to the client:
 Text-only replies later in a conversation are the agent's final answer and are
 left alone. Every other endpoint passes through untouched.
 
+A well-formed stream gets one repair first (thinking, default on):
+
+  thinking    the model's reasoning arrives as `thinking_delta` events inside a
+              block opened as `text` -> the reasoning is moved into a `thinking`
+              block of its own. LiteLLM 1.83 opens the first block of a
+              translated chat stream as `text` whatever the first delta is.
+              Claude Code throws on a `thinking_delta` in a text block and
+              recovers by sending the whole request again without streaming, so
+              without this every reasoned step is generated and billed twice.
+
 Knobs (environment, read by the proxy process):
   LEGOFLOW_PROXY_GUARD_RETRIES        re-issues per request (default 3)
   LEGOFLOW_PROXY_GUARD_FORCE_TOOL     first-turn / preamble rescue (default 1)
+  LEGOFLOW_PROXY_GUARD_THINKING       reasoning-block repair (default 1)
   LEGOFLOW_PROXY_GUARD_LOG            JSONL event log path (default: no log)
 
 Set by the proxy launcher: LITELLM_PORT (loopback target) and LITELLM_MASTER_KEY
@@ -115,6 +126,82 @@ def classify(summary: dict, *, has_tools: bool, first_turn: bool, force_tool: bo
     return "force_tool" if is_preamble(summary["text"]) else None
 
 
+THINKING_DELTAS = ("thinking_delta", "signature_delta")
+THINKING_START = {"type": "content_block_start", "content_block": {"type": "thinking", "thinking": ""}}
+
+
+def _sse_records(blob: bytes) -> list[tuple[bytes, dict | None]]:
+    """(raw record, decoded `data:` payload) for each SSE record; the payload is None when it is not JSON."""
+    records = []
+    for record in blob.split(b"\n\n"):
+        if not record.strip():
+            continue
+        payload = None
+        for line in record.split(b"\n"):
+            if line.startswith(b"data:"):
+                try:
+                    payload = json.loads(line[5:].strip())
+                except ValueError:
+                    payload = None
+        records.append((record, payload))
+    return records
+
+
+def _sse(event: dict) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
+
+
+def _regroup(start: dict, deltas: list[dict]) -> list[tuple[dict, list[dict]]]:
+    """(start, delta events) blocks in which no reasoning sits in a block of another kind."""
+    kind = (start.get("content_block") or {}).get("type")
+    is_reasoning = [(event.get("delta") or {}).get("type") in THINKING_DELTAS for event in deltas]
+    if kind == "thinking" or not any(is_reasoning):
+        return [(start, deltas)]
+    # The same order as the non-streaming reply: reasoning, then the block itself.
+    reasoning = [event for event, yes in zip(deltas, is_reasoning) if yes]
+    own = [event for event, yes in zip(deltas, is_reasoning) if not yes]
+    blocks = [(THINKING_START, reasoning)]
+    # The bridge opens a text block for the first chunk even when the model
+    # only reasoned; that empty block is not worth keeping.
+    text = "".join((event.get("delta") or {}).get("text", "") for event in own)
+    if kind != "text" or text:
+        blocks.append((start, own))
+    return blocks
+
+
+def repair_thinking_stream(blob: bytes) -> bytes:
+    """Move reasoning deltas into `thinking` content blocks; a stream without any comes back as is."""
+    if b"thinking_delta" not in blob and b"signature_delta" not in blob:
+        return blob
+    out: list[bytes] = []
+    open_block = None
+    index = 0
+    changed = False
+
+    def close(start: dict, deltas: list[dict]) -> None:
+        nonlocal index, changed
+        blocks = _regroup(start, deltas)
+        changed = changed or blocks[0][0] is not start
+        for block_start, block_deltas in blocks:
+            out.append(_sse({**block_start, "index": index}))
+            out.extend(_sse({**delta, "index": index}) for delta in block_deltas)
+            out.append(_sse({"type": "content_block_stop", "index": index}))
+            index += 1
+
+    for record, payload in _sse_records(blob):
+        kind = payload.get("type") if isinstance(payload, dict) else None
+        if kind == "content_block_start":
+            open_block = (payload, [])
+        elif kind == "content_block_delta" and open_block:
+            open_block[1].append(payload)
+        elif kind == "content_block_stop" and open_block:
+            close(*open_block)
+            open_block = None
+        else:
+            out.append(record + b"\n\n")
+    return b"".join(out) if changed else blob
+
+
 def _int_env(name: str, default: int) -> int:
     try:
         value = int(os.environ.get(name, ""))
@@ -127,6 +214,7 @@ class ProxyGuard(CustomLogger):
     def __init__(self) -> None:
         self.max_retries = _int_env("LEGOFLOW_PROXY_GUARD_RETRIES", 3)
         self.force_tool = os.environ.get("LEGOFLOW_PROXY_GUARD_FORCE_TOOL", "1").strip().lower() not in {"0", "false", "no", "off"}
+        self.repair_thinking = os.environ.get("LEGOFLOW_PROXY_GUARD_THINKING", "1").strip().lower() not in {"0", "false", "no", "off"}
         self.log_path = os.environ.get("LEGOFLOW_PROXY_GUARD_LOG", "")
 
     def _log(self, **event) -> None:
@@ -184,7 +272,7 @@ class ProxyGuard(CustomLogger):
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
         url = (request_data.get("proxy_server_request") or {}).get("url") or ""
         depth = self._depth(request_data)
-        if "/messages" not in urlparse(url).path or depth >= self.max_retries:
+        if "/messages" not in urlparse(url).path:
             async for chunk in response:
                 yield chunk
             return
@@ -202,6 +290,17 @@ class ProxyGuard(CustomLogger):
                             first_turn=not any(m.get("role") == "assistant" for m in request_data.get("messages") or []),
                             force_tool=self.force_tool)
         if kind is None:
+            if self.repair_thinking:
+                blob = b"".join(buffered)
+                repaired = repair_thinking_stream(blob)
+                if repaired is not blob:
+                    self._log(event="repair", kind="thinking", bytes=len(blob), model=request_data.get("model"))
+                    yield repaired
+                    return
+            for chunk in buffered:
+                yield chunk
+            return
+        if depth >= self.max_retries:  # bounded: hand over the unguarded reply
             for chunk in buffered:
                 yield chunk
             return

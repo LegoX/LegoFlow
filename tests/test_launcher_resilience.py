@@ -97,6 +97,106 @@ def test_is_preamble(text, expected):
     assert guard.is_preamble(text) is expected
 
 
+def raw_sse(*events) -> bytes:
+    """The wire form the proxy emits: `event: <type>` then the JSON payload."""
+    return b"".join(b"event: " + e["type"].encode() + b"\ndata: " + json.dumps(e).encode() + b"\n\n" for e in events)
+
+
+def cbs(index, kind, **block):
+    return {"type": "content_block_start", "index": index, "content_block": {"type": kind, **block}}
+
+
+def cbd(index, **delta):
+    return {"type": "content_block_delta", "index": index, "delta": delta}
+
+
+def cbstop(index):
+    return {"type": "content_block_stop", "index": index}
+
+
+THINK = cbd(0, type="thinking_delta", thinking="The test fails because ")
+TEXT0 = cbd(0, type="text_delta", text="")
+# What LiteLLM 1.83 sends when the upstream model reasons before it writes:
+# the first block is opened as `text` whatever the first delta is.
+REASONING_FIRST = [
+    {"type": "message_start", "message": {"id": "msg_1", "content": []}},
+    cbs(0, "text", text=""), TEXT0, THINK, cbd(0, type="thinking_delta", thinking="the index is off."),
+    cbd(0, type="text_delta", text="I'll look at the test."), cbstop(0),
+    cbs(1, "tool_use", id="call_1", name="Bash", input={}), cbd(1, type="input_json_delta", partial_json='{"command":'),
+    cbd(1, type="input_json_delta", partial_json=' "ls"}'), cbstop(1),
+    {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
+    {"type": "message_stop"},
+]
+
+
+def read_like_an_agent(blob: bytes) -> list[dict]:
+    """Claude Code's rule for a Messages stream: a delta must match its open block, or it throws."""
+    # delta type -> (block type it belongs to, block field it extends)
+    rules = {"thinking_delta": ("thinking", "thinking"), "signature_delta": ("thinking", "signature"),
+             "text_delta": ("text", "text"), "input_json_delta": ("tool_use", "input")}
+    blocks, open_block = [], None
+    for record in blob.split(b"\n\n"):
+        for line in record.split(b"\n"):
+            if not line.startswith(b"data:"):
+                continue
+            event = json.loads(line[5:])
+            kind = event["type"]
+            if kind == "content_block_start":
+                open_block = {**event["content_block"]}
+            elif kind == "content_block_delta":
+                delta = {k: v for k, v in event["delta"].items() if k != "type"}
+                block_type, field = rules[event["delta"]["type"]]
+                assert open_block["type"] == block_type, f"{event['delta']['type']} in a {open_block['type']} block"
+                open_block[field] = (open_block.get(field) or "") + next(iter(delta.values()))
+                assert event["index"] == len(blocks)
+            elif kind == "content_block_stop":
+                blocks.append(open_block)
+    return blocks
+
+
+def test_reasoning_is_moved_into_a_thinking_block():
+    fixed = guard.repair_thinking_stream(raw_sse(*REASONING_FIRST))
+
+    blocks = read_like_an_agent(fixed)
+    assert [(b["type"], b.get("thinking") or b.get("text") or b.get("input")) for b in blocks] == [
+        ("thinking", "The test fails because the index is off."),
+        ("text", "I'll look at the test."),
+        ("tool_use", '{"command": "ls"}'),
+    ]
+    # everything outside the content blocks is kept as sent
+    assert fixed.endswith(b'"type": "message_stop"}\n\n') and b'"stop_reason": "tool_use"' in fixed
+    assert guard.parse_anthropic_sse(fixed)["tool_use"] == 1
+
+
+def test_reasoning_without_text_drops_the_placeholder_text_block():
+    only_reasoning = [e for e in REASONING_FIRST if e is not THINK and not (e.get("delta") or {}).get("text")]
+    fixed = guard.repair_thinking_stream(raw_sse(*only_reasoning))
+
+    assert [b["type"] for b in read_like_an_agent(fixed)] == ["thinking", "tool_use"]
+
+
+def is_reasoning(event) -> bool:
+    return (event.get("delta") or {}).get("type") in ("thinking_delta", "signature_delta")
+
+
+@pytest.mark.parametrize("events", [
+    [e for e in REASONING_FIRST if not is_reasoning(e)],                              # no reasoning at all
+    [cbs(0, "thinking", thinking=""), THINK, cbstop(0)] + REASONING_FIRST[6:],        # already in a thinking block
+])
+def test_stream_that_needs_no_repair_is_returned_untouched(events):
+    blob = raw_sse(*events)
+
+    assert guard.repair_thinking_stream(blob) is blob
+
+
+def test_unparseable_records_survive_a_repair():
+    blob = raw_sse(*REASONING_FIRST[:2]) + b"event: ping\ndata: {\"type\": \"ping\"}\n\n" + raw_sse(*REASONING_FIRST[2:])
+
+    fixed = guard.repair_thinking_stream(blob)
+
+    assert b"event: ping\ndata: {\"type\": \"ping\"}\n\n" in fixed and len(read_like_an_agent(fixed)) == 3
+
+
 def edit_config(block: Path, **leaves) -> None:
     config = yaml.safe_load((block / "config.yaml").read_text())
     inputs = config["runtime_info"]["input"]
@@ -143,6 +243,46 @@ def test_evaluator_defaults_keep_the_command_unchanged_and_guard_on(tmp_path):
     [(path, proxy_config)] = generated_proxy_configs(block)
     assert proxy_config["litellm_settings"]["callbacks"][-1] == "legoflow_proxy_guard.proxy_guard"
     assert (path.parent / "legoflow_proxy_guard.py").is_file()
+    # An unset switch reaches the proxy empty; the callback treats that as on.
+    assert state_lines(state, "proxy_guard_env.txt") == [""]
+
+
+def test_evaluator_passes_the_thinking_repair_switch_to_the_proxy(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    edit_config(block, litellm_proxy={"guard": {"repair_thinking": False}})
+
+    proc = run_start_sh(block, state)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state_lines(state, "proxy_guard_env.txt") == ["false"]
+
+
+def test_upstream_silence_limit_reaches_the_generated_proxy_config(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    edit_config(block, litellm_proxy={"request_timeout": 1800})
+
+    proc = run_start_sh(block, state)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    [(_, proxy_config)] = generated_proxy_configs(block)
+    assert proxy_config["model_list"][0]["litellm_params"]["request_timeout"] == 1800
+
+
+def test_upstream_silence_limit_is_omitted_when_unset(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+
+    proc = run_start_sh(block, state)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    [(_, proxy_config)] = generated_proxy_configs(block)
+    assert "request_timeout" not in proxy_config["model_list"][0]["litellm_params"]
+
+
+@pytest.mark.parametrize("value, expected", [("", True), ("1", True), ("0", False), ("false", False)])
+def test_guard_reads_the_thinking_switch_from_its_environment(monkeypatch, value, expected):
+    monkeypatch.setenv("LEGOFLOW_PROXY_GUARD_THINKING", value)
+
+    assert guard.ProxyGuard().repair_thinking is expected
 
 
 def test_evaluator_guard_ablation_switch_removes_the_callback(tmp_path):
@@ -164,7 +304,20 @@ def test_tracer_launcher_wires_the_same_knobs():
     assert "${EXTRA_AGENT_ENV_ARGS} --ae CUSTOM_AGENT_RUNTIME_ROOT" in start
     assert 'cp "$BLOCK_DIR/../../scripts/legoflow_proxy_guard.py" "$LITELLM_ARTIFACT_DIR/legoflow_proxy_guard.py"' in start
     assert 'LEGOFLOW_PROXY_GUARD_LOG="$3/logs/proxy_guard.jsonl"' in start
+    assert 'LEGOFLOW_PROXY_GUARD_THINKING="$6" \\'
+    assert '"$(cfg runtime_info.input.litellm_proxy.guard.repair_thinking)"' in start
     assert "MAX_CONCURRENT=\"$(cfg runtime_info.input.harbor_job.max_concurrent)\"" in start
+    assert 'data["model_list"][0]["litellm_params"]["request_timeout"] = int(proxy["request_timeout"])' in start
+
+
+@pytest.mark.parametrize("block", ["tracer", "evaluator"])
+def test_both_blocks_repair_reasoning_blocks_by_default(block):
+    config = yaml.safe_load((ROOT / "blocks" / block / "config.yaml").read_text())
+
+    assert config["runtime_info"]["input"]["litellm_proxy"]["guard"]["repair_thinking"] is True
+    assert config["runtime_info"]["input"]["litellm_proxy"]["request_timeout"] == 1800
+    launcher = (ROOT / "blocks" / block / "scripts" / "start.sh").read_text()
+    assert "cfg runtime_info.input.litellm_proxy.guard.repair_thinking" in launcher
 
 
 def fake_docker(tmp_path: Path, pools="31", networks=()) -> Path:
