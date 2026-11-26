@@ -74,6 +74,7 @@ def tracer_jobs(tmp_path: Path) -> None:
     for job, record_id in (("tr-20260101000000", "owner__repo-1"), ("tr-20260101000000-rpr1", "owner__repo-2")):
         (jobs / job).mkdir(parents=True)
         write(sft / job / "lf.json", json.dumps([{"messages": [], "_instance_id": record_id}]))
+        write(jobs / job / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
 
 
 def trained(tmp_path: Path) -> str:
@@ -160,11 +161,42 @@ def test_sft_merges_two_scaffolds_that_have_no_repair_pass(tree):
     for job, record_id in (("cc-20260101000000", "owner__repo-cc"), ("oc-20260101000000", "owner__repo-oc")):
         (jobs / job).mkdir(parents=True)
         write(sft / job / "lf.json", json.dumps([{"messages": [], "_instance_id": record_id}]))
+        write(jobs / job / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
     proc = run("sft", TRAJGEN_CONFIG=profile(tmp_path, "tracer", "noprefix", {}),
                RSI_TRACER_JOBS="cc-20260101000000,oc-20260101000000")
     assert proc.returncode == 0, proc.stderr
     merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json"
     assert sorted(record_["_instance_id"] for record_ in json.loads(merged.read_text())) == ["owner__repo-cc", "owner__repo-oc"]
+
+
+def test_sft_waits_for_a_rollout_that_is_still_running(tree):
+    """Harbor retries a failed trial for up to three agent budgets; a merge before that leaves the later trials out."""
+    tmp_path, run, record = tree
+    tracer_jobs(tmp_path)
+    jobs = tmp_path / "blocks" / "tracer" / "artifacts" / "jobs"
+    write(jobs / "tr-20260101000000" / "result.json", json.dumps({"finished_at": None}))        # still retrying
+    merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json"
+    env = {"TRAJGEN_CONFIG": profile(tmp_path, "tracer", "noprefix", {}), "RSI_TRACER_JOBS": "tr-20260101000000"}
+    proc = run("sft", **env)
+    assert proc.returncode != 0 and "tr-20260101000000 is still running" in proc.stderr
+    assert not merged.exists() and record() == ""
+    proc = run("sft", RSI_ROLLOUT_CUTOFF="two third attempts of tasks that failed twice at the turn cap", **env)
+    assert proc.returncode == 0, proc.stderr
+    assert "rollout cut off while tr-20260101000000 is still running: two third attempts" in proc.stdout
+    assert len(json.loads(merged.read_text())) == 2
+
+
+def test_sft_counts_a_record_under_the_scaffold_its_converter_wrote(tree):
+    """The Claude Code converter labels its records "claudecode"; the merger used to file them as unknown."""
+    tmp_path, run, record = tree
+    jobs = tmp_path / "blocks" / "tracer" / "artifacts" / "jobs"
+    sft = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data"
+    (jobs / "cc-20260101000000").mkdir(parents=True)
+    write(sft / "cc-20260101000000" / "lf.json", json.dumps([{"messages": [], "_instance_id": "owner__repo-1", "_score": {"scaffold": "claudecode"}}]))
+    write(jobs / "cc-20260101000000" / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
+    proc = run("sft", TRAJGEN_CONFIG=profile(tmp_path, "tracer", "noprefix", {}), RSI_TRACER_JOBS="cc-20260101000000")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads((sft / "round_001" / "merge_manifest.json").read_text())["per_scaffold_counts"] == {"claude_code": 1}
 
 
 def test_sft_merges_every_scaffold_and_repair_pass(tree):

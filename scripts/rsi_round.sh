@@ -25,6 +25,7 @@
 #   RSI_GATE_FLAGS              extra flags for the gate, e.g. "--supply-basis sft --allow-absolute-weakness"
 #   RSI_POOL_COUNT=40  RSI_EXCLUDE_LEVEL=repo  RSI_SFT_PER_TASK_CAP=2
 #   RSI_TRACER_JOBS             comma-separated main tracer job names (default: the tracer profile's prefix)
+#   RSI_ROLLOUT_CUTOFF          why the sft stage may merge while a tracer job is still running
 #   RSI_AUDIT_NOTE              free-text caveat recorded on the ledger row before closing
 set -euo pipefail
 
@@ -158,6 +159,14 @@ case "$STAGE" in
     jobs=""
     for main in $mains; do
         [[ -f "$tracer/artifacts/sft_data/$main/lf.json" ]] || die "tracer job $main has no converted lf.json yet"
+        # Harbor retries a failed trial, so a job can still be running long after its last
+        # solved trial. Merging then leaves every later trial out of the round: that is a
+        # cut-off, and has to be asked for.
+        if ! job_finished "$tracer/artifacts/jobs/$main"; then
+            [[ -n "${RSI_ROLLOUT_CUTOFF:-}" ]] \
+                || die "tracer job $main is still running (no finished_at in its result.json); wait for it, or set RSI_ROLLOUT_CUTOFF='<why now>' to freeze this round's dataset without its remaining trials"
+            say "rollout cut off while $main is still running: $RSI_ROLLOUT_CUTOFF"
+        fi
         jobs="${jobs:+$jobs,}$(jobs_of "$tracer/artifacts/jobs" "$main")"
     done
     run "$tracer" "" python3 scripts/merge_sft_data.py --jobs "$jobs" --per-task-cap "${RSI_SFT_PER_TASK_CAP:-2}" --out-dir "$merged"
