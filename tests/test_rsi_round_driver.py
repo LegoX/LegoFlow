@@ -84,7 +84,7 @@ def trained(tmp_path: Path) -> str:
     write(run_dir / "round_receipt.json", json.dumps({"training": "identity", "instances": []}))
     value = str(checkpoint)
     trainer = profile(tmp_path, "trainer", "round001",
-                      {"source": {"type": "local_lf", "lf_path": "../tracer/artifacts/sft_data/round_001"},
+                      {"source": {"type": "local_lf", "lf_path": "../tracer/artifacts/sft_data/round_001/lf.json"},   # the file train.sh registers
                        "training": {"fake_train": True}},
                       {"checkpoint_path": {"value": value}})
     return trainer
@@ -193,6 +193,8 @@ def test_train_takes_only_this_rounds_dataset(tree):
     assert "source.type local_lf" in run("train", SFT_CONFIG=hub).stderr
     run("train", SFT_CONFIG=trained(tmp_path))
     assert calls(record) == [f"trainer start.sh LEGOFLOW_RSI_ROUND=1 SFT_CONFIG={tmp_path}/blocks/trainer/artifacts/profiles/round001.yaml args="]
+    folder = profile(tmp_path, "trainer", "folder", {"source": {"type": "local_lf", "lf_path": "../tracer/artifacts/sft_data/round_001"}})   # the directory is accepted too
+    run("train", SFT_CONFIG=folder)
 
 
 def test_closing_eval_and_report_follow_the_trained_checkpoint(tree):

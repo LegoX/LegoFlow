@@ -168,7 +168,10 @@ case "$STAGE" in
     [[ -f "$sft_profile" ]] || die "trainer profile not found: $sft_profile"
     [[ "$(cfg "$sft_profile" "$trainer" runtime_info.input.source.type)" == "local_lf" ]] \
         || die "the trainer profile must take source.type local_lf for a loop round"
-    [[ "$(cd "$trainer" && cd "$(cfg "$sft_profile" "$trainer" runtime_info.input.source.lf_path)" 2>/dev/null && pwd)" == "$(cd "$merged" && pwd)" ]] \
+    # The profile names the LF file (what train.sh registers), or the directory holding it.
+    lf_path="$(python3 -c 'import os, sys; print(os.path.realpath(os.path.join(sys.argv[1], sys.argv[2])))' "$trainer" "$(cfg "$sft_profile" "$trainer" runtime_info.input.source.lf_path)")"
+    merged_real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$merged")"
+    [[ "$lf_path" == "$merged_real" || "$lf_path" == "$merged_real/lf.json" ]] \
         || die "the trainer profile does not train on this round's dataset $merged"
     if [[ "$(cfg "$sft_profile" "$trainer" runtime_info.input.training.fake_train)" == "true" ]]; then
         say "training.fake_train is true: the checkpoint will be the base model, unchanged"
