@@ -19,6 +19,12 @@
 # trial (its own max_retries; scripts/harbor_repair.sh afterwards). Every action
 # is appended to <job-dir>/stall_watchdog.log.
 #
+# System sleep is not a stall. When the machine sleeps, nothing can write; in
+# the short dark-wake windows of a sleeping laptop every agent then looks
+# stalled, and ending them there threw away hours of work (12 trials in one
+# night). So a pause far longer than the interval between two passes puts the
+# watchdog at rest for --idle-minutes: every trial gets a fresh idle window.
+
 # The loop ends when the job is finished, or when the process that started it is
 # gone. Harbor writes the job's result.json as soon as the first trial finishes
 # and keeps updating it; only a non-null finished_at marks the end.
@@ -49,8 +55,11 @@ DOCKER="${HARBOR_DOCKER:-docker}"
 LOG="$JOB/stall_watchdog.log"
 PARENT=$PPID
 KILLED=" "      # trials already ended in this run: Harbor needs a moment to react
+LAST_PASS=0     # when the previous pass ran
+SETTLED_AT=0    # when a suspension was last noticed; 0 = none
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"; }
+now() { date +%s; }
 command -v "$DOCKER" >/dev/null 2>&1 || { echo "harbor_stall_watchdog.sh: $DOCKER not found" >&2; exit 2; }
 
 job_finished() {
@@ -87,24 +96,34 @@ agent_pids() {
     done <<<"$1"
 }
 
-newest_write() {  # newest_write <trial dir>: seconds since the agent last wrote anything
+newest_write() {  # newest_write <trial dir> <now>: seconds since the agent last wrote anything
     local newest="" path
     for path in "$1/agent/litellm-trajectory.jsonl" "$1"/agent/*.txt "$1/trial.log"; do
         [[ -f "$path" ]] || continue
         [[ -z "$newest" || "$path" -nt "$newest" ]] && newest="$path"
     done
-    [[ -n "$newest" ]] && echo "$(( $(date +%s) - $(stat -f %m "$newest" 2>/dev/null || stat -c %Y "$newest") ))" || echo 0
+    [[ -n "$newest" ]] && echo "$(( $2 - $(stat -f %m "$newest" 2>/dev/null || stat -c %Y "$newest") ))" || echo 0
 }
 
 log "watchdog started: idle threshold ${IDLE_MINUTES} min, every ${INTERVAL} s$( [[ "$DRY_RUN" == 1 ]] && echo ' (dry run)')"
 while ! job_finished; do
     kill -0 "$PARENT" 2>/dev/null || { log "starter is gone; exiting"; exit 0; }
+    NOW=$(now)
+    if (( LAST_PASS > 0 && NOW - LAST_PASS > INTERVAL * 5 )); then
+        SETTLED_AT=$NOW
+        log "the machine was suspended for $(( (NOW - LAST_PASS) / 60 )) min; no agent is judged stalled before it has been awake for ${IDLE_MINUTES} min"
+    fi
+    LAST_PASS=$NOW
+    if (( SETTLED_AT > 0 && NOW - SETTLED_AT < IDLE_MINUTES * 60 )); then
+        sleep "$INTERVAL"
+        continue
+    fi
     for trial in "$JOB"/*/; do
         trial="${trial%/}"
         [[ -f "$trial/trial.log" && ! -f "$trial/result.json" && -d "$trial/agent" ]] || continue
         name="$(basename "$trial")"
         [[ " $KILLED " == *" $name "* ]] && continue
-        idle=$(( $(newest_write "$trial") / 60 ))
+        idle=$(( $(newest_write "$trial" "$NOW") / 60 ))
         (( idle >= IDLE_MINUTES )) || continue
         container="$(container_of "$name")-main-1"
         running "$container" || continue

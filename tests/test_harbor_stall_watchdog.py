@@ -37,6 +37,25 @@ PS_IDLE = f"""  PID  PPID COMMAND
 """
 PS_BUSY = PS_IDLE + "  200   169 bash -c mvn -q test\n"
 
+# Stand-ins for the clock: every `sleep` advances a fake clock by 4 seconds, the
+# second of them by three hours instead (the machine fell asleep), and `date`
+# reads that clock. Log timestamps come from it too.
+FAKE_CLOCK = """#!/usr/bin/env bash
+set -euo pipefail
+[[ -f "$FAKE_DIR/offset" ]] || echo 0 >"$FAKE_DIR/offset"
+[[ -f "$FAKE_DIR/sleeps" ]] || echo 0 >"$FAKE_DIR/sleeps"
+case "$(basename "$0")" in
+    sleep)
+        n=$(( $(cat "$FAKE_DIR/sleeps") + 1 )); echo $n >"$FAKE_DIR/sleeps"
+        if [[ "$n" == 2 ]]; then echo $(( $(cat "$FAKE_DIR/offset") + 10800 )) >"$FAKE_DIR/offset"; else echo $(( $(cat "$FAKE_DIR/offset") + 4 )) >"$FAKE_DIR/offset"; fi
+        ;;
+    date)
+        epoch=$(( $(/bin/date +%s) + $(cat "$FAKE_DIR/offset") ))
+        if [[ "$*" == "+%s" ]]; then echo "$epoch"; else exec /bin/date -u -r "$epoch" "$@"; fi
+        ;;
+esac
+"""
+
 
 @pytest.fixture
 def world(tmp_path):
@@ -139,6 +158,39 @@ def test_it_refuses_settings_that_would_kill_eagerly(tmp_path, flag, value):
     proc = subprocess.run(["bash", str(WATCHDOG), str(REPO / "blocks/tracer"), "--job", str(tmp_path / "job"), flag, value],
                          capture_output=True, text=True)
     assert proc.returncode == 2 and "positive integers" in proc.stderr
+
+
+def test_a_system_sleep_is_not_a_stall(world):
+    """A sleeping laptop dark-wakes for a few seconds every so often. Nothing can
+    write during the sleep, so every agent looks stalled in those windows; the
+    watchdog once ended twelve trials that way, some after hours of work."""
+    tmp_path, job, trial = world
+    clock = tmp_path / "clock"
+    clock.mkdir()
+    for name in ("sleep", "date"):
+        (clock / name).write_text(FAKE_CLOCK)
+        (clock / name).chmod(0o755)
+    trial("stalled__task-1", idle=False, ps=PS_IDLE)         # healthy when the machine goes to sleep
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{clock}:{os.environ['PATH']}", "FAKE_DIR": str(tmp_path)}
+    watchdog = subprocess.Popen(["bash", str(WATCHDOG), str(REPO / "blocks/tracer"), "--job", str(job),
+                                "--interval", "1", "--grace", "1", "--idle-minutes", "1"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 60
+        while len(kills(tmp_path)) < 2 and time.time() < deadline:
+            time.sleep(0.2)
+    finally:
+        watchdog.kill()
+        watchdog.wait()
+    log = (job / "stall_watchdog.log").read_text().splitlines()
+    assert sorted(kills(tmp_path)) == ["stalled__task-1__abcdef1-main-1 -KILL 169", "stalled__task-1__abcdef1-main-1 -TERM 169"]
+    slept = next(i for i, line in enumerate(log) if "the machine was suspended for 180 min" in line)
+    ended = next(i for i, line in enumerate(log) if "ending agent pid(s)" in line)
+    assert slept < ended
+    # it acted only once the machine had been awake for the whole idle window
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    awake = time.mktime(time.strptime(log[ended].split()[0], fmt)) - time.mktime(time.strptime(log[slept].split()[0], fmt))
+    assert awake >= 60, awake
 
 
 def copy_into_harness(block: Path, root: Path) -> None:
