@@ -176,7 +176,8 @@ scripts/dryrun.sh   # validate config, inputs, and required paths (no side effec
 scripts/start.sh    # legacy SWE Python launcher -> tracer; terminal implicit chain is refused
 scripts/clean.sh    # remove a run's temporary output in every block (keeps envs,
                     # run records, and anything expensive to regenerate)
-scripts/clean.sh --all   # wipe every block's artifacts/ except git-tracked files
+scripts/clean.sh --all   # wipe every block's artifacts/ except git-tracked files and
+                         # RSI loop memory (a local run record, never committed)
                          # (destroys envs, datasets, checkpoints; confirms twice)
 ```
 

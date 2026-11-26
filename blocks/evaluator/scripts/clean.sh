@@ -7,10 +7,10 @@
 #               alone — job results, prepared gold datasets, extracted agent
 #               runtimes, and run records.
 #
-#   --all       Wipe artifacts/ completely except git-tracked files. Asks for
-#               confirmation twice.
+#   --all       Wipe artifacts/ completely except git-tracked files and the RSI
+#               loop memory. Asks for confirmation twice.
 #
-# Git-tracked files are never removed in either mode.
+# Git-tracked files and RSI loop memory are never removed in either mode.
 set -euo pipefail
 
 BLOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,14 +21,14 @@ ARTIFACTS_DIR="${EVAL_ARTIFACTS_DIR:-$BLOCK_DIR/artifacts}"
 #   jobs     — per-task eval results and trajectories; rerunning costs tokens
 #   datasets — prepared Harbor gold datasets (adapter + LLM tagging)
 #   runtime  — extracted agent runtimes
-#   RSI loop memory — measurement ledger, weakness history, frozen audit slice, frozen eval split,
+# RSI loop memory — measurement ledger, weakness history, frozen audit slice, frozen eval split,
 #   response matrix (append-only longitudinal IRT history; regenerating it
-#   destroys the record) and the benchmark identity index. The .gitignore
-#   negations only make these COMMITTABLE; until they are committed, this
-#   keep-list is the only thing standing between `clean.sh` (no flags) and
-#   losing the loop's history. Commit them after every round.
-KEEP_DEFAULT=(env envs index.yaml archives jobs datasets runtime
-              loop weakness reserve response_matrix.jsonl bench_identity eval_split)
+#   destroys the record) and the benchmark identity index. It is a local run
+#   record that is never committed, so it is kept in BOTH modes: nothing else
+#   stands between `clean.sh --all` and losing the loop's history.
+KEEP_LOOP_MEMORY=(loop weakness reserve response_matrix.jsonl bench_identity eval_split)
+# Kept in default mode only.
+KEEP_DEFAULT=(env envs index.yaml archives jobs datasets runtime "${KEEP_LOOP_MEMORY[@]}")
 # Concurrency-control files, never data. Kept in BOTH modes so a clean-all cannot
 # break the mutual exclusion that protects a running smoke.
 KEEP_ALWAYS=(.archive.lock .smoke.lock)
@@ -54,7 +54,7 @@ Usage: $(basename "$0") [--dry-run] [--all [--yes]]
 
   (no flags)  Remove temporary run output under $ARTIFACTS_DIR.
               Keeps: ${KEEP_DEFAULT[*]}
-  --all       Wipe artifacts/ except git-tracked files (confirms twice).
+  --all       Wipe artifacts/ except git-tracked files and RSI loop memory (confirms twice).
   --dry-run   Print what would be removed and exit.
 EOF
             exit 0
@@ -91,12 +91,11 @@ else
     if [[ "$MODE" == "all" && "$DRY_RUN" == "0" && "$ASSUME_YES" == "0" ]]; then
         echo "############################################################"
         echo "  CLEAN ALL — $BLOCK_NAME: wipes $ARTIFACTS_DIR entirely,"
-        echo "  keeping only git-tracked files. This deletes the Harbor uv"
-        echo "  env and LiteLLM venv, every eval job result and trajectory,"
-        echo "  the prepared gold datasets, the extracted agent runtimes,"
-        echo "  and all run archives — AND any RSI loop memory (ledger,"
-        echo "  weakness history, audit slice, eval split, response matrix) that has"
-        echo "  not been git-committed yet."
+        echo "  keeping only git-tracked files and the RSI loop memory (ledger,"
+        echo "  weakness history, audit slice, eval split, response matrix)."
+        echo "  This deletes the Harbor uv env and LiteLLM venv, every eval job"
+        echo "  result and trajectory, the prepared gold datasets, the extracted"
+        echo "  agent runtimes, and all run archives."
         echo ""
         echo "  Make sure no eval job is running."
         echo "############################################################"
@@ -114,7 +113,7 @@ else
     for entry in "$ARTIFACTS_DIR"/*; do
         name="$(basename "$entry")"
         skip=0
-        for k in "${KEEP_ALWAYS[@]}"; do
+        for k in "${KEEP_ALWAYS[@]}" "${KEEP_LOOP_MEMORY[@]}"; do
             [[ "$name" == "$k" ]] && { skip=1; break; }
         done
         if [[ "$skip" == "0" && "$MODE" == "default" ]]; then

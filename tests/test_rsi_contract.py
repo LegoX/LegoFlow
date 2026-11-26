@@ -2,20 +2,24 @@
 
 Validates the human/agent contract layer added for the RSI loop:
 
-- loop-memory artifact paths are un-ignored (git-tracked memory survives
-  ``clean.sh --all``) while ordinary run artifacts stay ignored;
+- loop memory is a local run record: its paths stay ignored (never committed)
+  and every block's ``clean.sh`` keeps them in both modes, while ordinary run
+  artifacts stay ignored and are removed by ``clean.sh --all``;
 - each pipeline block's CLAUDE.md documents its RSI loop steps;
 - the four canonical ``:run``/``create-tasks`` SKILL.md files carry the new
   loop steps (repeats + weakness/identity/audit-slice, targeting gate +
   decontam, scaffold disagreement, round receipt).
 
-Read-only: uses ``git check-ignore`` / ``git ls-files`` in a subprocess; no
-network, no Docker, no script execution.
+Uses ``git check-ignore`` / ``git ls-files`` in a subprocess and runs each
+block's ``clean.sh`` on an isolated copy of its block directory; no network,
+no Docker, nothing in the real tree is touched.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -41,30 +45,44 @@ BLOCK_DOCS = {
     "trainer": REPO_ROOT / "blocks/trainer/CLAUDE.md",
 }
 
-# Loop-memory files that must be committable so scripts/clean.sh --all
-# (which keeps only git-tracked files) never wipes loop history.
-LOOP_MEMORY_TRACKABLE = [
-    "blocks/curator/artifacts/targeting/hypothesis_ledger.yaml",
-    "blocks/curator/artifacts/targeting/directives_round_001.yaml",
-    "blocks/curator/artifacts/decontam/quarantine.yaml",
-    "blocks/curator/artifacts/attach/manifest.json",
-    "blocks/evaluator/artifacts/loop/ledger.yaml",
-    "blocks/evaluator/artifacts/weakness/history/round_001.json",
-    "blocks/evaluator/artifacts/reserve/audit_slice.meta.json",
-    "blocks/evaluator/artifacts/reserve/audit_slice.txt",
-    "blocks/evaluator/artifacts/response_matrix.jsonl",
-]
+# RSI loop memory: a local run record on the machine that runs the loop. It is
+# never committed, and clean.sh keeps it in both modes.
+LOOP_MEMORY = {
+    "curator": ("blocks/curator/scripts/clean.sh", "blocks/curator/artifacts", [
+        "targeting/hypothesis_ledger.yaml",
+        "targeting/directives_round_001.yaml",
+        "targeting/pool_round_001/selection_report.json",
+        "decontam/quarantine.yaml",
+        "decontam/eval_overlap_pr_ids.txt",
+    ]),
+    "evaluator": ("blocks/evaluator/scripts/clean.sh", "blocks/evaluator/artifacts", [
+        "loop/ledger.yaml",
+        "weakness/history/weakness_report_001.json",
+        "reserve/audit_slice.meta.json",
+        "reserve/audit_slice.txt",
+        "response_matrix.jsonl",
+        "eval_split/eval_task_ids.txt",
+        "bench_identity/swebench-verified.identity.json",
+    ]),
+}
+
+# Provenance that is part of the repository, unlike loop memory.
+PROVENANCE_TRACKED = ["blocks/curator/artifacts/attach/manifest.json"]
 
 # Ordinary run output that must stay ignored.
 STILL_IGNORED = [
     "blocks/curator/artifacts/swe_tasks/py-cc/some-task",
     "blocks/curator/artifacts/merged_swe_tasks/some-task",
     "blocks/evaluator/artifacts/weakness/weakness_report.json",
-    "blocks/evaluator/artifacts/reserve/other_file.json",
     "blocks/evaluator/artifacts/jobs/job-1/result.json",
     "blocks/evaluator/artifacts/datasets/swebench-verified/task-1",
     "blocks/tracer/artifacts/jobs/job-1/task-1/agent/traj.jsonl",
 ]
+
+DISPOSABLE = {
+    "curator": ["litellm/logs/proxy.log", "collected_prs/part-1.json"],
+    "evaluator": ["litellm/logs/proxy.log", "jobs/job-1/result.json", "env"],
+}
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:
@@ -80,15 +98,20 @@ def _is_ignored(rel_path: str) -> bool:
     return _git("check-ignore", "-q", rel_path).returncode == 0
 
 
-# --- gitignore semantics ------------------------------------------------------
+def _loop_memory_paths():
+    return [(block, f"{root}/{path}")
+            for block, (_, root, paths) in LOOP_MEMORY.items() for path in paths]
 
 
-@pytest.mark.parametrize("rel_path", LOOP_MEMORY_TRACKABLE)
-def test_loop_memory_not_ignored(rel_path: str):
-    assert not _is_ignored(rel_path), (
-        f"{rel_path} is git-ignored: clean.sh --all would destroy this loop-memory "
-        "file. Add/repair the negation pattern in the owning .gitignore."
+# --- loop memory is local ------------------------------------------------------
+
+@pytest.mark.parametrize("block, rel_path", _loop_memory_paths())
+def test_loop_memory_is_never_committed(block: str, rel_path: str):
+    assert _is_ignored(rel_path), (
+        f"{rel_path} is not ignored: loop memory would be committed by the next "
+        "`git add -A`. Remove the negation from the owning .gitignore."
     )
+    assert not _git("ls-files", "--", rel_path).stdout.strip(), f"{rel_path} is tracked"
 
 
 @pytest.mark.parametrize("rel_path", STILL_IGNORED)
@@ -96,10 +119,10 @@ def test_run_artifacts_still_ignored(rel_path: str):
     assert _is_ignored(rel_path), f"{rel_path} leaked out of the artifacts ignores"
 
 
-def test_tracer_excluded_tasks_tracked():
-    out = _git("ls-files", "--", "blocks/tracer/excluded_tasks.txt")
-    assert out.stdout.strip() == "blocks/tracer/excluded_tasks.txt", (
-        "blocks/tracer/excluded_tasks.txt must stay git-tracked (loop retirement memory)"
+@pytest.mark.parametrize("rel_path", PROVENANCE_TRACKED + ["blocks/tracer/excluded_tasks.txt"])
+def test_provenance_and_retirement_memory_stay_tracked(rel_path: str):
+    assert not _is_ignored(rel_path) and _git("ls-files", "--", rel_path).stdout.strip() == rel_path, (
+        f"{rel_path} must stay git-tracked"
     )
 
 
@@ -116,80 +139,51 @@ def test_evaluator_gitignore_has_no_bare_artifacts_dir_rule():
     )
 
 
-# --- default-mode clean keeps loop memory --------------------------------------
+# --- clean.sh keeps loop memory in both modes -----------------------------------
+
+def clean_isolated(block: str, mode: str, tmp_path: Path) -> set[str]:
+    """Run a block's clean.sh on a copy of its block directory that holds loop
+    memory and disposable output; return what is left under artifacts/."""
+    script = LOOP_MEMORY[block][0]
+    home = tmp_path / "blocks" / block
+    artifacts = home / "artifacts"
+    (home / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / script, home / "scripts" / "clean.sh")
+    for path in LOOP_MEMORY[block][2] + DISPOSABLE[block]:
+        (artifacts / path).parent.mkdir(parents=True, exist_ok=True)
+        (artifacts / path).write_text("x")
+    args = ["--yes"] if mode == "default" else ["--all", "--yes"]
+    result = subprocess.run(["bash", str(home / "scripts" / "clean.sh"), *args],
+                            capture_output=True, text=True, env={**os.environ, "EVAL_ARTIFACTS_DIR": str(artifacts)})
+    assert result.returncode == 0 and "(no artifacts/" not in result.stdout, result.stdout + result.stderr
+    return {str(path.relative_to(artifacts)) for path in artifacts.rglob("*") if path.is_file()}
 
 
-# The .gitignore negations only make loop memory COMMITTABLE; until it is
-# committed, each block's default-mode KEEP_DEFAULT is the only thing that
-# stops a plain between-runs `clean.sh` from deleting loop history.
-CLEAN_KEEP_CONTRACT = {
-    "curator": ("blocks/curator/scripts/clean.sh",
-                ["targeting", "decontam", "attach"]),
-    "evaluator": ("blocks/evaluator/scripts/clean.sh",
-                  ["loop", "weakness", "reserve", "response_matrix.jsonl",
-                   "bench_identity"]),
-    "tracer": ("blocks/tracer/scripts/clean.sh", ["scaffold_signal"]),
-}
+@pytest.mark.parametrize("mode", ["default", "all"])
+@pytest.mark.parametrize("block", sorted(LOOP_MEMORY))
+def test_clean_keeps_loop_memory_in_both_modes(block: str, mode: str, tmp_path: Path):
+    """Loop memory is not protected by git any more, so clean.sh is the only
+    thing standing between `--all` and losing the loop's history."""
+    left = clean_isolated(block, mode, tmp_path)
+
+    assert set(LOOP_MEMORY[block][2]) <= left, sorted(set(LOOP_MEMORY[block][2]) - left)
+    if mode == "all":
+        assert not (set(DISPOSABLE[block]) & left), "`--all` left disposable output behind"
 
 
-@pytest.mark.parametrize("block", sorted(CLEAN_KEEP_CONTRACT))
-def test_default_clean_keeps_loop_memory(block: str):
-    script, entries = CLEAN_KEEP_CONTRACT[block]
-    text = (REPO_ROOT / script).read_text()
-    m = re.search(r"KEEP_DEFAULT=\(([^)]*)\)", text, flags=re.S)
-    assert m, f"{script} lost its KEEP_DEFAULT list"
-    kept = m.group(1).split()
-    for entry in entries:
-        assert entry in kept, (
-            f"{script} KEEP_DEFAULT lacks '{entry}': a plain default-mode "
-            f"clean.sh would delete uncommitted loop memory"
-        )
-
-
-def _negated_top_segments(gitignore: Path, prefix: str) -> set[str]:
-    """Top-level artifacts/ segments re-included by negation rules under a
-    block path prefix — the loop-memory set the .gitignore declares."""
-    segments: set[str] = set()
-    for line in gitignore.read_text().splitlines():
-        line = line.strip()
-        if not line.startswith("!"):
-            continue
-        body = line[1:]
-        if not body.startswith(prefix):
-            continue
-        rest = body[len(prefix):].strip("/")
-        if rest and "/" not in rest:
-            segments.add(rest)
-    return segments
-
-
-def test_every_negated_loop_memory_path_is_kept_by_default_clean():
-    """Cross-derive the two halves of the durability contract: every top-level
-    loop-memory segment a .gitignore negation re-includes (making it
-    committable loop memory) must also survive default-mode clean.sh. A path
-    negated but not kept is exactly the C3 bug class — default clean deletes
-    it the moment it is not yet committed."""
-    evaluator_negations = _negated_top_segments(
-        REPO_ROOT / "blocks/evaluator/.gitignore", "artifacts/")
-    curator_negations = _negated_top_segments(
-        REPO_ROOT / ".gitignore", "blocks/curator/artifacts/")
-    for block, negations, keep_prefix in (
-        ("evaluator", evaluator_negations, "artifacts/"),
-        ("curator", curator_negations, "blocks/curator/artifacts/"),
-    ):
-        script, _ = CLEAN_KEEP_CONTRACT[block]
-        kept = re.search(
-            r"KEEP_DEFAULT=\(([^)]*)\)", (REPO_ROOT / script).read_text(),
-            flags=re.S).group(1).split()
-        # reserve/ and weakness/ are partially negated (only audit_slice.* /
-        # history/ are loop memory) but the whole segment must still be kept.
-        missing = {seg for seg in negations
-                   if seg not in kept and not seg.endswith((".json", ".jsonl", ".txt"))}
-        assert not missing, (
-            f"{script}: gitignore-negated loop-memory segment(s) {sorted(missing)} "
-            f"missing from KEEP_DEFAULT — default-mode clean.sh deletes them "
-            f"whenever they are not yet committed"
-        )
+def test_each_script_declares_its_loop_memory_as_kept_in_both_modes():
+    """The behavioural test covers the listed paths; this ties the list to the
+    script's own KEEP_LOOP_MEMORY so a new kind of loop memory cannot be added
+    to one and forgotten in the other."""
+    for block, (script, _, paths) in LOOP_MEMORY.items():
+        text = (REPO_ROOT / script).read_text()
+        kept = re.search(r"KEEP_LOOP_MEMORY=\(([^)]*)\)", text, flags=re.S)
+        assert kept, f"{script} lost its KEEP_LOOP_MEMORY list"
+        top = {path.split("/")[0] for path in paths}
+        assert top <= set(kept.group(1).split()), (script, sorted(top - set(kept.group(1).split())))
+        # the loop over it sits outside the default-mode branch
+        loop = text[text.index("for entry in"):text.index("if [[ \"$skip\" == \"0\" && \"$MODE\" == \"default\" ]]")]
+        assert "KEEP_LOOP_MEMORY" in loop, f"{script} applies KEEP_LOOP_MEMORY only in default mode"
 
 
 # --- block CLAUDE.md contract surfaces ----------------------------------------

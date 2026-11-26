@@ -1192,7 +1192,7 @@ def audited_direction_block(row: dict[str, Any], args: argparse.Namespace) -> di
         _as_float(readout.get("between_repeat_sd")),
         1.0 / audited_n)
     delta = float(new_value) - float(base_value)
-    # Only the DECISION lands in the git-tracked ledger: audit-slice scores are
+    # Only the DECISION lands in the ledger: audit-slice scores are
     # eval_only under the signal policy (pattern audited_*), and the loop's own
     # firewall must never flag its own ledger. The raw readouts stay in the
     # eval-side files pinned by audit_readout_sha256 for later audit.
@@ -1302,8 +1302,8 @@ def close_round(args: argparse.Namespace) -> int:
     # itself (every delta reads 0.0 -> false futility-freezes). Resolve the pin
     # against the live path first, then the immutable history copies beside it —
     # the history copies are consulted EVEN WHEN the live path is gone (a
-    # clean.sh --all keeps git-tracked history but drops the ignored live copy,
-    # and the firewall quarantine renames it away), so the close still works.
+    # clean.sh keeps the history copies but may drop the live copy, and the
+    # firewall quarantine renames it away), so the close still works.
     baseline_source = str(baseline_path)
     if not row_sha:
         if not baseline_path.is_file():

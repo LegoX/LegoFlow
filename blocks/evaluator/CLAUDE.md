@@ -188,7 +188,7 @@ Steps:
 - `scripts/prepare_nohack.sh`: generate the local `swebench-verified-nohack` dataset + registry (called by `start.sh` when `no_hack` is true; `NOHACK_REFRESH=1` forces regenerate).
 - `scripts/analyze_job.sh [<job_dir>]`: run the Harbor `job_analysis` pipeline on a completed job and write results into `<job_dir>/analysis/` (the layout the dashboard reads). No arg → newest job under `jobs_dir`. Safe to re-run and to run on old jobs. `start.sh` calls this automatically after each eval (non-fatal). If the gold dataset is missing it auto-invokes `prepare_dataset.sh` first (disable with `JOB_ANALYSIS_PREPARE_DATASET=0`).
 - `scripts/prepare_dataset.sh [<dataset_name>]`: generate a Harbor gold dataset under `artifacts/datasets/<gold_base>/` for analysis — step 1 runs the matching `repos/harbor/adapters/<name>` adapter (from HuggingFace) to produce `tests/config.json` gold; step 2 runs `repos/harbor/scripts/task_analysis/tag_task_metadata.py` to complete each `task.toml`'s `[language, area, topic, bug_class]` + difficulty tags via an LLM. Idempotent (skips populated datasets unless `PREP_FORCE=1`). Tagging is best-effort: gold is still produced if it fails.
-- `scripts/clean.sh`: remove disposable logs and generated proxy state while preserving jobs, prepared datasets, runtime extractions, environments, archives, `index.yaml`, and the RSI loop memory (`loop/`, `weakness/`, `reserve/`, `response_matrix.jsonl`, `bench_identity/`). `--all` wipes `artifacts/` entirely except git-tracked files (commit loop memory each round — uncommitted loop memory does not survive `--all`), confirming twice.
+- `scripts/clean.sh`: remove disposable logs and generated proxy state while preserving jobs, prepared datasets, runtime extractions, environments, archives, `index.yaml`, and the RSI loop memory (`loop/`, `weakness/`, `reserve/`, `response_matrix.jsonl`, `bench_identity/`). `--all` wipes `artifacts/` entirely except git-tracked files and the loop memory, confirming twice.
 
 Evaluator scripts need PyYAML in the runtime Python (used by inline `python3 -` config readers). If you see `ERROR: PyYAML is required`, `pip install pyyaml` into the active interpreter.
 
@@ -262,8 +262,8 @@ Evaluator is the loop's measurement point:
   `test_prepare_dataset_wires_identity_index_rebuild` in
   `tests/test_evaluator_weakness.py`).
 - **Audit slice**: `scripts/make_audit_slice.py` freezes a seeded stratified
-  slice (`artifacts/reserve/audit_slice.txt` + `audit_slice.meta.json`,
-  git-tracked; served through the frozen `legoflow-audit` Harbor registry).
+  slice (`artifacts/reserve/audit_slice.txt` + `audit_slice.meta.json`;
+  served through the frozen `legoflow-audit` Harbor registry).
   Audit-slice IDs are excluded from every directive-feeding aggregate and are
   the only readout promotion decisions trust.
 - **Outputs `weakness_report` and `benchmark_identity_index`** feed curator
@@ -274,13 +274,12 @@ Evaluator is the loop's measurement point:
   external knob for checkpoints outside the loop.
 
 `artifacts/loop/`, `artifacts/weakness/history/`, the two audit-slice files,
-and the per-round `artifacts/response_matrix.jsonl` (M2's IRT seed) are
-git-tracked loop memory (un-ignored in this block's `.gitignore`) so
-`scripts/clean.sh --all` — which keeps only git-tracked files — cannot wipe
-loop history once the files are committed (commit them after every round;
-uncommitted loop memory does not survive `--all`); default-mode `clean.sh`
-keeps them unconditionally. Everything else under `artifacts/` stays
-ignored.
+the per-round `artifacts/response_matrix.jsonl` (M2's IRT seed),
+`artifacts/eval_split/` and `artifacts/bench_identity/` are loop memory: a
+local run record on the machine that runs the loop, never committed. Like
+everything else under `artifacts/` they stay ignored, and `scripts/clean.sh`
+keeps them in both modes, so `--all` cannot wipe loop history. Back them up
+with the machine: nothing else does.
 
 ## Launch resilience and retries (on by default)
 
@@ -298,7 +297,7 @@ Stop a job with `bash scripts/stop.sh [--job NAME] [--dry-run]`: Harbor first (i
 
 ## Evaluation split and paired arms
 
-- **`scripts/freeze_eval_split.py --registry <registry.json> --name <dataset> --out artifacts/eval_split`** freezes the task ids of the benchmark this block evaluates. Tracer and Evaluator draw from the same pool, so without a boundary a model can be trained on the tasks it is scored on; the curator's pool selector excludes the split from every training pool (`selection.eval_split_path`), down to the repository. A frozen split never changes on its own: a second run that would move it is refused unless `--refreeze` is given. `runtime_info.output.eval_split` is the edge; the split is git-tracked loop memory.
+- **`scripts/freeze_eval_split.py --registry <registry.json> --name <dataset> --out artifacts/eval_split`** freezes the task ids of the benchmark this block evaluates. Tracer and Evaluator draw from the same pool, so without a boundary a model can be trained on the tasks it is scored on; the curator's pool selector excludes the split from every training pool (`selection.eval_split_path`), down to the repository. A frozen split never changes on its own: a second run that would move it is refused unless `--refreeze` is given. `runtime_info.output.eval_split` is the edge; the split is loop memory (kept local, like the rest of it).
 - **`scripts/make_eval_arm.py --baseline-jobs <job> ... --per-stratum 20 --out artifacts/eval_arms/<arm> --name <arm>`** samples a paired arm from prior job outcomes — 20 tasks the baseline solved, 20 it finished without passing, 20 that hit its time limit — round-robin over languages. An ablation is only readable when the new arm re-runs the same tasks. `--rescue` instead picks tasks no baseline trial ever scored (their environment failed every time), for a run under `harbor_job.platform: linux/amd64`. Build the arm's Harbor registry with `scripts/build_pool_registry.py --manifest <arm>/task_ids.txt`.
 
 ## RSI loop: the closing evaluation

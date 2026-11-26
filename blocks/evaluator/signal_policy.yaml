@@ -210,7 +210,7 @@ tiers:
       - tasks
       - internal_resolve
       - placebo
-      # audit-slice membership bookkeeping. The slice itself is git-tracked
+      # audit-slice membership bookkeeping. The slice itself is loop memory
       # by design, so the *hash of the excluded id set* is public
       # loop bookkeeping; only slice PERFORMANCE readouts are eval_only.
       - audit_excluded_ids_sha256

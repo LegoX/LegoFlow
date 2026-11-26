@@ -352,12 +352,10 @@ presence-derived); re-run `select_stratified_tasks.py` if the stratified pool
 is in use. The skip file is passed automatically by every
 `scripts/create_<lang>.sh` whenever it exists with content.
 
-`artifacts/targeting/`, `artifacts/decontam/`, and
-`artifacts/attach/manifest.json` are git-tracked loop memory (un-ignored in
-the root `.gitignore`) so `scripts/clean.sh --all` — which keeps only
-git-tracked files — cannot wipe the hypothesis history once they are
-committed; default-mode `clean.sh` keeps them unconditionally. Commit them
-after every round. Both groups stay
+`artifacts/targeting/` and `artifacts/decontam/` are loop memory: a local
+run record that is never committed. `scripts/clean.sh` keeps them in both
+modes, so `--all` cannot wipe the hypothesis history. (Only
+`artifacts/attach/manifest.json` is tracked.) Both groups stay
 disabled in the committed config; enable them per run profile only.
 
 ## Downstream Agent Interface

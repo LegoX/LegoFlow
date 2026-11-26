@@ -594,7 +594,7 @@ def test_close_round_resolves_overwritten_live_baseline_via_history(workspace):
 
 
 def test_close_round_resolves_history_when_live_path_is_gone(workspace):
-    """clean.sh --all keeps git-tracked history but drops the ignored live
+    """clean.sh --all keeps the history copies but may drop the live
     report, and the firewall quarantine renames it away — the close must still
     resolve the pinned sha from the history copies instead of forcing a
     supply-limited-null."""
@@ -805,7 +805,7 @@ def close_round_cmd(workspace, *extra):
 def test_close_round_records_audited_direction_and_warns_on_absence(tmp_path):
     """§7.6(b): with --audit-readout at open AND close time the verdict carries
     the audited promotion_direction decision; without any, the two-part close
-    warns loudly. The raw audit-slice scores stay OUT of the git-tracked ledger
+    warns loudly. The raw audit-slice scores stay OUT of the ledger
     (audited_* is eval_only under the signal policy) — only the direction
     decision and the readout sha pin are recorded."""
     pool = make_pool(tmp_path / "p1")

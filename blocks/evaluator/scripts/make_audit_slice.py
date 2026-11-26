@@ -17,7 +17,7 @@ decisions. This script samples it deterministically:
     readout; refuse instead of quietly shrinking).
 
 Same seed + same population => byte-identical slice. The slice and its meta
-are meant to be git-tracked (plan §5.3 durability note).
+are loop memory: a local run record that scripts/clean.sh keeps in both modes.
 
 Usage:
   python3 make_audit_slice.py --dataset-dir artifacts/datasets/swebench-verified \

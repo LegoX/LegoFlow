@@ -60,13 +60,10 @@ blocks/*/artifacts/index.yaml
 
 # LegoFlow Curator block — generated data and virtual env
 blocks/curator/artifacts/*
-# RSI loop memory (hypothesis/verdict ledger, directives, decontam quarantine,
-# attach-mode manifest) is git-tracked so scripts/clean.sh --all (keeps
-# tracked files only) never wipes the loop's history. `artifacts/*` ignores
-# direct children only, so these directory negations re-include the dirs and
-# everything inside them.
-!blocks/curator/artifacts/targeting/
-!blocks/curator/artifacts/decontam/
+# RSI loop memory under the curator (hypothesis/verdict ledger, directives,
+# decontam quarantine, each pool's selection report) is a local run record and
+# is never committed; scripts/clean.sh keeps it in every mode.
+# The attach manifest is provenance of an imported dataset and is tracked.
 !blocks/curator/artifacts/attach/
 # The attach lock is live mutex state (kernel-released flock), never provenance.
 blocks/curator/artifacts/attach/.manifest.lock
@@ -75,10 +72,6 @@ blocks/curator/artifacts/attach/manifest.json.tmp
 # The --from-dir source is a nested git clone of the HF dataset (GBs). Left
 # unignored, `git add -A` would record it as an embedded repository gitlink.
 blocks/curator/artifacts/attach/legoflow-swe-git/
-# Targeted training pools are rebuildable views (task symlinks with absolute
-# paths); only each pool's selection report is loop memory.
-blocks/curator/artifacts/targeting/pool_*/**
-!blocks/curator/artifacts/targeting/pool_*/selection_report.json
 blocks/curator/scripts/jobs/*
 blocks/curator/scripts/.legoflow-curator-*/
 

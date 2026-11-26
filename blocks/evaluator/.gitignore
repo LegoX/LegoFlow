@@ -8,26 +8,10 @@ repos/harbor/
 # directory pattern excludes artifacts/ itself, which would make every child
 # negation below a silent no-op (git cannot re-include under an excluded dir).
 artifacts/*
-# RSI loop memory — git-tracked so scripts/clean.sh --all (keeps tracked files
-# only) never wipes the loop's history: the measurement ledger, immutable
-# weakness-report history copies, the frozen audit slice, and the response
-# matrix. Everything else under artifacts/ (jobs, trajectories, analysis)
-# stays ignored.
-!artifacts/loop/
-!artifacts/weakness/
-artifacts/weakness/*
-!artifacts/weakness/history/
-!artifacts/reserve/
-artifacts/reserve/*
-!artifacts/reserve/audit_slice.meta.json
-!artifacts/reserve/audit_slice.txt
-# Response matrix (plan §10 fix 10 / §6.2 M2 seed): appended once per round by
-# build_weakness_report.py, never regenerated — losing it loses the
-# longitudinal (checkpoint x task) IRT history.
-!artifacts/response_matrix.jsonl
-# Frozen evaluation split (scripts/freeze_eval_split.py): once a round has been
-# measured on it, it must never change, and every training pool must exclude it.
-!artifacts/eval_split/
+# RSI loop memory — measurement ledger, weakness-report history, frozen audit
+# slice, frozen eval split and the response matrix — is a local run record and
+# is never committed; scripts/clean.sh keeps it in every mode. Like every other
+# run artifact it stays ignored.
 
 # Local Claude Code settings (not shared).
 .claude/settings.local.json

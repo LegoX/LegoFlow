@@ -267,9 +267,10 @@ delete task directories silently — quarantine evidence
 goes to `artifacts/decontam/quarantine.yaml`; durable suppressions use
 `owner__repo-<PR>` lines (bare PR number, e.g. `owner__repo-101`) in the skip
 file consumed by `--skip-pr-files` — the form `cli.py` actually matches.
-Remind the user to `git add` the git-tracked loop-memory files
-(`artifacts/targeting/`, `artifacts/decontam/`, `artifacts/attach/manifest.json`)
-so `clean.sh --all` cannot wipe the hypothesis history.
+Loop memory (`artifacts/targeting/`, `artifacts/decontam/`) is a local run
+record: never commit it. `scripts/clean.sh` keeps it in both modes, so there
+is nothing to `git add` for it; only `artifacts/attach/manifest.json` is
+tracked.
 
 ## Step 6 - Report and monitor
 

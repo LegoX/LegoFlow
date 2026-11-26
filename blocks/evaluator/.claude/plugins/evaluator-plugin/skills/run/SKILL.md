@@ -71,11 +71,11 @@ block** — no child blocks — so this skill runs `scripts/start.sh` directly
    the payloads, builder exit 3), report the refusal as the round's outcome:
    the stale live report was quarantined to `weakness_report.refused.json`,
    NO live report is served, and the fix is payload/policy + a builder
-   re-run — not an eval re-run. Remind
-   the user to `git add` the git-tracked loop-memory files
+   re-run — not an eval re-run. Loop memory
    (`artifacts/loop/`, `artifacts/weakness/history/`, the two audit-slice
-   files, `artifacts/response_matrix.jsonl`) so `clean.sh --all` cannot wipe
-   loop history. When this eval measures a checkpoint produced under curator
+   files, `artifacts/response_matrix.jsonl`, `artifacts/eval_split/`) is a
+   local run record: never commit it; `scripts/clean.sh` keeps it in both
+   modes. When this eval measures a checkpoint produced under curator
    targeting directives, export `PREV_DIRECTIVES=<curator
    artifacts/targeting/directives_round_NNN.yaml>` (the newest
    `directives_file` in the hypothesis ledger) before launching — the ledger
