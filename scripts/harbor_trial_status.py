@@ -17,6 +17,15 @@ Per task, over all of its trials in the job directory:
           agent error, but a re-run is handed the same budget and stops at
           the same place. REASONS counts these tasks as `turn_cap`.
 
+  build    the environment could not be built or started (Harbor's "Docker
+           command failed"). Counted as an infrastructure failure above.
+
+With --build-failures-only the list narrows to the tasks whose every trial is
+a build failure, and everything else is excluded. That is the pass to run
+under another image platform (scripts/harbor_repair.sh --platform
+linux/amd64 on an arm64 host): a task that failed for another reason gains
+nothing from emulation.
+
 Tasks of the dataset that have no trial directory at all (the job was cut
 short) are in neither list and so are not excluded: a re-run picks them up.
 
@@ -26,7 +35,7 @@ Output (two lines, made for a shell to read):
   REASONS=<json: reason -> task count>
 
 Usage:
-  python3 scripts/harbor_trial_status.py --job-dir <job> [--max-one-turn 1]
+  python3 scripts/harbor_trial_status.py --job-dir <job> [--max-one-turn 1] [--build-failures-only]
 """
 
 from __future__ import annotations
@@ -41,6 +50,16 @@ from pathlib import Path
 # re-running spends the same budget for the same result.
 NOT_REPAIRED = {"AgentTimeoutError", "VerifierTimeoutError", "RewardFileNotFoundError",
                 "RewardFileEmptyError", "VerifierOutputParseError", "VerifierError"}
+
+# Harbor's error when an environment cannot be built or started. On an arm64
+# host this is what a task image that only builds for amd64 looks like.
+BUILD_FAILURE = "Docker compose command failed"
+
+
+def is_build_failure(result: dict) -> bool:
+    info = result.get("exception_info") or {}
+    reward = (result.get("verifier_result") or {}).get("rewards", {}).get("reward")
+    return reward is None and str(info.get("exception_message") or "").lstrip().startswith(BUILD_FAILURE)
 
 
 def agent_turns(trial: Path) -> int | None:
@@ -108,7 +127,7 @@ def transcript_steps(path: Path) -> int | None:
 
 
 def trial_state(trial: Path, max_one_turn: int, max_turns: int | None = None) -> str:
-    """'valid', 'infra', 'give_up' or 'turn_cap' for one trial directory."""
+    """'valid', 'infra', 'build', 'give_up' or 'turn_cap' for one trial directory."""
     try:
         result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -117,6 +136,8 @@ def trial_state(trial: Path, max_one_turn: int, max_turns: int | None = None) ->
         return "infra"
     reward = (result.get("verifier_result") or {}).get("rewards", {}).get("reward")
     exception = (result.get("exception_info") or {}).get("exception_type")
+    if is_build_failure(result):
+        return "build"           # the environment never came up; nothing of the agent ran
     if exception in NOT_REPAIRED:
         return "keep"           # a full budget was spent and would only be spent again
     if exception and hit_turn_cap(trial, max_turns):
@@ -134,7 +155,7 @@ def trial_state(trial: Path, max_one_turn: int, max_turns: int | None = None) ->
     return "valid"
 
 
-def classify(job_dir: Path, max_one_turn: int = 1) -> dict:
+def classify(job_dir: Path, max_one_turn: int = 1, build_failures_only: bool = False) -> dict:
     states: dict[str, list[str]] = collections.defaultdict(list)
     max_turns = job_max_turns(job_dir)
     for result in sorted(job_dir.glob("*/result.json")):
@@ -147,7 +168,14 @@ def classify(job_dir: Path, max_one_turn: int = 1) -> dict:
     reasons: collections.Counter = collections.Counter()
     for task in sorted(by_task):
         trial_states = by_task[task]
-        if "valid" in trial_states or "keep" in trial_states:
+        if build_failures_only:
+            # A pass under another platform re-runs only what never came up.
+            if all(state == "build" for state in trial_states):
+                retry.append(task)
+                reasons["environment_build_failure"] += 1
+            else:
+                keep.append(task)
+        elif "valid" in trial_states or "keep" in trial_states:
             keep.append(task)
         elif "turn_cap" in trial_states:
             keep.append(task)
@@ -163,11 +191,13 @@ def main() -> int:
     parser.add_argument("--job-dir", required=True, type=Path)
     parser.add_argument("--max-one-turn", type=int, default=1,
                         help="a scored-0 trial with at most this many agent turns counts as giving up (default 1)")
+    parser.add_argument("--build-failures-only", action="store_true",
+                        help="re-run only the tasks whose every trial failed to build or start its environment")
     args = parser.parse_args()
     if not args.job_dir.is_dir():
         print(f"ERROR: job dir not found: {args.job_dir}", file=sys.stderr)
         return 2
-    status = classify(args.job_dir, args.max_one_turn)
+    status = classify(args.job_dir, args.max_one_turn, args.build_failures_only)
     print(f"RETRY={len(status['retry'])}")
     print("EXCLUDE_ARGS=" + " ".join(f"--exclude-task-name {task}" for task in status["keep"]))
     print("REASONS=" + json.dumps(status["reasons"], sort_keys=True))

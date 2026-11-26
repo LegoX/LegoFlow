@@ -330,7 +330,7 @@ MAX_CONCURRENT="$(cfg runtime_info.input.harbor_job.max_concurrent)"
 # Optional image platform for every environment of this job (e.g. linux/amd64
 # on an arm64 host, under emulation). Some task images only build for amd64;
 # the agent runtime must then be amd64 too (an image mount, not a host path).
-JOB_PLATFORM="$(cfg runtime_info.input.harbor_job.platform)"
+JOB_PLATFORM="${EVAL_REPAIR_PLATFORM:-$(cfg runtime_info.input.harbor_job.platform)}"
 if [[ -n "$JOB_PLATFORM" ]]; then
   export DOCKER_DEFAULT_PLATFORM="$JOB_PLATFORM"
 fi
@@ -505,6 +505,8 @@ if [[ -z "$EVAL_RUNTIME_ROOT" ]]; then
 fi
 export EVAL_RUNTIME_SOURCE_IMAGE="$(cfg runtime_info.input.agent.runtime_image)"
 RUNTIME_HOST_PATH_RAW="$(cfg runtime_info.input.agent.runtime_host_path)"
+# A repair under another platform cannot mount a runtime extracted for this host's architecture; the image carries its own.
+[[ -z "${EVAL_REPAIR_PLATFORM:-}" ]] || RUNTIME_HOST_PATH_RAW=""
 if [[ -n "$RUNTIME_HOST_PATH_RAW" ]]; then
   export EVAL_RUNTIME_HOST_PATH="$(abspath "$RUNTIME_HOST_PATH_RAW")"
 else
@@ -729,7 +731,7 @@ prepare_repeat() {
     REPEAT_JOB_NAME="${main_name}-rpr${repair_pass}"
     REPEAT_JOB_DIR_RAW="${HARBOR_JOBS_DIR_RAW%/}/${REPEAT_JOB_NAME}"
     REPEAT_JOB_DIR="$(abspath "$REPEAT_JOB_DIR_RAW")"
-    REPAIR_EXCLUDE_ARGS="$(python3 "$BLOCK_DIR/../../scripts/harbor_trial_status.py" --job-dir "$main_dir" | sed -n 's/^EXCLUDE_ARGS=//p')" || return 1
+    REPAIR_EXCLUDE_ARGS="$(python3 "$BLOCK_DIR/../../scripts/harbor_trial_status.py" --job-dir "$main_dir" ${EVAL_REPAIR_PLATFORM:+--build-failures-only} | sed -n 's/^EXCLUDE_ARGS=//p')" || return 1
     echo "repair job for $main_name: re-running what it could not measure; excluding $(wc -w <<<"$REPAIR_EXCLUDE_ARGS" | tr -d ' ') task argument(s)" >&2
   fi
   export EVAL_JOB_NAME="$REPEAT_JOB_NAME"
@@ -1101,10 +1103,12 @@ run_single_repeat() {
   # Repair pass (harbor_job.repair_passes): tasks whose every trial died of
   # infrastructure get one more run, in a job of their own. Never from inside a
   # repair job — the driver owns the passes.
-  local repair_passes
+  # With harbor_job.repair_platform the pass runs under that platform and re-runs only the tasks whose environment never came up.
+  local repair_passes repair_platform
   repair_passes="$(cfg runtime_info.input.harbor_job.repair_passes)"
+  repair_platform="$(cfg runtime_info.input.harbor_job.repair_platform)"
   if [[ "$repair_passes" =~ ^[1-9][0-9]*$ && -z "${EVAL_REPAIR_OF:-}" ]]; then
-    if ! bash "$BLOCK_DIR/../../scripts/harbor_repair.sh" "$BLOCK_DIR" --job "$REPEAT_JOB_DIR" --passes "$repair_passes" 2>&1 | tee -a "$LOG_FILE"; then
+    if ! bash "$BLOCK_DIR/../../scripts/harbor_repair.sh" "$BLOCK_DIR" --job "$REPEAT_JOB_DIR" --passes "$repair_passes" ${repair_platform:+--platform "$repair_platform"} 2>&1 | tee -a "$LOG_FILE"; then
       echo "WARNING: repair pass failed; the main job's results are unaffected." | tee -a "$LOG_FILE"
     fi
     local _repair_dir

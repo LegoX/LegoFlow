@@ -106,6 +106,8 @@ runtime_info:
                                         # retries it; the watchdog only ends an agent that is still silent after that
       repair_passes: 0                    # >0 = after the run, re-run tasks whose every trial died of infrastructure
                                         # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
+      repair_platform: null             # e.g. linux/amd64: the repair pass runs under this image platform and re-runs
+                                        # only the tasks whose environment never came up (images that only build for amd64)
       samples_per_task: 1              # >=2 = best-of-n campaign: that many sequential sample jobs re-run every
                                        # staged task (cost multiplies linearly); ledger exclusion is suppressed so
                                        # every sample re-runs; scripts/select_trajectories.py picks winners after

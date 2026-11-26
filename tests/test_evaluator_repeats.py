@@ -395,6 +395,7 @@ exec "$@"
 STUB_UV = """#!/usr/bin/env bash
 mkdir -p "$HARNESS_STATE"
 printf '%s\\n' "$*" >> "$HARNESS_STATE/uv_calls.txt"
+printf 'runtime_host_path=[%s] platform=[%s]\\n' "${EVAL_RUNTIME_HOST_PATH:-}" "${DOCKER_DEFAULT_PLATFORM:-}" >> "$HARNESS_STATE/runtime_env.txt"
 if [[ -n "${HARNESS_SIM_FAIL_ON:-}" && "$EVAL_JOB_NAME" == *"${HARNESS_SIM_FAIL_ON}" ]]; then
   exit "${HARNESS_SIM_FAIL_RC:-3}"
 fi

@@ -471,7 +471,7 @@ MAX_CONCURRENT="$(cfg runtime_info.input.harbor_job.max_concurrent)"
 # Optional image platform for every environment of this job (e.g. linux/amd64
 # on an arm64 host, under emulation). Some task images only build for amd64;
 # the agent runtime must then be amd64 too (an image mount, not a host path).
-JOB_PLATFORM="$(cfg runtime_info.input.harbor_job.platform)"
+JOB_PLATFORM="${TRAJGEN_REPAIR_PLATFORM:-$(cfg runtime_info.input.harbor_job.platform)}"
 if [[ -n "$JOB_PLATFORM" ]]; then
   export DOCKER_DEFAULT_PLATFORM="$JOB_PLATFORM"
 fi
@@ -585,6 +585,8 @@ if [[ -z "$TRAJGEN_RUNTIME_ROOT" ]]; then
 fi
 export TRAJGEN_RUNTIME_SOURCE_IMAGE="$job_runtime_image"
 RUNTIME_HOST_PATH_RAW="$job_runtime_host_path_raw"
+# A repair under another platform cannot mount a runtime extracted for this host's architecture; the image carries its own.
+[[ -z "${TRAJGEN_REPAIR_PLATFORM:-}" ]] || RUNTIME_HOST_PATH_RAW=""
 if [[ -n "$RUNTIME_HOST_PATH_RAW" ]]; then
   export TRAJGEN_RUNTIME_HOST_PATH="$(abspath "$RUNTIME_HOST_PATH_RAW")"
 else
@@ -727,7 +729,7 @@ prepare_job_sample() {
     repair_pass=$(( $(find "$HARBOR_JOBS_DIR" -maxdepth 1 -name "${main_name}-rpr*" | wc -l | tr -d ' ') + 1 ))
     SAMPLE_JOB_NAME="${main_name}-rpr${repair_pass}"
     SAMPLE_JOB_DIR_RAW="${HARBOR_JOBS_DIR_RAW%/}/${SAMPLE_JOB_NAME}"
-    REPAIR_EXCLUDE_ARGS="$(python3 "$BLOCK_DIR/../../scripts/harbor_trial_status.py" --job-dir "$main_dir" | sed -n 's/^EXCLUDE_ARGS=//p')"
+    REPAIR_EXCLUDE_ARGS="$(python3 "$BLOCK_DIR/../../scripts/harbor_trial_status.py" --job-dir "$main_dir" ${TRAJGEN_REPAIR_PLATFORM:+--build-failures-only} | sed -n 's/^EXCLUDE_ARGS=//p')"
   fi
   SAMPLE_JOB_DIR="$(abspath "$SAMPLE_JOB_DIR_RAW")"
   mkdir -p "$SAMPLE_JOB_DIR"
@@ -1002,10 +1004,12 @@ PY
   # Repair pass (harbor_job.repair_passes): tasks whose every trial died of
   # infrastructure get one more run, in a job of their own. Never from inside a
   # repair job — the driver owns the passes.
-  local repair_passes
+  # With harbor_job.repair_platform the pass runs under that platform and re-runs only the tasks whose environment never came up.
+  local repair_passes repair_platform
   repair_passes="$(cfg runtime_info.input.harbor_job.repair_passes)"
+  repair_platform="$(cfg runtime_info.input.harbor_job.repair_platform)"
   if [[ "$repair_passes" =~ ^[1-9][0-9]*$ && -z "${TRAJGEN_REPAIR_OF:-}" ]]; then
-    if ! TRAJGEN_PREPARE_TASKS=0 bash "$BLOCK_DIR/../../scripts/harbor_repair.sh" "$BLOCK_DIR" --job "$SAMPLE_JOB_DIR" --passes "$repair_passes" 2>&1 | tee -a "$LOG_FILE"; then
+    if ! TRAJGEN_PREPARE_TASKS=0 bash "$BLOCK_DIR/../../scripts/harbor_repair.sh" "$BLOCK_DIR" --job "$SAMPLE_JOB_DIR" --passes "$repair_passes" ${repair_platform:+--platform "$repair_platform"} 2>&1 | tee -a "$LOG_FILE"; then
       echo "WARNING: repair pass failed; the main job's results are unaffected." | tee -a "$LOG_FILE"
     fi
   fi

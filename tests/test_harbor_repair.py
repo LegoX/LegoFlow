@@ -22,14 +22,14 @@ status = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(status)
 
 
-def trial(job: Path, task: str, reward, exception: str | None = None, turns: int | None = None, suffix: str = "abcdef1"):
+def trial(job: Path, task: str, reward, exception: str | None = None, turns: int | None = None, suffix: str = "abcdef1", message: str = ""):
     folder = job / f"{task}__{suffix}"
     folder.mkdir(parents=True)
     result = {"task_name": task}
     if reward is not None:
         result["verifier_result"] = {"rewards": {"reward": reward}}
     if exception:
-        result["exception_info"] = {"exception_type": exception}
+        result["exception_info"] = {"exception_type": exception, "exception_message": message}
     (folder / "result.json").write_text(json.dumps(result))
     if turns is not None:  # what Claude Code prints as its last line
         (folder / "agent").mkdir()
@@ -63,6 +63,68 @@ def capped(job: Path, task: str, *, final_event: bool, turns: int, suffix: str =
     else:
         lines.append('{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"cut mid-lin')   # the process exited during the write
     (folder / "agent" / "claude-code.txt").write_text("\n".join(lines))
+
+
+COMPOSE = "Docker compose command failed for environment {task}. Command: docker compose --project-name {task} up -d"
+
+
+def test_a_platform_pass_reruns_only_what_never_came_up(tmp_path):
+    """An image that only builds for amd64 fails the same way natively every time; under
+    emulation it runs. A task that failed for any other reason gains nothing from emulation."""
+    job = tmp_path / "main"
+    job.mkdir()
+    (job / "config.json").write_text(json.dumps({"agents": [{"kwargs": {"max_turns": 80}}]}))
+    for suffix in ("abcdef1", "ghijkl2"):
+        trial(job, "unbuilt__task-1", None, "RuntimeError", suffix=suffix, message=COMPOSE.format(task="unbuilt__task-1"))
+    trial(job, "crashed__task-1", None, "RuntimeError")                   # the environment came up; the agent died
+    trial(job, "capped__task-1", None, "NonZeroAgentExitCodeError", turns=80)
+    trial(job, "passed__task-1", 1.0, turns=30)
+
+    def run(*flags):
+        out = subprocess.run([sys.executable, str(STATUS), "--job-dir", str(job), *flags], capture_output=True, text=True).stdout.splitlines()
+        return out[0], out[1]
+
+    retry, exclude = run()                                                 # an ordinary pass re-runs every unmeasured task
+    assert retry == "RETRY=3" and "passed__task-1" in exclude and "unbuilt__task-1" not in exclude
+    retry, exclude = run("--build-failures-only")                          # the platform pass: only what never came up
+    assert retry == "RETRY=1" and "--exclude-task-name crashed__task-1" in exclude and "unbuilt__task-1" not in exclude
+
+
+def test_a_platform_pass_launches_under_that_platform_with_the_runtime_from_the_image(tmp_path):
+    """The harness records what the Harbor command was handed: an empty runtime
+    host path means the runtime is mounted from the agent image, which is the only
+    kind that runs under another architecture."""
+    import yaml
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    config_path = block / "config.yaml"                       # a runtime extracted for this host
+    config = yaml.safe_load(config_path.read_text())
+    config["runtime_info"]["input"]["agent"]["runtime_host_path"] = "artifacts/runtime/claude-code"
+    (block / "artifacts" / "runtime" / "claude-code").mkdir(parents=True)
+    config_path.write_text(yaml.safe_dump(config))
+    main = block / "artifacts" / "jobs" / "harnessjob-00000000000000"
+    trial(main, "harness__unbuilt-1", None, "RuntimeError", message=COMPOSE.format(task="harness__unbuilt-1"))
+    trial(main, "harness__crashed-1", None, "RuntimeError")
+
+    proc = run_start_sh(block, state, extra_env={"EVAL_REPAIR_OF": str(main), "EVAL_REPAIR_PLATFORM": "linux/amd64"})
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    command = " ".join(state_lines(state, "uv_calls.txt"))
+    assert "--job-name harnessjob-00000000000000-rpr1" in command
+    assert "--exclude-task-name harness__crashed-1" in command and "--exclude-task-name harness__unbuilt-1" not in command
+    assert state_lines(state, "runtime_env.txt") == ["runtime_host_path=[] platform=[linux/amd64]"]
+    assert command.count("--exclude-task-name") == 1                     # the crashed task is left to an ordinary repair
+
+    block, state = make_stub_tree(tmp_path / "control", repeats=1, command_override="")    # control: an ordinary repair keeps the host runtime
+    config_path = block / "config.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    config["runtime_info"]["input"]["agent"]["runtime_host_path"] = "artifacts/runtime/claude-code"
+    (block / "artifacts" / "runtime" / "claude-code").mkdir(parents=True)
+    config_path.write_text(yaml.safe_dump(config))
+    proc = run_start_sh(block, state)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    recorded = state_lines(state, "runtime_env.txt")
+    assert len(recorded) == 1 and recorded[0].startswith("runtime_host_path=[") and recorded[0].endswith("/artifacts/runtime/claude-code] platform=[]")
 
 
 @pytest.mark.parametrize("final_event", [True, False])
