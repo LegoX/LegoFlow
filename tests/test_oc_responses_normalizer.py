@@ -205,10 +205,22 @@ def test_gate_removes_claude_codes_attribution_line_from_the_system_prompt():
     assert kept_im[0]["messages"][0]["content"] == "s" and kept_lf[0]["messages"][0]["content"] == "system"
     assert "x-anthropic-billing-header" not in json.dumps(kept_im) + json.dumps(kept_lf)
     assert good["messages"][0]["content"].startswith(line)            # the input record is left alone
-    # a mention anywhere but at the very start of the system prompt is content and stays
+    # a mention that is not a line of its own is content and stays
     talk = conversation({"role": "assistant", "content": "The header x-anthropic-billing-header: is documented."})
     talk["messages"][1]["content"] = "What does x-anthropic-billing-header: do?"
     assert gate.strip_attribution(talk) is talk
+
+
+def test_gate_removes_the_attribution_line_behind_a_tools_header():
+    # the converter writes the tools header in front of the system blocks
+    line = "x-anthropic-billing-header: cc_version=2.1.118.eab; cc_entrypoint=sdk-cli; cch=a053c;\n\n"
+    with_line = conversation({"role": "assistant", "content": "Done. All tests pass."})
+    with_line["messages"][0]["content"] = "# Tools\n\n</IMPORTANT>\n\n" + line + "You are a Claude agent."
+
+    kept_im, _, report = gate.gate([with_line], [{"messages": list(with_line["messages"])}], min_tool_calls=1, min_assistant_turns=2, is_preamble=IS_PREAMBLE)
+
+    assert report["stripped_attribution"] == 1
+    assert kept_im[0]["messages"][0]["content"] == "# Tools\n\n</IMPORTANT>\n\nYou are a Claude agent."
 
 
 def test_gate_trims_an_empty_final_turn_and_keeps_the_rest():

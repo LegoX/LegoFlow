@@ -152,6 +152,21 @@ def test_rollout_must_target_this_rounds_pool(tree):
     assert calls(record) == [f"tracer start.sh TRAJGEN_CONFIG={tmp_path}/blocks/tracer/{right} args="]
 
 
+def test_sft_merges_two_scaffolds_that_have_no_repair_pass(tree):
+    """A main job without a repair pass used to be listed twice and the merger refused the duplicates."""
+    tmp_path, run, record = tree
+    jobs = tmp_path / "blocks" / "tracer" / "artifacts" / "jobs"
+    sft = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data"
+    for job, record_id in (("cc-20260101000000", "owner__repo-cc"), ("oc-20260101000000", "owner__repo-oc")):
+        (jobs / job).mkdir(parents=True)
+        write(sft / job / "lf.json", json.dumps([{"messages": [], "_instance_id": record_id}]))
+    proc = run("sft", TRAJGEN_CONFIG=profile(tmp_path, "tracer", "noprefix", {}),
+               RSI_TRACER_JOBS="cc-20260101000000,oc-20260101000000")
+    assert proc.returncode == 0, proc.stderr
+    merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json"
+    assert sorted(record_["_instance_id"] for record_ in json.loads(merged.read_text())) == ["owner__repo-cc", "owner__repo-oc"]
+
+
 def test_sft_merges_every_scaffold_and_repair_pass(tree):
     tmp_path, run, record = tree
     tracer_jobs(tmp_path)

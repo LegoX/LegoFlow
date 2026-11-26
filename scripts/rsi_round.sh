@@ -100,7 +100,7 @@ profile() {  # profile <block> <name>: absolute path of a block-relative profile
 jobs_of() {  # jobs_of <jobs-dir> <main job name>: the job and its repair passes, comma-separated
     local main
     main="$(basename "$2")"
-    (cd "$1" && ls -d "$main" "$main"-rpr* 2>/dev/null || ls -d "$main") | paste -sd, -
+    (cd "$1" && shopt -s nullglob && ls -d "$main" "$main"-rpr*) | paste -sd, -
 }
 
 # Harbor writes a job's result.json as soon as its first trial finishes; only a

@@ -17,8 +17,8 @@ conversations. What still gets through is *complete but worthless*:
   not_assistant   the conversation does not end with an assistant message
 
 It also removes one line no record should carry: Claude Code's attribution
-text (`x-anthropic-billing-header: ...; cch=<hash>`) at the start of the system
-prompt. The hash differs from call to call; in Tracer runs it defeated the
+text (`x-anthropic-billing-header: ...; cch=<hash>`), wherever it sits in the
+system prompt. The hash differs from call to call; in Tracer runs it defeated the
 gateway's prompt cache (the launcher now switches the header off), and in a
 training record it is noise.
 
@@ -49,7 +49,9 @@ def load_preamble_check():
     return module.is_preamble
 
 
-ATTRIBUTION = re.compile(r"\A\s*x-anthropic-billing-header:[^\n]*\n*")
+# A line of its own, wherever it sits: the converter puts a tools header in
+# front of the system blocks, so it is not always the first line.
+ATTRIBUTION = re.compile(r"(?m)^[ \t]*x-anthropic-billing-header:[^\n]*\n(?:[ \t]*\n)?")
 
 
 def strip_attribution(record: dict) -> dict:
