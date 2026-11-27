@@ -232,8 +232,14 @@ def validate_task_dir(task_dir: Path) -> str | None:
     for rel in REQUIRED_NON_EMPTY:
         if (task_dir / rel).stat().st_size == 0:
             return f"empty {rel}"
-    if _image_layout((task_dir / "environment" / "Dockerfile").read_text(errors="replace")) == "fix-at-head":
-        return "image keeps the reference fix at HEAD: the Dockerfile leaves .git as the clone made it after applying bug.patch"
+    if any((task_dir / "environment" / name).is_file() for name in ("docker-compose.yaml", "docker-compose.yml")) \
+            or (data.get("environment") or {}).get("docker_image"):
+        return "cannot tell whether the reference fix is within the agent's reach: the environment is not built from the Dockerfile alone"
+    layout = _image_layout((task_dir / "environment" / "Dockerfile").read_text(errors="replace"))
+    if layout in ("fix-at-head", "fix-in-history"):
+        return f"image keeps the reference fix within reach ({layout}): the fixed commit stays in the repository after bug.patch is applied"
+    if layout not in ("harbor-base", "re-init", "other"):
+        return f"cannot tell whether the reference fix is within the agent's reach ({layout})"
     return None
 
 

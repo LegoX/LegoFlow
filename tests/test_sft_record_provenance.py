@@ -74,20 +74,45 @@ def test_integrity_names_why_a_solved_record_cannot_be_trusted():
     assert provenance.integrity([edit], "+int b;\n", "+int z;\n") == []
 
 
-CLONED_AT_FIX = ("FROM x\nRUN git clone https://github.com/o/r.git src && cd src && git checkout --detach FETCH_HEAD\n"
-                 "RUN git reset --hard\nCOPY bug.patch /tmp/bug.patch\nRUN patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\n")
+
+
+def docker(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+CLONE = "RUN git clone https://github.com/o/r.git src && cd src && git checkout --detach FETCH_HEAD"
+BUG = "RUN cd /app/src && patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch"
+BASE = ("FROM x", "WORKDIR /app", CLONE, "COPY bug.patch /tmp/bug.patch", BUG)
+CLONED_AT_FIX = docker(*BASE)            # an image that keeps .git as the clone made it
 
 
 def test_the_image_layout_says_whether_the_reference_fix_is_reachable_from_the_container():
-    """The curator's images clone the fixed commit and apply bug.patch to the working tree. What is left of .git
-    afterwards decides whether `git diff` shows the agent the fix."""
-    assert provenance.image_layout(CLONED_AT_FIX) == "fix-at-head"                                   # 66 tasks of the pool: HEAD is the fix
-    assert provenance.image_layout(CLONED_AT_FIX + "RUN rm -rf /app/src/.git\n") == "harbor-base"      # 4,785: Harbor commits the buggy tree itself
-    assert provenance.image_layout(CLONED_AT_FIX + "RUN cd /app/src && rm -rf .git && git init && \\\n    git add -A && git commit -m baseline\n") == "re-init"
-    assert provenance.image_layout(CLONED_AT_FIX + "RUN git add -A && git commit -m base\n") == "fixed-commit"
-    copied_in = "FROM x\n# Apply bug.patch to revert to the buggy state\nCOPY bug.patch /tmp/bug.patch\nRUN patch -p1 -f < /tmp/bug.patch || true\n"
+    """The curator's images clone the fixed commit and apply bug.patch to the working tree. What is left of
+    .git afterwards decides what an agent can read, and a Dockerfile that does not settle it is not trusted."""
+    assert provenance.image_layout(docker(*BASE)) == "fix-at-head"                                   # 66 tasks of the pool: HEAD is the fix
+    assert provenance._clone_targets("--depth 50 https://github.com/o/r.git src".split()) == ["https://github.com/o/r.git", "src"]
+    assert provenance._clone_targets("--depth 1 --branch v1 https://github.com/o/r.git".split()) == ["https://github.com/o/r.git"]
+    assert provenance.image_layout(docker(*BASE, "WORKDIR /app/src", "RUN rm -rf .git")) == "harbor-base"   # absolute or relative to the working directory
+    assert provenance.image_layout(docker(*BASE, "RUN rm -rf /app/src/.git")) == "harbor-base"
+    assert provenance.image_layout(docker(*BASE, "RUN cd /app/src && rm -rf .git && git init && git add -A && git commit -m baseline")) == "re-init"
+    assert provenance.image_layout(docker(*BASE, "RUN rm -rf /app/other/.git")) == "fix-at-head"            # another repository's metadata removed
+    assert provenance.image_layout(docker(*BASE, "# RUN rm -rf /app/src/.git")) == "fix-at-head"            # a comment removes nothing
+    assert provenance.image_layout(docker(*BASE, "RUN rm -rf /app/src/.git", "RUN git clone https://github.com/o/sibling.git /tmp/mirror")) == "unverified"
+    # a source that was copied in, not cloned: a commit before the bug holds the fixed tree, one after it the buggy tree
+    copied = docker("FROM x", "WORKDIR /app/src", "COPY src/ .", "RUN git init && git add -A && git commit -m fixed", "COPY bug.patch /tmp/bug.patch", BUG)
+    assert provenance.image_layout(copied) == "fix-at-head"
+    empty_commit = docker("FROM x", "WORKDIR /app/src", "COPY src/ .", "RUN git init && git commit --allow-empty -m init", "COPY bug.patch /tmp/bug.patch", BUG)
+    assert provenance.image_layout(empty_commit) == "harbor-base"      # a commit that holds no tree leaves nothing to read
+    assert provenance.image_layout(docker(*copied.splitlines()[:3], "COPY bug.patch /tmp/bug.patch", BUG, "RUN git add -A && git commit -m base")) == "harbor-base"
+    # the fixed commit stays in the history when the buggy tree is merely committed on top of it
+    assert provenance.image_layout(docker(*BASE, "RUN cd /app/src && git add -A && git commit -m base")) == "fix-in-history"
+    assert provenance.image_layout(docker(*BASE, "RUN cd /app/src && git commit --allow-empty -m base")) == "fix-in-history"
+    copied_in = docker("FROM x", "WORKDIR /app", "# Apply bug.patch to revert to the buggy state", "COPY bug.patch /tmp/bug.patch",
+                       "RUN patch -p1 -f < /tmp/bug.patch || true", "RUN rm /tmp/bug.patch")
     assert provenance.image_layout(copied_in) == "harbor-base"        # the source was not cloned: there is no .git to keep
-    assert provenance.image_layout("FROM x\nRUN pip install r\n") == "other"
+    unknown_form = docker("FROM x", "WORKDIR /app", CLONE, "RUN cd /app/src && patch -p1 -i bug.patch", "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(unknown_form) == "unverified"      # a repository whose bug step is not recognised
+    assert provenance.image_layout("FROM x\nRUN pip install r\n") == "other" and provenance.image_layout(docker(*BASE[:4])) == "unverified"
     assert provenance.task_layout(Path("/tmp/does-not-exist-anywhere")) == provenance.task_layout(None) == "harbor-base"   # no Dockerfile to read
 
 
@@ -123,6 +148,13 @@ def test_signals_name_where_the_fix_could_have_come_from():
         assert provenance.leak_signals([bash(command)], task=task) == []
     assert provenance.leak_signals([bash("git pull")], task=task, layout="fix-at-head") == ["upstream"]     # there the remote is the upstream itself
     assert provenance.leak_signals(fetch) == []                                                          # no task named: nothing to compare the address with
+
+
+def test_on_an_image_that_commits_the_bug_on_top_of_the_fix_the_history_is_the_exposure():
+    commands = [bash("git diff --stat && git diff -- src/x.c"), bash("git show HEAD~1 -- src/x.c | head -80"), bash("git log -p -2")]
+    assert [provenance.leak_signals([command], layout="fix-in-history") for command in commands] == [[], ["image_file"], ["image_file"]]
+    assert provenance.leak_signals(commands, layout="fix-at-head") == ["image_diff", "image_file"]
+    assert provenance.leak_signals(commands, layout="harbor-base") == []
 
 
 def test_integrity_reads_the_final_patch_by_the_image_the_task_ran_on():

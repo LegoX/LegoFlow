@@ -228,13 +228,22 @@ def test_a_task_whose_image_keeps_the_fix_at_head_is_skipped_with_reason(tmp_pat
     (dataset / "tasks" / "ownerf__repof-606" / "environment" / "Dockerfile").write_text(
         "FROM python:3.11-slim\nWORKDIR /app\n"
         "RUN git clone https://github.com/o/r.git src && cd src && git checkout --detach FETCH_HEAD\n"
-        "COPY bug.patch /tmp/bug.patch\nRUN patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\n", encoding="utf-8")
+        "COPY bug.patch /tmp/bug.patch\nRUN cd /app/src && patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\n", encoding="utf-8")
+    # a second clone that keeps its own .git, and an image built from something other than the Dockerfile: not trusted either
+    write_task(dataset / "tasks", "ownerg__repog-707", ["python", "library", "x", "y"])
+    (dataset / "tasks" / "ownerg__repog-707" / "environment" / "Dockerfile").write_text(
+        "FROM python:3.11-slim\nWORKDIR /app\nRUN git clone https://github.com/o/r.git src\nCOPY bug.patch /tmp/bug.patch\n"
+        "RUN cd /app/src && patch -p1 < /tmp/bug.patch\nRUN rm -rf /app/src/.git\nRUN git clone https://github.com/o/s.git /app/sibling\n", encoding="utf-8")
+    write_task(dataset / "tasks", "ownerh__repoh-808", ["python", "library", "x", "y"])
+    (dataset / "tasks" / "ownerh__repoh-808" / "environment" / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
     pool, attach_dir = tmp_path / "pool", tmp_path / "attach"
     result = run_import(pool, attach_dir, dataset_dir=dataset)
     assert result.returncode == 0, result.stderr
     reasons = {e["task_id"]: e["reason"] for e in attach_manifest(attach_dir)["skipped"]}
-    assert "fix at HEAD" in reasons["ownerf__repof-606"]
-    assert not (pool / "py-cc" / "ownerf__repof-606").exists() and "ownerf__repof-606" not in read_manifest(pool, "py")
+    assert "within reach (fix-at-head)" in reasons["ownerf__repof-606"], reasons
+    assert reasons["ownerg__repog-707"].startswith("cannot tell") and reasons["ownerh__repoh-808"].startswith("cannot tell")
+    for task in ("ownerf__repof-606", "ownerg__repog-707", "ownerh__repoh-808"):
+        assert not (pool / "py-cc" / task).exists() and task not in read_manifest(pool, "py")
 
 
 def test_import_is_idempotent(tmp_path):

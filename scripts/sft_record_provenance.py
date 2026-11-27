@@ -21,6 +21,7 @@ import ast
 import collections
 import hashlib
 import json
+import posixpath
 import re
 from pathlib import Path
 
@@ -135,45 +136,112 @@ HISTORY_SIGNALS = (
 
 # Where else the fix can be. The curator's task images clone the fixed commit and apply bug.patch (the
 # reference change reversed) to the working tree; Harbor records HEAD as its baseline and writes the trial's
-# final patch against it. What the Dockerfile does with .git afterwards decides what an agent can read:
-#   harbor-base   .git is deleted (4,785 of the pool's 4,970 tasks) or never existed: Harbor commits the buggy
-#                 tree itself as the only commit, the final patch is the agent's own change, and an empty one
-#                 means the task passed untouched
-#   fix-at-head   .git is left as the clone made it (66 tasks): HEAD is the fixed commit and the bug an
-#                 uncommitted change. A hunk-printing `git diff` shows the fix reversed, `git show HEAD:<file>`
-#                 the fixed file, `git checkout -- <file>` or `git stash` puts it back, and an empty final
-#                 patch means the tree was returned to the fix.
-# re-init, fixed-commit and other images end with the buggy tree as the last commit, as harbor-base does.
-BUG_APPLIED = re.compile(r"\bpatch\s+-p\d+\s+<\s*\S*bug\.patch|\bgit\s+apply\s+\S*bug\.patch")
+# final patch against it. What the Dockerfile does with .git afterwards decides what an agent can read
+# (image_layout below): on most images .git is deleted and Harbor commits the buggy tree itself, so an empty
+# final patch means the task passed untouched; where the fixed commit stays reachable, a diff or a file
+# shown from it is the fix.
+
+BUG_APPLIED = re.compile(r"\bpatch\s+(?:-\S+\s+)*<\s*\S*bug\.patch|\bgit\s+apply\b[^|;&>\n]*\S*bug\.patch")
+GIT_METADATA = re.compile(r"\bgit\s+(?:clone|init|commit|submodule|fetch|checkout|pull)\b|\.git\b")
+COMMAND_SEPARATOR = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+INSTRUCTIONS = ("RUN", "COPY", "ADD", "WORKDIR")
 
 
-GIT_REMOVED = re.compile(r"rm\s+(?:-\S+\s+)*\S*\.git\b")
+def _steps(dockerfile: str) -> list[str]:
+    """RUN, COPY, ADD and WORKDIR instructions, continuation lines joined, comment lines left out."""
+    text = "\n".join(line for line in dockerfile.splitlines() if not line.lstrip().startswith("#"))
+    steps, pending = [], ""
+    for line in text.splitlines() + [""]:
+        pending += line.rstrip("\\") + " "
+        if not line.rstrip().endswith("\\"):
+            if pending.split(" ", 1)[0].upper() in INSTRUCTIONS:
+                steps.append(pending.strip())
+            pending = ""
+    return steps
 
 
-GIT_METADATA = re.compile(r"\bgit\s+(?:clone|init|commit)\b|\.git\b")
+CLONE_OPTIONS_WITH_A_VALUE = {"-b", "--branch", "--depth", "--upload-pack", "-u", "--template", "--reference", "--reference-if-able",
+                              "--shallow-since", "--shallow-exclude", "--server-option", "-c", "--config", "-j", "--jobs", "--filter",
+                              "--separate-git-dir", "-o", "--origin", "--sparse"}
 
 
-GIT_INITIALISED = re.compile(r"\bgit\s+init\b")
+def _clone_targets(words: list[str]) -> list[str]:
+    """What follows `git clone` once its options are gone: the address, and the directory when there is one."""
+    targets, skip = [], False
+    for word in words:
+        if skip:
+            skip = False
+        elif word in CLONE_OPTIONS_WITH_A_VALUE:
+            skip = True
+        elif not word.startswith("-"):
+            targets.append(word)
+    return targets
+
+
+def _under(directory: str, path: str) -> str:
+    return posixpath.normpath(path if path.startswith("/") else f"{directory}/{path}")
 
 
 def image_layout(dockerfile: str) -> str:
-    """Which git state this task image leaves the agent with: harbor-base, fix-at-head, re-init, fixed-commit, other."""
-    steps, pending = [], ""
-    for line in dockerfile.splitlines() + [""]:               # a RUN instruction may continue over several lines
-        pending += line.rstrip("\\") + " "
-        if not line.rstrip().endswith("\\"):
-            steps.append(pending.strip())
-            pending = ""
-    bug = [index for index, step in enumerate(steps) if BUG_APPLIED.search(step) or step.startswith("COPY") and "bug.patch" in step]
-    if not bug:
-        return "other"
-    before, after = steps[:bug[-1]], steps[bug[-1] + 1:]
-    removed = next((index for index, step in enumerate(after) if GIT_REMOVED.search(step)), None)
-    if removed is not None:
-        return "re-init" if any(GIT_INITIALISED.search(step) for step in after[removed:]) else "harbor-base"
-    if any(re.search(r"\bgit\s+commit\b", step) for step in after):
-        return "fixed-commit"
-    return "fix-at-head" if any(GIT_METADATA.search(step) for step in before) else "harbor-base"
+    """Which git state this task image leaves the agent with.
+
+    harbor-base     the last commit is the tree the agent started from: the repository's .git is deleted
+                    after bug.patch is applied (Harbor commits the tree itself), or the source was never cloned
+    fix-at-head     .git is left as the clone made it, or the fixed tree was committed before the bug was
+                    applied: HEAD is the fixed commit, the bug an uncommitted change
+    fix-in-history  the buggy tree is committed on top of the fixed commit, so HEAD~1 is the fix
+    re-init         .git is deleted and the repository made again
+    other           nothing of a repository in the Dockerfile
+    unverified      the Dockerfile does not settle it: the step that applies the bug is not recognised, or
+                    a second clone keeps its own .git. A consumer that has to trust the image refuses it.
+
+    Directories are followed through WORKDIR and `cd`; a `.git` removed from another directory does not count.
+    """
+    workdir, bugs, removed, cloned, git_events = "/", [], set(), [], []
+    for step in _steps(dockerfile):
+        kind, _, rest = step.partition(" ")
+        if kind == "WORKDIR":
+            workdir = _under(workdir, rest.strip())
+        if kind != "RUN":
+            if kind in ("COPY", "ADD") and "bug.patch" in rest:
+                bugs.append(None)
+            continue
+        directory, staged = workdir, False
+        for command in COMMAND_SEPARATOR.split(rest):
+            words = command.split()
+            if not words:
+                continue
+            if words[0] == "cd" and len(words) > 1:
+                directory = _under(directory, words[1])
+            elif words[0] == "rm":
+                removed.update((len(bugs), _under(directory, word)) for word in words[1:] if word.endswith(".git"))
+            elif re.match(r"git\s+clone\b", command):
+                targets = _clone_targets(words[2:])
+                if targets:
+                    cloned.append(_under(directory, targets[1] if len(targets) > 1 else targets[0].rsplit("/", 1)[-1].removesuffix(".git")))
+            elif BUG_APPLIED.search(command):
+                bugs.append(directory)
+            elif re.match(r"git\s+add\b", command):
+                staged = True                                                        # what the next commit of this step will hold
+            elif re.match(r"git\s+(init|commit)\b", command):
+                staged = staged or bool(re.search(r"(?:^|\s)-[a-zA-Z]*a", command)) or "--all" in words
+                git_events.append((words[1], directory, len(bugs), "--allow-empty" in words and not staged))
+    applied = [directory for directory in bugs if directory]
+    if not applied:
+        return "other" if not any(GIT_METADATA.search(step) for step in _steps(dockerfile)) else "unverified"
+    last = len(bugs) - 1
+    repository = applied[-1]                                  # where the bug was last applied
+    tree_commits = [(when, d, empty) for kind, d, when, empty in git_events if kind == "commit" and d == repository]
+    commits = [when for when, _, _ in tree_commits]
+    if not any(when > last and path == f"{repository}/.git" for when, path in removed):
+        if repository in cloned:                    # the clone made at the fixed commit is still the repository
+            return "fix-in-history" if any(when >= last for when in commits) else "fix-at-head"
+        if any(when <= last and not empty for when, _, empty in tree_commits):   # or the fixed tree was committed before the bug was applied
+            return "fix-at-head"
+    gone = {path for _, path in removed}
+    if any(f"{directory}/.git" not in gone for directory in cloned if directory != repository):
+        return "unverified"
+    return "re-init" if any(kind == "init" and d == repository and when > last for kind, d, when, _ in git_events) else "harbor-base"
 
 
 def task_layout(task_dir: Path | None) -> str:
@@ -249,6 +317,8 @@ def leak_signals(calls: list[dict], *, task: str = "", layout: str = "harbor-bas
         found += [name for name, pattern in IMAGE_SIGNALS if any(pattern.search(command) for command in shell)]
         if any(first is None or first not in STASH_LISTING for command in shell for first in STASH.findall(command)):
             found.append("image_restore")
+    elif layout == "fix-in-history":                 # a plain diff is the agent's own work; a revision shown is the fix
+        found += ["image_file"] if any(pattern.search(command) for command in shell for name, pattern in IMAGE_SIGNALS if name == "image_file") else []
     owner, _, rest = (task.rsplit("-", 1)[0] if "__" in task else "").partition("__")
     addresses = [url for command in shell for url in ADDRESS.findall(command)]
     addresses += [str(parameters.get("url") or "") for name, parameters in tools if name in FETCH_TOOLS]
