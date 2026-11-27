@@ -287,6 +287,46 @@ def test_a_task_nothing_measured_is_listed_and_left_out_of_every_rate(tmp_path):
     assert (tags["language:python"]["n"], tags["language:python"]["resolved"]) == (2, 1)
 
 
+def test_a_tag_nothing_measured_is_listed_and_says_so(tmp_path):
+    """Not dropped: a language whose every trial died would otherwise vanish from the report,
+    and a reader could not tell it from a language that passed everything."""
+    write_gold_dataset(tmp_path)
+    write_audit_slice(tmp_path, [TASK_D])
+    job = tmp_path / "jobs" / "eval-1"
+    write_job(job, {TASK_A: 1, TASK_B: 0, TASK_C: 0, TASK_D: 0})
+    for task, difficulty in ((TASK_B, "easy"), (TASK_C, "hard")):
+        (job / f"{task[:32]}__{hashlib.md5(task.encode()).hexdigest()[:7]}" / "result.json").unlink()
+        _dead_trial(job, task)
+
+    report = json.loads(run_weakness(tmp_path, [job])["out"].read_text())
+    tags = {t["key"]: t for t in report["tags"]}
+    assert tags["difficulty_tier:hard"] == {**tags["difficulty_tier:hard"], "n": 0, "pass_rate": None, "unmeasured": 1}
+    assert tags["difficulty_tier:easy"]["n"] == 1 and tags["difficulty_tier:easy"]["unmeasured"] == 1
+    assert tags["difficulty_tier:easy"]["failure_mix"] == {"implementation": 1.0}        # over what was measured only
+    assert {"key": "difficulty_tier:hard", "reason": "unmeasured", "n": 0} in report["directives_blocked"]
+    assert report["tasks"][TASK_C]["measured_in"] == [False] and report["tasks"][TASK_A]["measured_in"] == [True]
+
+
+def test_an_unscored_trial_does_not_hide_a_scored_one_of_the_same_task(tmp_path):
+    """The verifier can time out on one attempt of a task and score the next; Harbor's retries
+    leave both in the job, in no useful order."""
+    write_gold_dataset(tmp_path)
+    write_audit_slice(tmp_path, [TASK_D])
+    job = tmp_path / "jobs" / "eval-1"
+    write_job(job, {TASK_A: 1, TASK_B: 0, TASK_C: 0, TASK_D: 0})
+    first = job / "aaaa__unscored"                       # sorts before the fixture's scored trial
+    first.mkdir()
+    (first / "result.json").write_text(json.dumps({
+        "task_name": TASK_C, "verifier_result": {"rewards": {"reward": None}},
+        "exception_info": {"exception_type": "VerifierTimeoutError"}}), encoding="utf-8")
+    scored = job / f"{TASK_C[:32]}__{hashlib.md5(TASK_C.encode()).hexdigest()[:7]}" / "result.json"
+    scored.write_text(json.dumps({"task_name": TASK_C, "verifier_result": {"rewards": {"reward": 1.0}}}), encoding="utf-8")
+
+    report = json.loads(run_weakness(tmp_path, [job])["out"].read_text())
+    assert report["tasks"][TASK_C]["per_repeat"] == [1.0]
+    assert "VerifierTimeoutError" in report["tasks"][TASK_C]["exceptions"]
+
+
 def test_report_schema_and_identity(round1):
     report = round1["report"]
     assert report["schema"] == "legoflow.weakness.v1"

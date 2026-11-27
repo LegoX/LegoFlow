@@ -204,7 +204,17 @@ case "$STAGE" in
     receipt="$(trained receipt)"
     need "$receipt" "the round receipt of this training run"
     closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
-    jobs="$(closing_jobs "$(cfg "$closing" "$evaluator" runtime_info.input.harbor_job.job_name_prefix)" | paste -sd' ' -)"
+    prefix="$(cfg "$closing" "$evaluator" runtime_info.input.harbor_job.job_name_prefix)"
+    if [[ -z "${RSI_EVAL_CLOSING_JOBS:-}" ]]; then
+        # A report is written once per (checkpoint, jobs, dataset). One written while a
+        # repair pass still runs would be followed by a second after it, and the curator
+        # would read the difference between the two as progress of the model.
+        for running in "$evaluator/artifacts/jobs/$prefix"-20*-rpr*; do
+            [[ -e "$running" ]] && ! job_finished "$running" || continue
+            die "repair pass $(basename "$running") of the closing eval is still running; report after it has finished (a report is written once per checkpoint and set of jobs), or name the jobs by hand with RSI_EVAL_CLOSING_JOBS"
+        done
+    fi
+    jobs="$(closing_jobs "$prefix" | paste -sd' ' -)"
     [[ -z "${RSI_EVAL_CLOSING_JOBS:-}" ]] || jobs="$RSI_EVAL_CLOSING_JOBS"
     [[ -n "$jobs" ]] || die "no finished closing-eval job under $evaluator/artifacts/jobs"
     say "closing jobs: $jobs"

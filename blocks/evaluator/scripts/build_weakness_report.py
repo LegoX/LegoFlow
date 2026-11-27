@@ -9,6 +9,12 @@ script with no side effects).
 
 Formulas (fixed, shared with curator's apply_targeting.py):
   pooled pass_rate      resolved / n over tasks*repeats (n = valid trials)
+                         A repair pass (<job>-rpr<N>) named with its job is not a repeat of
+                         its own: its trials only fill in tasks the job could not measure. A
+                         trial whose agent never worked on the task (harbor_trial_status.py's
+                         rule: environment failure, agent process died or quit, gave up after
+                         one turn) is listed with its exception and left out of every rate; a
+                         tag none of whose tasks was measured is listed with pass_rate null.
   ci95_wilson           Wilson score interval, z = 1.96
   per-repeat rate r_i   mean reward within the tag at repeat i (present tasks only)
   between_repeat_sd     sd(r_1..r_k, ddof=1); 0.0 when k == 1
@@ -569,7 +575,9 @@ def derive_blocked(tags: list[dict], global_sd: float, min_tag_n: int) -> list[d
     """
     blocked = []
     for tag in tags:
-        if tag["n"] < min_tag_n:
+        if tag["n"] == 0 and tag.get("unmeasured"):
+            blocked.append({"key": tag["key"], "reason": "unmeasured", "n": 0})
+        elif tag["n"] < min_tag_n:
             blocked.append({"key": tag["key"], "reason": "n_too_small"})
         elif (tag["delta_vs_prev"] is not None
               and abs(tag["delta_vs_prev"]) < max(tag["tag_sd"], global_sd)):
@@ -600,6 +608,7 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
     gold_tags = load_gold_tags(dataset_dir)
 
     # Per-repeat rewards + analysis join tables.
+    measured_by: dict[str, Path] = {}  # task -> the job whose trial measured it first
     rewards: list[dict] = []           # rewards[i][task] = reward | None
     tokens_by: list[dict] = []         # tokens_by[i][task] = int | None
     exceptions_by: dict = {}           # task -> set(exception kinds)
@@ -617,10 +626,11 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
                 seen.add(task)
                 if trial["exceptions"]:
                     exceptions_by.setdefault(task, set()).update(trial["exceptions"])
-                if trial["state"] not in MEASURED:
+                if trial["state"] not in MEASURED or trial["reward"] is None:
                     continue          # listed, but its verifier score is left out of every rate
                 per_task.setdefault(task, trial["reward"])
                 per_tokens.setdefault(task, trial["tokens"])
+                measured_by.setdefault(task, job_dir)
         for task in seen:             # listed without a rate when nothing measured it
             per_task.setdefault(task, None)
         rewards.append(per_task)
@@ -704,9 +714,11 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
     # primary_failure is the sole field read here by design (see docstring);
     # the records' gold-aware C1-C4/hunk/judge fields are never touched.
     lower_tasks = {t.lower(): t for t in all_tasks}
+    measured_any = {t for t in all_tasks if any(per.get(t) is not None for per in rewards)}
     failure_records: dict = {}  # canonical task -> analysis instance record
-    for analysis in analyses:
-        for iid, rec in analysis["instances"].items():
+    # From the job that measured a task, never from one whose agent died on it.
+    for job_dir in dict.fromkeys(measured_by[t] for t in all_tasks if t in measured_by):
+        for iid, rec in load_analysis(job_dir)["instances"].items():
             task = lower_tasks.get(iid.lower())
             if task is not None and task not in failure_records:
                 failure_records[task] = rec
@@ -724,7 +736,24 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
                 per_repeat_rates.append(round(sum(vals) / len(vals), 6))
                 resolved += sum(1 for v in vals if v == 1.0)
                 n += len(vals)
+        unmeasured = sum(1 for t in tasks if t not in measured_any)
         if n == 0:
+            if unmeasured == 0:
+                continue
+            tags_out.append({
+                "key": key,
+                "n": 0,
+                "resolved": 0,
+                "pass_rate": None,
+                "ci95_wilson": None,
+                "per_repeat": [],
+                "tag_sd": 0.0,
+                "noise_floor": None,
+                "delta_vs_prev": None,
+                "learning_progress": None,
+                "failure_mix": {},
+                "unmeasured": unmeasured,
+            })
             continue
         pass_rate = round(resolved / n, 6)
         tag_sd = sd(per_repeat_rates)
@@ -739,9 +768,9 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
         mix_counts: dict = {}
         mix_total = 0
         for t in tasks:
-            rec = failure_records.get(t)
-            if rec is None:
+            if t not in measured_any or t not in failure_records:
                 continue
+            rec = failure_records[t]
             label = str(rec.get("primary_failure") or "unknown")
             mix_counts[label] = mix_counts.get(label, 0) + 1
             mix_total += 1
@@ -760,6 +789,7 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
             "delta_vs_prev": delta,
             "learning_progress": lp,
             "failure_mix": mix,
+            "unmeasured": unmeasured,
         })
 
     # directives_blocked: too-small cells always; sub-noise deltas additionally.
@@ -772,6 +802,7 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
         tasks_out[task] = {
             "reward_mean": round(sum(vals) / len(vals), 6) if vals else None,
             "per_repeat": seq,
+            "measured_in": [r is not None for r in seq],     # false: absent from that repeat, or every trial of it died
             "exceptions": sorted(exceptions_by.get(task, [])),
         }
 

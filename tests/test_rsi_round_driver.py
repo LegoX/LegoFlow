@@ -265,6 +265,29 @@ def test_closing_eval_and_report_follow_the_trained_checkpoint(tree):
     assert unfinished.returncode == 1 and "has not finished" in unfinished.stderr
 
 
+def test_report_waits_for_a_repair_pass_of_the_closing_eval(tree):
+    """A report is written once per checkpoint and set of jobs; one written while a repair pass
+    still runs would be followed by a second, and the curator would read the gap as progress."""
+    tmp_path, run, record = tree
+    trainer = trained(tmp_path)
+    closing = profile(tmp_path, "evaluator", "closing", {"local_model_serving": {"from_trainer_checkpoint": str(tmp_path / "blocks/trainer/artifacts/model/r1/checkpoint-identity")},
+                                                         "harbor_job": {"job_name_prefix": "closing"}})
+    jobs = tmp_path / "blocks" / "evaluator" / "artifacts" / "jobs"
+    for job in ("closing-20260101000000", "closing-20260101000000-rpr1"):
+        (jobs / job).mkdir(parents=True)
+        write(jobs / job / "config.yaml", yaml.safe_dump({"runtime_info": {"input": {"task_source": {"dataset_name": "legoflow-core60"}}}}))
+    write(jobs / "closing-20260101000000" / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
+    write(jobs / "closing-20260101000000-rpr1" / "result.json", json.dumps({"finished_at": None}))
+
+    proc = run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing)
+    assert proc.returncode != 0 and "repair pass closing-20260101000000-rpr1 of the closing eval is still running" in proc.stderr
+    assert record() == ""
+
+    write(jobs / "closing-20260101000000-rpr1" / "result.json", json.dumps({"finished_at": "2026-01-01T02:00:00"}))
+    assert run("report", SFT_CONFIG=trainer, RSI_EVAL_CLOSING_PROFILE=closing).returncode == 0
+    assert "closing-20260101000000-rpr1" in calls(record)[0]           # both jobs go to the one report
+
+
 def test_close_records_the_audit_note_then_the_verdict(tree):
     tmp_path, run, record = tree
     write(tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "hypothesis_ledger.yaml", "- round: 1\n")
