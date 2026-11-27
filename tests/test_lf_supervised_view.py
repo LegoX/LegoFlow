@@ -297,15 +297,19 @@ def test_admitting_a_table_keeps_what_can_be_used_swaps_in_the_repair_and_drops_
     assert summary == {"input": 3, "use": 1, "repair": 1, "reject": 1, "regenerate": 0}
 
 
-def a_transcript(trial: Path, calls: list[tuple[str, dict]]) -> None:
-    """A Claude Code transcript: one JSON line per event; tool calls are blocks of assistant messages."""
+def a_transcript(trial: Path, calls: list[tuple[str, dict]], failed: set[int] = frozenset()) -> None:
+    """A Claude Code transcript: one JSON line per event; tool calls are blocks of assistant messages.
+    The calls in `failed` came back with an error."""
     (trial / "agent").mkdir(parents=True)
     lines = [json.dumps({"type": "system", "text": "x"})]
     lines += [json.dumps({"type": "assistant", "message": {"content": [
-        {"type": "thinking", "thinking": "hmm"}, {"type": "tool_use", "name": name, "input": input_}]}}) for name, input_ in calls]
-    lines += [json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}),
-              json.dumps({"type": "assistant", "message": {"content": "plain text, not a list"}}),
-              json.dumps({"type": "result", "subtype": "success"})]
+        {"type": "thinking", "thinking": "hmm"}, {"type": "tool_use", "id": f"toolu_{index:02d}", "name": name, "input": input_}]}})
+        for index, (name, input_) in enumerate(calls)]
+    lines += [json.dumps({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": f"toolu_{index:02d}", "content": "<tool_use_error>File has not been read yet." if index in failed else "ok",
+         **({"is_error": True} if index in failed else {})} for index in range(len(calls))]}}),
+        json.dumps({"type": "assistant", "message": {"content": "plain text, not a list"}}),
+        json.dumps({"type": "result", "subtype": "success"})]
     (trial / "agent" / "claude-code.txt").write_text("{not json at all\n" + "\n".join(lines) + "\n")
 
 
@@ -415,3 +419,39 @@ def test_the_admission_table_reports_whether_the_record_reproduces_the_accepted_
                                         "<tool_call>\n<function=Edit>\n<parameter=new_string>y</parameter>\n<parameter=file_path>a.c</parameter>\n<parameter=old_string>x</parameter>\n</function>\n</tool_call>"
     row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job, tasks_dir=tasks)[0]
     assert row["fidelity"]["verdict"] == "exact" and row["action"] == "use"
+
+
+def test_a_call_that_came_back_with_an_error_is_marked_so(tmp_path):
+    trial = tmp_path / "owner__repo-1__abcdef1"
+    a_transcript(trial, [("Edit", {"file_path": "a.c"}), ("Bash", {"command": "ls"}), ("Edit", {"file_path": "b.c"})], failed={0})
+    calls = view.transcript_calls(trial)
+    assert [call["failed"] for call in calls] == [True, False, False]
+    # a command that ran and failed is an ordinary observation, which a record keeps
+    (trial / "agent" / "claude-code.txt").write_text("\n".join(json.dumps(event) for event in [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "go test"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "exit status 1\nFAIL pkg/dialer"}]}},
+    ]))
+    assert [call["failed"] for call in view.transcript_calls(trial)] == [False]
+
+
+def test_fidelity_does_not_expect_the_calls_that_failed(tmp_path):
+    """The converter leaves out a call that came back with an error. That is a choice; losing the
+    calls that succeeded alongside it is not."""
+    trial = tmp_path / "owner__repo-1__abcdef1"
+    a_transcript(trial, [("Edit", {"file_path": "a.c", "old_string": "x", "new_string": "y"}),
+                         ("Edit", {"file_path": "b.c", "old_string": "x", "new_string": "y"}),
+                         ("Edit", {"file_path": "c.c", "old_string": "x", "new_string": "y"})], failed={0})
+    accepted = view.transcript_calls(trial)
+    kept = [accepted[1], accepted[2]]                                          # the record kept the two that succeeded
+    result = view.fidelity(accepted, kept)
+    assert (result["verdict"], result["failed_not_expected"], result["missing_writes"]) == ("exact", 1, 0)
+    lost = view.fidelity(accepted, [accepted[2]])
+    assert (lost["verdict"], lost["missing_writes"]) == ("lost_edits", 1)
+
+
+def test_a_record_s_tool_calls_are_read_from_its_answers():
+    record = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "q"},
+                           {"role": "assistant", "content": "<tool_call>\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+                                                                 "<tool_call>\n<function=Edit>\n<parameter=file_path>a.c</parameter>\n</function>\n</tool_call>"},
+                           {"role": "user", "content": "ok"}, {"role": "assistant", "content": "Done."}]}
+    assert [(call["name"], call["writes"]) for call in view.record_calls(record)] == [("Bash", False), ("Edit", True)]

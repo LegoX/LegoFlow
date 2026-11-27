@@ -13,6 +13,10 @@ none of them shows in the verifier's reward or in the converter's rule score:
   the fix was not written   the agent took it out of the repository's history and applied it,
                             or its final patch reproduces the reference solution (leaked_solution).
 
+A record that lost edits (lost_edits) is converted again from its trial's last logged request
+by scripts/reconvert_record.py before it is judged, so that the calls that succeeded alongside a
+refused one are back in it.
+
 Modes: shadow (the default) writes admission.json next to each job's lf.json and changes
 nothing; apply also writes lf.admitted.json, the records that passed with the repaired ones
 in place of their originals, for merge_sft_data.py --admitted.
@@ -21,9 +25,9 @@ in place of their originals, for merge_sft_data.py --admitted.
         [--cutoff-len 131072] [--template qwen3_5] [--train-yaml <generated YAML>] [--tasks-dir <pool>]
 
 The cutoff and template are the Trainer's own; --train-yaml reads them from the YAML its
-launcher generated. The tokenizer is the Trainer's model's, so this needs transformers: run
-without it, the script starts itself again under this block's legoflow-trace-crafter uv env.
-The measurements are in scripts/lf_supervised_view.py at the repository root.
+launcher generated. Both this script's needs live in this block's legoflow-trace-crafter uv env
+(the Trainer's tokenizer, and the converter package for converting a record again), so it starts
+itself there whenever that env exists.
 """
 
 from __future__ import annotations
@@ -68,11 +72,30 @@ def run(jobs: list[str], *, mode: str, cutoff_len: int, tokenizer, sft_root: Pat
             raise SystemExit(f"ERROR: job '{job}' has no lf.json under {sft_root}")
         records = json.loads(lf_path.read_text())
         table = view.admission_table(tokenizer, records, cutoff_len, job_dir=jobs_root / job, tasks_dir=tasks_dir)
+        converted_again = {}
+        if mode == "apply":
+            for index, row in enumerate(table):
+                if (row.get("fidelity") or {}).get("verdict") != "lost_edits":
+                    continue
+                rebuilt = _convert_again(Path(row["trial"]), records[index])
+                if rebuilt is not None:
+                    converted_again[row["instance"]] = row["fidelity"]
+                    records[index] = rebuilt
+            if converted_again:                          # judged again on what the records are now
+                table = view.admission_table(tokenizer, records, cutoff_len, job_dir=jobs_root / job, tasks_dir=tasks_dir)
+                for row in table:
+                    if row["instance"] in converted_again:
+                        row["converted_again"], row["fidelity_before"] = True, converted_again[row["instance"]]
         (sft_root / job / "admission.json").write_text(json.dumps({
             "schema": "legoflow.sft_admission.v1", "job": job, "mode": mode, "template": template, "cutoff_len": cutoff_len,
             "lf_sha256": view.digest(lf_path.read_text()), "records": table}, indent=1) + "\n")
         if mode == "apply":
             admitted, _ = view.admit(records, table, tokenizer, cutoff_len)
+            for record in admitted:
+                if record.get("_instance_id") in converted_again:
+                    note = record.setdefault("_admission", {})
+                    note.update(repair=note.get("repair", "reconverted"), reconverted=True,
+                                fidelity_before=converted_again[record["_instance_id"]])
             (sft_root / job / "lf.admitted.json").write_text(json.dumps(admitted, ensure_ascii=False, indent=2) + "\n")
         totals["input"] += len(table)
         for row in table:
@@ -81,6 +104,18 @@ def run(jobs: list[str], *, mode: str, cutoff_len: int, tokenizer, sft_root: Pat
         print(f"{job}: {len(table)} record(s) -> {json.dumps(counts, sort_keys=True)}"
               + "".join(f"; {row['instance']}: {row['reason']}" for row in table if row["action"] in ("reject", "regenerate")))
     return totals
+
+
+def _convert_again(trial: Path, record: dict) -> dict | None:
+    """The record converted again from the trial's last logged request; None when that cannot be done here."""
+    try:
+        spec = importlib.util.spec_from_file_location("sft_reconvert_record", BLOCK_DIR / "scripts" / "reconvert_record.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.rebuild_record(trial, record)
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as exc:   # no converter package here, or nothing to convert from
+        print(f"WARNING: {record.get('_instance_id')}: could not convert the record again ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return None
 
 
 def main() -> int:
@@ -105,17 +140,12 @@ def main() -> int:
 
 
 def _start_under_the_crafter_env() -> None:
-    """transformers is in this block's converter env; start again there when this interpreter lacks it."""
-    try:
-        import transformers  # noqa: F401,PLC0415
-    except ImportError:
-        pass
-    else:
+    """Everything this script needs is in this block's converter env: the Trainer's tokenizer and
+    the converter package, for converting a record again. Start there whenever that env exists,
+    whichever interpreter was asked for (the system one may have transformers but not the package)."""
+    if not CRAFTER_PYTHON.is_file() or Path(sys.executable).resolve() == CRAFTER_PYTHON.resolve():
         return
-    if CRAFTER_PYTHON.is_file():
-        os.execv(str(CRAFTER_PYTHON), [str(CRAFTER_PYTHON), str(Path(__file__).resolve()), *sys.argv[1:]])
-    sys.exit("ERROR: this script needs transformers for the Trainer's tokenizer; none in this interpreter and "
-             f"no {CRAFTER_PYTHON.relative_to(BLOCK_DIR)}. Build the env with scripts/setup_legoflow_trace_crafter_env.sh")
+    os.execv(str(CRAFTER_PYTHON), [str(CRAFTER_PYTHON), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 if __name__ == "__main__":

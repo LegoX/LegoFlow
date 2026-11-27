@@ -52,6 +52,8 @@ SHELL_WRITE_PATTERNS = (
     re.compile(r"(?:^|[\n;&|]\s*)patch\s+(?:-\S+\s+)*([^\s|&;<>]+)"),
 )
 SED_IN_PLACE = re.compile(r"\b(?:g?sed|perl)\s+(?:-\S+\s+)*-[A-Za-z]*i[A-Za-z]*(?:\.[\w.]+)?(?=\s|$)")
+# What the scaffold answers a call it refused to run with. The converter leaves such calls out of a record.
+REFUSED_CALL_RESULT = ("<tool_use_error>", "The arguments provided to the tool are invalid")
 TOOL_CALL = re.compile(r"<tool_call>\s*<function=(?P<name>[^>\s]+)>(?P<body>.*?)</function>\s*</tool_call>", re.DOTALL)
 PARAMETER = re.compile(r"<parameter=(?P<name>[^>]+)>\n?(?P<value>.*?)\n?</parameter>", re.DOTALL)
 TOOL_RESPONSE = re.compile(r"<tool_response>\n(?P<output>.*?)\n</tool_response>", re.DOTALL)
@@ -366,9 +368,10 @@ def transcript_calls(trial: Path) -> list[dict]:
     calls: list[dict] = []
     if not path.is_file():                         # another scaffold: Harbor's own record of the steps
         return neutral_trajectory_calls(Path(trial) / "agent" / "trajectory.json")
+    failed: set[str] = set()
     with path.open(errors="replace") as handle:
         for line in handle:
-            if '"tool_use"' not in line:
+            if '"tool_use' not in line:
                 continue
             try:
                 event = json.loads(line)
@@ -376,9 +379,20 @@ def transcript_calls(trial: Path) -> list[dict]:
                 continue
             content = event.get("message").get("content") if isinstance(event, dict) and isinstance(event.get("message"), dict) else None
             for block in content if isinstance(content, list) else []:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
                     parameters = block.get("input") if isinstance(block.get("input"), dict) else {}
-                    calls.append({"name": block.get("name"), "parameters": parameters, "writes": call_writes_file(block.get("name") or "", parameters)})
+                    calls.append({"id": block.get("id"), "name": block.get("name"), "parameters": parameters, "failed": False,
+                                  "writes": call_writes_file(block.get("name") or "", parameters)})
+                elif block.get("type") == "tool_result":       # what the scaffold made of a call: an error, or not
+                    result = block.get("content")
+                    text = result if isinstance(result, str) else " ".join(str(part.get("text", "")) for part in (result or []) if isinstance(part, dict))
+                    # refused by the scaffold (never ran). A command that ran and failed is an ordinary observation.
+                    if text.lstrip().startswith(REFUSED_CALL_RESULT):
+                        failed.add(str(block.get("tool_use_id") or block.get("tool_call_id")))
+    for call in calls:
+        call["failed"] = str(call.get("id")) in failed
     return calls
 
 
@@ -433,6 +447,12 @@ def kept_messages(tokenizer, messages: list[dict], cutoff_len: int) -> list[dict
     return kept
 
 
+def record_calls(record: dict) -> list[dict]:
+    """The tool calls written in a record's answers."""
+    return [call for message in record.get("messages") or [] if message.get("role") == "assistant"
+            for call in parse_tool_calls(message.get("content") or "")]
+
+
 def _canonical_call(call: dict) -> tuple:
     """A tool call as the scaffold accepted it and as a record writes it down, compared by what it says."""
     parameters = call.get("parameters") or {}
@@ -458,7 +478,8 @@ def fidelity(accepted: list[dict], recorded: list[dict]) -> dict:
     A file-writing call of the agent that is missing from the record is the serious case: the
     record is then not what the agent did. `incomplete` and `extra` are lesser mismatches.
     """
-    left, right = collections.Counter(map(_canonical_call, accepted)), collections.Counter(map(_canonical_call, recorded))
+    expected = [call for call in accepted if not call.get("failed")]     # a call that failed is not expected in a record
+    left, right = collections.Counter(map(_canonical_call, expected)), collections.Counter(map(_canonical_call, recorded))
     common = sum((left & right).values())
     total_left, total_right = sum(left.values()), sum(right.values())
     missing = list((left - right).elements())
@@ -468,7 +489,7 @@ def fidelity(accepted: list[dict], recorded: list[dict]) -> dict:
     verdict = ("lost_edits" if missing_writes else "incomplete" if recall is not None and recall < 0.98
                else "extra" if precision is not None and precision < 0.98 else "exact")
     return {"recall": recall, "precision": precision, "missing": len(missing), "extra": sum((right - left).values()),
-            "missing_writes": missing_writes, "verdict": verdict}
+            "missing_writes": missing_writes, "failed_not_expected": len(accepted) - len(expected), "verdict": verdict}
 
 
 
@@ -560,6 +581,7 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
             row["final_patch_bytes"] = None if final_patch is None else len(final_patch)
             row["reference_overlap"] = None if overlap_with_reference is None else round(overlap_with_reference, 4)
             row["leak_signals"] = leak_signals(calls)
+            row["trial"] = str(solved[-1])
             # the record against what the scaffold accepted; a task solved by more than one trial
             # was converted from one of them, so the best match is the one that counts
             row["fidelity"] = max((fidelity(transcript_calls(trial), calls) for trial in solved), key=lambda f: (f["recall"] or 0))

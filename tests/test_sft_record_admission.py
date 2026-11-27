@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tests"))
 from test_lf_supervised_view import CharTokenizer, a_record  # noqa: E402,F401
@@ -91,3 +93,71 @@ def test_the_script_finds_its_own_block_the_repository_scripts_and_the_trainer_t
     assert Path(root) == REPO and Path(view_file) == REPO / "scripts/lf_supervised_view.py"
     assert Path(sft_root) == REPO / "blocks/tracer/artifacts/sft_data" and Path(jobs_root) == REPO / "blocks/tracer/artifacts/jobs"
     assert env == "legoflow-trace-crafter-uv"
+
+
+def a_trial(job: Path, task: str, calls: list[tuple[str, dict]], refused: set[int] = frozenset()) -> Path:
+    """A solved Claude Code trial: its transcript, its final patch, its result."""
+    trial = job / f"{task[:30]}__abcdef1"
+    (trial / "agent").mkdir(parents=True)
+    lines = [json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": f"toolu_{index:02d}", "name": name, "input": input_}]}}) for index, (name, input_) in enumerate(calls)]
+    lines.append(json.dumps({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": f"toolu_{index:02d}", "content": "<tool_use_error>File has not been read yet." if index in refused else "ok"}
+        for index in range(len(calls))]}}))
+    (trial / "agent" / "claude-code.txt").write_text("\n".join(lines) + "\n")
+    (trial / "artifacts").mkdir()
+    (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
+    (trial / "result.json").write_text(json.dumps({"task_name": task, "verifier_result": {"rewards": {"reward": 1.0}}}))
+    return trial
+
+
+def text_call(name: str, **parameters) -> str:
+    return "<tool_call>\n<function=" + name + ">" + "".join(f"\n<parameter={key}>\n{value}\n</parameter>" for key, value in parameters.items()) + "\n</function>\n</tool_call>"
+
+
+def a_lost_edits_case(tmp_path: Path) -> tuple[Path, Path, dict]:
+    """A record that lost two edits the agent made alongside one that was refused."""
+    sft_root, jobs_root = tmp_path / "sft_data", tmp_path / "jobs"
+    (sft_root / "j1").mkdir(parents=True)
+    task = "owner__repo-1"
+    a_trial(jobs_root / "j1", task, [("Edit", {"file_path": "a.c", "new_string": "x"}), ("Edit", {"file_path": "b.c", "new_string": "y"}),
+                                      ("Edit", {"file_path": "c.c", "new_string": "z"})], refused={0})
+    record = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>t</think>Done."}],
+              "_instance_id": task, "_agent_type": "main", "_score": {}}
+    (sft_root / "j1" / "lf.json").write_text(json.dumps([record]))
+    return sft_root, jobs_root, record
+
+
+def test_a_record_that_lost_edits_stays_rejected_when_it_cannot_be_converted_again(tmp_path):
+    sft_root, jobs_root, _ = a_lost_edits_case(tmp_path)
+    totals = admission.run(["j1"], mode="apply", cutoff_len=10_000, tokenizer=CharTokenizer(), sft_root=sft_root, jobs_root=jobs_root)
+    assert totals == {"input": 1, "use": 0, "repair": 0, "reject": 1, "regenerate": 0}
+    row = json.loads((sft_root / "j1" / "admission.json").read_text())["records"][0]
+    assert (row["action"], row["reason"], row["fidelity"]["verdict"]) == ("reject", "lost_edits", "lost_edits")
+    assert Path(row["trial"]) == jobs_root / "j1" / "owner__repo-1__abcdef1"
+
+
+def test_a_record_that_lost_edits_is_converted_again_and_then_admitted(tmp_path):
+    pytest.importorskip("legoflow_trace_crafter")
+    sft_root, jobs_root, _ = a_lost_edits_case(tmp_path)
+    trial = jobs_root / "j1" / "owner__repo-1__abcdef1"
+    # what the proxy logged: the agent's batch of three edits, one refused, and its final answer
+    edit = {"type": "function", "function": {"name": "Edit", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}, "new_string": {"type": "string"}}}}}
+    request = {"model": "m", "tools": [edit], "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "q"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_00", "name": "Edit", "input": {"file_path": "a.c", "new_string": "x"}},
+                                          {"type": "tool_use", "id": "toolu_01", "name": "Edit", "input": {"file_path": "b.c", "new_string": "y"}},
+                                          {"type": "tool_use", "id": "toolu_02", "name": "Edit", "input": {"file_path": "c.c", "new_string": "z"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_00", "is_error": True, "content": "<tool_use_error>File has not been read yet."},
+                                     {"type": "tool_result", "tool_use_id": "toolu_01", "content": "b.c updated"}, {"type": "tool_result", "tool_use_id": "toolu_02", "content": "c.c updated"}]}]}
+    (trial / "agent" / "litellm-trajectory.jsonl").write_text(json.dumps(
+        {"request_time": 2, "success": True, "request_body": request, "response_body": {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}}) + "\n")
+    totals = admission.run(["j1"], mode="apply", cutoff_len=10_000, tokenizer=CharTokenizer(), sft_root=sft_root, jobs_root=jobs_root)
+    assert totals == {"input": 1, "use": 1, "repair": 0, "reject": 0, "regenerate": 0}
+    admitted = json.loads((sft_root / "j1" / "lf.admitted.json").read_text())[0]
+    text = json.dumps(admitted["messages"])
+    assert "b.c" in text and "c.c" in text and "a.c" not in text
+    assert admitted["_admission"]["repair"] == "reconverted" and admitted["_admission"]["fidelity_before"]["verdict"] == "lost_edits"
+    assert admitted["_instance_id"] == "owner__repo-1"
+    row = json.loads((sft_root / "j1" / "admission.json").read_text())["records"][0]
+    assert (row["action"], row["fidelity"]["verdict"]) == ("use", "exact")
