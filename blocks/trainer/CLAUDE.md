@@ -121,6 +121,14 @@ Trainer the view does not model would describe nothing. What a solved
 record's fix is made of is judged in `scripts/sft_record_provenance.py` beside
 the view.
 
+The training-derived signal is measured against this block's own preprocessing:
+`scripts/training_signal.py` (repository root) holds whole repositories out of a
+round's admitted records and scores each held-out record where the encoder
+supervises it, so that a run trained on a candidate mix can be compared with one
+trained on a control mix (`U = L_control − L_candidate`, per task, then per
+repository). Given the same model twice, as an identity round's two arms are, it
+returns exactly 0; nothing more can be shown until a checkpoint has weights.
+
 ## Dashboard
 
 `dashboard/` is a real-time, read-only web UI (React + a Python `server.py`) for

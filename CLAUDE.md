@@ -129,11 +129,18 @@ no-op, or its fix read from the task image's git history or fetched from the
 upstream repository. The first round's seven records were all unusable as they
 stood.
 
-Two analysis tools stand where the training signal will be once there are GPUs:
-`scripts/task_yield.py` estimates, per language, scaffold and platform, how often a
-task gives a usable record (backing off to wider cells when fewer than five
-repositories support one), and `scripts/action_transfer_proxy.py` scores two data
-mixes by how well each predicts a held-out trajectory's order of actions.
+The training signal is measured by `scripts/training_signal.py`: whole
+repositories are held out of a round's records, each held-out record is scored
+where the Trainer's encoder supervises it, and a run trained on a candidate mix
+is compared with one trained on a control mix, per task then per repository
+(`U = L_control − L_candidate`). Given the same model twice, as in an identity
+round, it returns exactly 0; the first other value needs a trained checkpoint.
+Until then two analysis tools stand beside it: `scripts/task_yield.py` estimates,
+per language, scaffold and platform, how often a task gives a usable record
+(backing off to wider cells when fewer than five repositories support one), and
+`scripts/action_transfer_proxy.py` scores two data mixes by how well each predicts
+a held-out trajectory's order of actions, each repository held out once and with
+a control that ignores that order.
 
 **Producer→consumer contract**: tracer consumes tasks from the selected
 local producer's `verifiable_tasks.txt`. SWE selects
