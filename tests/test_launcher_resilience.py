@@ -481,6 +481,23 @@ def test_the_launch_probe_names_a_used_up_quota():
     assert "the account's quota is used up" in proc.stdout and "insufficient_user_quota" in proc.stdout
 
 
+def test_the_launch_probe_tells_a_rate_limit_from_a_used_up_quota():
+    server, base = _gateway(429, json.dumps({"error": {"message": "Rate limit reached for requests", "code": "rate_limit_exceeded"}}).encode())
+    try:
+        proc = subprocess.run(["bash", str(ROOT / "blocks/evaluator/scripts/probe_llm_completion.sh"), base, "mock-model", "mock-key"],
+                              capture_output=True, text=True, timeout=120, env={**os.environ, "PROBE_TIMEOUT": "60"})
+    finally:
+        server.shutdown()
+    assert proc.returncode == 1 and "rate limited" in proc.stdout and "quota is used up" not in proc.stdout
+    server, base = _gateway(429, json.dumps({"error": {"message": "You exceeded your current quota", "code": "insufficient_quota"}}).encode())
+    try:
+        proc = subprocess.run(["bash", str(ROOT / "blocks/evaluator/scripts/probe_llm_completion.sh"), base, "mock-model", "mock-key"],
+                              capture_output=True, text=True, timeout=120, env={**os.environ, "PROBE_TIMEOUT": "60"})
+    finally:
+        server.shutdown()
+    assert proc.returncode == 1 and "quota is used up" in proc.stdout
+
+
 def test_the_launch_probe_still_reports_a_rejected_key_as_one():
     server, base = _gateway(403, b"<html>Forbidden</html>")
     try:

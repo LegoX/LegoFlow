@@ -132,11 +132,24 @@ PY
       echo "      Re-probe from a non-sandboxed shell on the node before trusting; this is NOT origin-down (502)."
       exit 77
     fi
-    if [[ "$reason" == *quota* || "$reason" == *额度* ]]; then
-      echo "FAIL: upstream returned HTTP $code from $host — the account's quota is used up; do NOT launch (and stop running jobs: every call now fails)."
-    else
-      echo "FAIL: upstream returned HTTP $code from $host — credentials/API key are invalid; do NOT launch."
-    fi
+    case "$reason" in
+        *insufficient_user_quota*|*insufficient_quota*|*额度不足*)
+            echo "FAIL: upstream returned HTTP $code from $host — the account's quota is used up; do NOT launch (and stop running jobs: every call now fails)." ;;
+        *quota*|*额度*)
+            echo "FAIL: upstream returned HTTP $code from $host — the gateway names a quota; read what it said before launching." ;;
+        *)
+            echo "FAIL: upstream returned HTTP $code from $host — credentials/API key are invalid; do NOT launch." ;;
+    esac
+    [[ -z "$reason" ]] || echo "      gateway said: $reason"
+    exit 1 ;;
+  HTTP:429:*)
+    code="$(cut -d: -f2 <<<"$RESULT")"; reason="$(cut -d: -f4- <<<"$RESULT")"
+    case "$reason" in
+        *insufficient_quota*|*额度不足*)
+            echo "FAIL: upstream answered HTTP $code — the account's quota is used up; do NOT launch (and stop running jobs: every call now fails)." ;;
+        *)
+            echo "FAIL: upstream answered HTTP $code — rate limited; do NOT launch now, re-probe in a minute." ;;
+    esac
     [[ -z "$reason" ]] || echo "      gateway said: $reason"
     exit 1 ;;
   HTTP:400:*|HTTP:404:*|HTTP:422:*)
