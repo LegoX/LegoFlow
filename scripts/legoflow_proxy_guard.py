@@ -118,16 +118,16 @@ def is_preamble(text: str) -> bool:
 
 
 def is_pinned(tool_choice) -> bool:
-    """True when the client constrained the choice itself: no tools, or one named tool."""
+    """True when the client constrained the choice itself: no tools, or one named tool.
+    "any" asks for some tool call, which is also what the guard's own re-issue sends."""
     if tool_choice is None or tool_choice == "auto":
         return False
-    return not (isinstance(tool_choice, dict) and tool_choice.get("type") == "auto")
+    return not (isinstance(tool_choice, dict) and tool_choice.get("type") in ("auto", "any"))
 
 
 # Stops the model or a filter chose. The bridge reports an output limit as
 # max_tokens and collapses every other upstream finish reason (a content
-# filter included) into end_turn, which is why an empty reply is only ever
-# rescued when it carried reasoning.
+# filter included) into end_turn.
 FINAL_STOP_REASONS = ("max_tokens", "stop_sequence", "refusal")
 
 
@@ -324,9 +324,10 @@ class ProxyGuard(CustomLogger):
         body = self._original_body(request_data)        # what the client asked for
         if kind is None:
             summary = parse_anthropic_sse(b"".join(buffered))
-            # A re-issue carries the forced choice this guard set, not the client's: a
-            # reply to it that comes back empty is cut like any other.
-            kind = classify(summary, has_tools=bool(body.get("tools")), tool_choice=None if depth else body.get("tool_choice"),
+            # A re-issue of a cut stream carries the client's own choice, which still
+            # holds; one of a forced request carries "any", which is not a pin, so a
+            # reply to it that comes back empty is rescued again.
+            kind = classify(summary, has_tools=bool(body.get("tools")), tool_choice=body.get("tool_choice"),
                             first_turn=not any(m.get("role") == "assistant" for m in body.get("messages") or []),
                             force_tool=self.force_tool)
         if kind is None:

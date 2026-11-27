@@ -102,7 +102,9 @@ def summary(**overrides):
     ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": {"type": "tool", "name": "Bash"}}, None),
     ({"text": "I'll start by exploring."}, {"first_turn": True, "tool_choice": {"type": "none"}}, None),
     ({"text": "I'll start by exploring."}, {"first_turn": True, "tool_choice": "none"}, None),
-    ({"text": "I'll start by exploring."}, {"first_turn": False, "tool_choice": {"type": "any"}}, None),
+    # "any" asks for a tool call: a bare preamble in answer to it is re-issued with one
+    ({"text": "I'll start by exploring."}, {"first_turn": False, "tool_choice": {"type": "any"}}, "force_tool"),
+    ({"text": "", "thinking": "", "stop_reason": "end_turn"}, {"tool_choice": {"type": "any"}}, "force_tool"),
     ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": "auto"}, "force_tool"),
     ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"tool_choice": {"type": "auto"}}, "force_tool"),
     # a cut stream is re-issued unchanged, so a pinned choice does not protect a broken reply
@@ -440,3 +442,4 @@ def test_prune_keeps_networks_younger_than_ten_minutes(tmp_path):
     bin_dir = fake_docker(tmp_path, networks=[("owner__repo-12__abcde12_default", 0, now)])
     run_capacity(bin_dir, "--prune")
     assert not (tmp_path / "removed.log").exists()
+

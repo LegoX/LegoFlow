@@ -67,8 +67,9 @@ class Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         STATE["calls"].append(body.get("tool_choice"))
         mode = "ok"
-        if STATE["left"]:
-            mode, STATE["left"] = STATE["mode"], STATE["left"] - 1
+        if STATE["left"]:       # a queue of modes when a test needs the failures to differ
+            queue = STATE.setdefault("modes", [])
+            mode, STATE["left"] = (queue.pop(0) if queue else STATE["mode"]), STATE["left"] - 1
 
         if mode == "gone":  # closed before any content: the proxy's bridge hands this on as an empty reply
             self.send_response(200)
@@ -252,7 +253,7 @@ def stack(tmp_path_factory):
 
 
 def run(stack, mode: str, failures: int):
-    STATE.update(left=failures, mode=mode, calls=[])
+    STATE.update(left=failures, mode=mode, calls=[], modes=[])
     return agent_view(stack), len(STATE["calls"]), STATE["calls"]
 
 
@@ -331,6 +332,16 @@ def test_a_forced_request_that_comes_back_empty_is_reissued_again(stack):
 
     assert calls == 3 and choices == [None, "required", "required"]     # "any" reaches the upstream as "required"
     assert (view["stop_reason"], view["tool_use"], view["arg_deltas"]) == ("tool_use", 1, 6)
+
+
+def test_a_client_pin_survives_the_re_issue_of_a_cut_stream(stack):
+    """The re-issue of a cut stream carries the client's own choice. What answers it is the
+    client's to deal with: the guard must not force a tool call the client ruled out."""
+    STATE.update(left=2, mode="trunc", modes=["trunc", "text"], calls=[])
+    view = agent_view(stack, payload_extra={"tool_choice": {"type": "none"}})
+
+    assert STATE["calls"] == ["none", "none"]                      # cut once, sent again unchanged, then left alone
+    assert (view["stop_reason"], view["tool_use"]) == ("end_turn", 0)
 
 
 def test_a_client_that_pinned_the_tool_choice_is_not_overridden(stack):
