@@ -128,6 +128,12 @@ the Trainer's cutoff loses the repair at its end, and a solved rollout can be a
 no-op or a fix lifted from the repository's history. The first round's seven
 records were all unusable as they stood.
 
+Two analysis tools stand where the training signal will be once there are GPUs:
+`scripts/task_yield.py` estimates, per language, scaffold and platform, how often a
+task gives a usable record (backing off to wider cells when fewer than five
+repositories support one), and `scripts/action_transfer_proxy.py` scores two data
+mixes by how well each predicts a held-out trajectory's order of actions.
+
 **Producer→consumer contract**: tracer consumes tasks from the selected
 local producer's `verifiable_tasks.txt`. SWE selects
 `curator.output.merged_tasks_dir`; terminal curation selects
