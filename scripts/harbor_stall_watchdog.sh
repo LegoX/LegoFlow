@@ -29,9 +29,13 @@
 # An agent whose model calls are all rejected gives up seconds after its first
 # one; Harbor retries it and moves on, and each further task dies the same way.
 # One quota that ran out at night consumed 99 trials in three hours like this.
-# Four agents quitting within minutes of starting is never a model result, so
-# the job is stopped while the tasks it has not started are still unstarted;
-# scripts/harbor_repair.sh re-runs what was cut once the upstream answers.
+# Four different tasks whose agent quit within minutes of starting, all within
+# a quarter of an hour, is never a model result, so the job is stopped while
+# the tasks it has not started are still unstarted; scripts/harbor_repair.sh
+# re-runs what was cut once the upstream answers. Counted by task (Harbor's own
+# retries make three trials of one) and over that window (quits hours apart
+# have nothing in common). The watchdog keeps watching afterwards: a stop that
+# found nothing to stop must not leave the job unguarded.
 #
 # The loop ends when the job is finished, when the job is stopped this way, or
 # when the process that started it is gone. Harbor writes the job's result.json
@@ -63,7 +67,7 @@ done
 DOCKER="${HARBOR_DOCKER:-docker}"
 LOG="$JOB/stall_watchdog.log"
 CLASSIFIER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/harbor_trial_status.py"
-REFUSED_AFTER=4      # agents that quit soon after starting, since this watchdog began
+REFUSED_AFTER=4      # different tasks whose agent quit soon after starting, in the last quarter hour
 PARENT=$PPID
 KILLED=" "      # trials already ended in this run: Harbor needs a moment to react
 LAST_PASS=0     # when the previous pass ran
@@ -120,16 +124,17 @@ log "watchdog started: idle threshold ${IDLE_MINUTES} min, every ${INTERVAL} s$(
 STARTED=$(now)
 while ! job_finished; do
     kill -0 "$PARENT" 2>/dev/null || { log "starter is gone; exiting"; exit 0; }
-    quit="$(python3 "$CLASSIFIER" --job-dir "$JOB" --quit-since "$STARTED" 2>/dev/null | sed -n 's/^QUIT=//p')"
+    quit="$(python3 "$CLASSIFIER" --job-dir "$JOB" --quit-since "$STARTED" --quit-only 2>/dev/null | sed -n 's/^QUIT=//p')"
     if [[ "${quit:-0}" -ge "$REFUSED_AFTER" ]]; then
         if [[ "$DRY_RUN" == 1 ]]; then
-            log "$quit agents quit within minutes of starting: the upstream is refusing their calls; would stop the job"
-            echo "$quit agents quit soon after starting; would stop the job"
+            log "$quit tasks whose agent quit within minutes of starting in the last quarter hour: the upstream is refusing their calls; would stop the job"
+            echo "$quit tasks quit soon after starting; would stop the job"
             exit 0
         fi
-        log "$quit agents quit within minutes of starting: the upstream is refusing their calls; stopping the job so its unstarted tasks stay unrun"
+        log "$quit tasks whose agent quit within minutes of starting in the last quarter hour: the upstream is refusing their calls; stopping the job so its unstarted tasks stay unrun"
         bash "$BLOCK_DIR/scripts/stop.sh" --job "$(basename "$JOB")" >>"$LOG" 2>&1 || log "stop.sh failed"
-        exit 0
+        sleep "$INTERVAL"
+        continue
     fi
     NOW=$(now)
     if (( LAST_PASS > 0 && NOW - LAST_PASS > INTERVAL * 5 )); then

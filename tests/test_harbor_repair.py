@@ -210,8 +210,8 @@ def test_an_agent_that_quit_soon_after_starting_is_told_from_a_turn_cap_and_a_mi
     job = tmp_path / "main"
     now = time.time()
 
-    def finished(name, seconds, exception="NonZeroAgentExitCodeError"):
-        folder = job / f"{name}__abcdef1"
+    def finished(name, seconds, exception="NonZeroAgentExitCodeError", suffix="abcdef1"):
+        folder = job / f"{name}__{suffix}"
         folder.mkdir(parents=True)
         (folder / "result.json").write_text(json.dumps({
             "task_name": name, "exception_info": {"exception_type": exception},
@@ -219,12 +219,14 @@ def test_an_agent_that_quit_soon_after_starting_is_told_from_a_turn_cap_and_a_mi
                                 "finished_at": f"2026-11-27T22:{seconds // 60:02d}:{seconds % 60:02d}Z"}}))
 
     finished("refused__task-1", 26)                      # every call rejected
+    finished("refused__task-1", 26, suffix="ghijkl2")    # Harbor retried it
     finished("capped__task-2", 3 * 3600)                 # worked for three hours, then ran out of turns
     finished("unbuilt__task-3", 5, "RuntimeError")       # no agent ever ran
     finished("refused__task-4", 26)
     os.utime(job / "refused__task-4__abcdef1" / "result.json", (now - 3600, now - 3600))
-    assert status.agents_quit_since(job, 0) == ["refused__task-1__abcdef1", "refused__task-4__abcdef1"]
-    assert status.agents_quit_since(job, now - 60) == ["refused__task-1__abcdef1"]      # only since the watchdog began
+    assert status.agents_quit_since(job, 0) == ["refused__task-1"]                     # one task, however many retries
+    assert status.agents_quit_since(job, now - 60) == ["refused__task-1"]              # only since the watchdog began
+    assert status.agents_quit_since(job, 0, now=now + status.QUIT_WINDOW + 1) == []     # and only in the last quarter hour
 
 
 def test_cli_prints_shell_ready_lines(job):

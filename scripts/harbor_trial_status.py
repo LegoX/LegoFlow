@@ -33,8 +33,9 @@ Output (lines made for a shell to read):
   RETRY=<n>
   EXCLUDE_ARGS=<--exclude-task-name ... for every task to keep>
   REASONS=<json: reason -> task count>
-  QUIT=<n>                   only with --quit-since: trials finished since that
-                             instant whose agent quit within minutes of starting
+  QUIT=<n>                   only with --quit-since: tasks with a trial finished
+                             in the last 15 minutes whose agent quit within
+                             minutes of starting (with --quit-only, QUIT alone)
 
 Usage:
   python3 scripts/harbor_trial_status.py --job-dir <job> [--max-one-turn 1] [--build-failures-only]
@@ -47,6 +48,7 @@ import collections
 import datetime
 import json
 import sys
+import time
 from pathlib import Path
 
 # The agent was given its full budget and still produced nothing scorable:
@@ -142,7 +144,8 @@ def trial_state(trial: Path, max_one_turn: int, max_turns: int | None = None) ->
     if is_build_failure(result):
         return "build"           # the environment never came up; nothing of the agent ran
     if reward == 1.0:
-        return "valid"           # the tests pass on what the agent left: how its process ended does not matter
+        return "valid"           # the tests pass on what the agent left; how its process ended does not
+        # matter (a task that passes untouched is the task's defect, not this trial's)
     if exception in NOT_REPAIRED:
         return "keep"           # a full budget was spent and would only be spent again
     if exception and hit_turn_cap(trial, max_turns):
@@ -194,19 +197,27 @@ def classify(job_dir: Path, max_one_turn: int = 1, build_failures_only: bool = F
 QUIT_MINUTES = 5     # an agent that exits with an error this fast never worked on the task
 
 
-def agents_quit_since(job_dir: Path, since: float) -> list[str]:
-    """Trials finished since `since` whose agent exited with an error soon after starting.
+QUIT_WINDOW = 15 * 60     # an upstream that refuses every call shows up this fast
+
+
+def agents_quit_since(job_dir: Path, since: float, now: float | None = None) -> list[str]:
+    """Tasks with a trial finished in the last QUIT_WINDOW (and since `since`) whose agent
+    exited with an error soon after starting. One task counts once.
 
     An agent whose every model call is rejected gives up seconds after its first
     one. Harbor retries it, then moves on to the next task, and each of those
     dies the same way: one quota that ran out consumed 99 trials in three hours.
     Such a trial still gets a verifier score, over a repository the agent never
-    touched.
+    touched. Counted by task and over a window, because Harbor's own retries
+    turn one task with a broken runtime into three such trials, and quits hours
+    apart have nothing in common.
     """
-    quit_ = []
+    now = time.time() if now is None else now
+    earliest = max(since, now - QUIT_WINDOW)
+    quit_: set[str] = set()
     for result in sorted(job_dir.glob("*/result.json")):
         try:
-            if result.stat().st_mtime < since:
+            if result.stat().st_mtime < earliest:
                 continue
             row = json.loads(result.read_text())
         except (OSError, ValueError):
@@ -220,8 +231,8 @@ def agents_quit_since(job_dir: Path, since: float) -> list[str]:
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         if span < QUIT_MINUTES * 60:
-            quit_.append(result.parent.name)
-    return quit_
+            quit_.add(str(row.get("task_name") or result.parent.name.rsplit("__", 1)[0]))
+    return sorted(quit_)
 
 
 def main() -> int:
@@ -232,11 +243,16 @@ def main() -> int:
     parser.add_argument("--build-failures-only", action="store_true",
                         help="re-run only the tasks whose every trial failed to build or start its environment")
     parser.add_argument("--quit-since", type=float, default=None, metavar="EPOCH",
-                        help="also print QUIT=<n>: trials finished since this instant whose agent quit soon after starting")
+                        help="also print QUIT=<n>: tasks with a trial finished in the last 15 minutes whose agent quit soon after starting")
+    parser.add_argument("--quit-only", action="store_true",
+                        help="print QUIT=<n> alone, without reading every transcript for the repair lists")
     args = parser.parse_args()
     if not args.job_dir.is_dir():
         print(f"ERROR: job dir not found: {args.job_dir}", file=sys.stderr)
         return 2
+    if args.quit_since is not None and args.quit_only:
+        print(f"QUIT={len(agents_quit_since(args.job_dir, args.quit_since))}")
+        return 0
     status = classify(args.job_dir, args.max_one_turn, args.build_failures_only)
     print(f"RETRY={len(status['retry'])}")
     print("EXCLUDE_ARGS=" + " ".join(f"--exclude-task-name {task}" for task in status["keep"]))

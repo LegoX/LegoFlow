@@ -100,9 +100,9 @@ def kills(tmp_path: Path) -> list[str]:
     return [line.removeprefix("exec ") for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def quit_trial(job: Path, name: str, seconds: int, exception: str = "NonZeroAgentExitCodeError") -> None:
+def quit_trial(job: Path, name: str, seconds: int, exception: str = "NonZeroAgentExitCodeError", suffix: str = "abcdef1") -> None:
     """A finished trial whose agent exited with an error `seconds` after starting."""
-    folder = job / f"{name}__abcdef1"
+    folder = job / f"{name}__{suffix}"
     folder.mkdir(parents=True)
     (folder / "result.json").write_text(json.dumps({
         "task_name": name, "verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": {"exception_type": exception},
@@ -127,8 +127,22 @@ def test_the_job_is_stopped_when_agents_keep_quitting_right_after_they_start(wor
         quit_trial(job, f"refused__task-{i}", seconds=26)
     proc = start(tmp_path, block=block_with_a_recording_stop(tmp_path))
     proc.wait(timeout=40)
-    assert (tmp_path / "stop.log").read_text().splitlines() == ["stop.sh --job job"]
-    assert "4 agents quit within minutes of starting: the upstream is refusing their calls" in (job / "stall_watchdog.log").read_text()
+    stops = (tmp_path / "stop.log").read_text().splitlines()
+    assert stops and set(stops) == {"stop.sh --job job"}      # asked for on every pass: the job must not run on unguarded
+    log = (job / "stall_watchdog.log").read_text()
+    assert "4 tasks whose agent quit within minutes of starting in the last quarter hour: the upstream is refusing their calls" in log
+
+
+def test_harbors_retries_of_one_or_two_tasks_do_not_stop_the_job(world):
+    """Harbor retries a trial whose agent exited with an error: a task with a broken runtime
+    makes three quick exits of its own. That is two tasks, not an upstream refusing calls."""
+    tmp_path, job, trial = world
+    for name in ("broken__task-1", "odd__task-2"):
+        for suffix in ("abcdef1", "ghijkl2", "ijklmn3"):
+            quit_trial(job, name, seconds=26, suffix=suffix)
+    proc = start(tmp_path, block=block_with_a_recording_stop(tmp_path))
+    proc.wait(timeout=40)
+    assert not (tmp_path / "stop.log").exists()
 
 
 def test_a_few_quick_exits_do_not_stop_the_job(world):
@@ -151,6 +165,7 @@ def test_a_dry_run_reports_the_refusing_upstream_and_stops_nothing(world):
     proc.wait(timeout=40)
     assert not (tmp_path / "stop.log").exists()
     assert "would stop the job" in (job / "stall_watchdog.log").read_text()
+    assert not (job / "stall_watchdog.log").read_text().count("watchdog started") > 1
 
 
 def test_it_ends_only_the_agent_of_a_stalled_trial(world):
