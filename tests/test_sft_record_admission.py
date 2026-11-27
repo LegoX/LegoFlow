@@ -139,7 +139,7 @@ def test_a_record_that_lost_edits_stays_rejected_when_it_cannot_be_converted_aga
 
 def test_a_record_that_lost_edits_is_converted_again_and_then_admitted(tmp_path):
     pytest.importorskip("legoflow_trace_crafter")
-    sft_root, jobs_root, _ = a_lost_edits_case(tmp_path)
+    sft_root, jobs_root, record = a_lost_edits_case(tmp_path)
     trial = jobs_root / "j1" / "owner__repo-1__abcdef1"
     # what the proxy logged: the agent's batch of three edits, one refused, and its final answer
     edit = {"type": "function", "function": {"name": "Edit", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}, "new_string": {"type": "string"}}}}}
@@ -161,3 +161,34 @@ def test_a_record_that_lost_edits_is_converted_again_and_then_admitted(tmp_path)
     assert admitted["_instance_id"] == "owner__repo-1"
     row = json.loads((sft_root / "j1" / "admission.json").read_text())["records"][0]
     assert (row["action"], row["fidelity"]["verdict"]) == ("use", "exact")
+    assert Path(row["trial"]) == trial and admitted["_admission"]["original_sha256"] == admission.view.digest(json.dumps(record["messages"], sort_keys=True))
+
+
+def test_bookkeeping_of_a_reconversion_follows_the_record_not_its_instance_id(tmp_path):
+    """Two records of one task sit in one file; only the one that lost edits is converted again."""
+    pytest.importorskip("legoflow_trace_crafter")
+    sft_root, jobs_root, record = a_lost_edits_case(tmp_path)
+    trial = jobs_root / "j1" / "owner__repo-1__abcdef1"
+    calls = [c for m in (Path(trial) / "agent" / "claude-code.txt").read_text().splitlines() for c in []]
+    whole = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "q"},
+                          {"role": "assistant", "content": "<think>t</think>" + text_call("Edit", file_path="b.c", new_string="y")
+                                                           + text_call("Edit", file_path="c.c", new_string="z").replace("</tool_call>", "</tool_call>", 1) + text_call("Edit", file_path="c.c", new_string="z")},
+                          {"role": "assistant", "content": "<think>t</think>Done."}],
+             "_instance_id": "owner__repo-1", "_agent_type": "main", "_score": {}}
+    # `whole` reproduces the two calls that ran: a record that is fine as it is
+    whole["messages"][2]["content"] = "<think>t</think>" + text_call("Edit", file_path="b.c", new_string="y") + text_call("Edit", file_path="c.c", new_string="z")
+    whole["messages"] = whole["messages"][:3] + [{"role": "user", "content": "<tool_response>\nok\n</tool_response>"}, whole["messages"][3]]
+    (sft_root / "j1" / "lf.json").write_text(json.dumps([whole, record]))
+    edit = {"type": "function", "function": {"name": "Edit", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}, "new_string": {"type": "string"}}}}}
+    request = {"model": "m", "tools": [edit], "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "q"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "Edit", "input": {"file_path": "b.c", "new_string": "y"}},
+                                          {"type": "tool_use", "id": "toolu_02", "name": "Edit", "input": {"file_path": "c.c", "new_string": "z"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "b.c updated"}, {"type": "tool_result", "tool_use_id": "toolu_02", "content": "c.c updated"}]}]}
+    (trial / "agent" / "litellm-trajectory.jsonl").write_text(json.dumps(
+        {"request_time": 2, "success": True, "request_body": request, "response_body": {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}}) + "\n")
+    assert admission.run(["j1"], mode="apply", cutoff_len=10_000, tokenizer=CharTokenizer(), sft_root=sft_root, jobs_root=jobs_root) == {
+        "input": 2, "use": 2, "repair": 0, "reject": 0, "regenerate": 0}
+    admitted = json.loads((sft_root / "j1" / "lf.admitted.json").read_text())
+    assert [record_.get("_admission", {}).get("reconverted") for record_ in admitted] == [None, True]
+    assert [row.get("converted_again") for row in json.loads((sft_root / "j1" / "admission.json").read_text())["records"]] == [None, True]

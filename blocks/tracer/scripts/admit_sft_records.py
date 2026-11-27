@@ -72,30 +72,30 @@ def run(jobs: list[str], *, mode: str, cutoff_len: int, tokenizer, sft_root: Pat
             raise SystemExit(f"ERROR: job '{job}' has no lf.json under {sft_root}")
         records = json.loads(lf_path.read_text())
         table = view.admission_table(tokenizer, records, cutoff_len, job_dir=jobs_root / job, tasks_dir=tasks_dir)
-        converted_again = {}
+        converted_again: dict[int, dict] = {}       # record position -> what its fidelity was; an instance id is not unique
         if mode == "apply":
             for index, row in enumerate(table):
                 if (row.get("fidelity") or {}).get("verdict") != "lost_edits":
                     continue
                 rebuilt = _convert_again(Path(row["trial"]), records[index])
                 if rebuilt is not None:
-                    converted_again[row["instance"]] = row["fidelity"]
+                    converted_again[index] = row["fidelity"]
+                    rebuilt["_converted_again"] = {"fidelity_before": row["fidelity"],
+                                                  "original_sha256": view.digest(json.dumps(records[index].get("messages"), sort_keys=True))}
                     records[index] = rebuilt
             if converted_again:                          # judged again on what the records are now
                 table = view.admission_table(tokenizer, records, cutoff_len, job_dir=jobs_root / job, tasks_dir=tasks_dir)
-                for row in table:
-                    if row["instance"] in converted_again:
-                        row["converted_again"], row["fidelity_before"] = True, converted_again[row["instance"]]
+                for index, before in converted_again.items():
+                    table[index]["converted_again"], table[index]["fidelity_before"] = True, before
         (sft_root / job / "admission.json").write_text(json.dumps({
             "schema": "legoflow.sft_admission.v1", "job": job, "mode": mode, "template": template, "cutoff_len": cutoff_len,
             "lf_sha256": view.digest(lf_path.read_text()), "records": table}, indent=1) + "\n")
         if mode == "apply":
             admitted, _ = view.admit(records, table, tokenizer, cutoff_len)
             for record in admitted:
-                if record.get("_instance_id") in converted_again:
+                if "_converted_again" in record:
                     note = record.setdefault("_admission", {})
-                    note.update(repair=note.get("repair", "reconverted"), reconverted=True,
-                                fidelity_before=converted_again[record["_instance_id"]])
+                    note.update(repair=note.get("repair", "reconverted"), reconverted=True, **record.pop("_converted_again"))
             (sft_root / job / "lf.admitted.json").write_text(json.dumps(admitted, ensure_ascii=False, indent=2) + "\n")
         totals["input"] += len(table)
         for row in table:

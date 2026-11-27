@@ -432,6 +432,13 @@ def test_a_call_that_came_back_with_an_error_is_marked_so(tmp_path):
         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "exit status 1\nFAIL pkg/dialer"}]}},
     ]))
     assert [call["failed"] for call in view.transcript_calls(trial)] == [False]
+    # an error that names no call marks nothing: calls without ids are not refused by association
+    (trial / "agent" / "claude-code.txt").write_text("\n".join(json.dumps(event) for event in [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "a.c"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "other", "content": "<tool_use_error>refused"},
+                                                {"type": "tool_result", "content": "<tool_use_error>no id here"}]}},
+    ]))
+    assert [call["failed"] for call in view.transcript_calls(trial)] == [False]
 
 
 def test_fidelity_does_not_expect_the_calls_that_failed(tmp_path):

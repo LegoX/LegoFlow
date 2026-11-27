@@ -96,8 +96,21 @@ def rebuild(trial: Path) -> dict | None:
             "think_mode": infer_think_mode(messages)}
 
 
-def rebuild_record(trial: Path, original: dict) -> dict | None:
-    """`original` with its conversation rebuilt and its rule score computed again for it."""
+def _gate():
+    """The conversion's quality gate (scripts/sft_quality_gate.py), applied here as after any conversion."""
+    spec = importlib.util.spec_from_file_location("reconvert_gate", Path(__file__).resolve().parent / "sft_quality_gate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rebuild_record(trial: Path, original: dict, *, min_tool_calls: int = 1, min_assistant_turns: int = 2) -> dict | None:
+    """`original` with its conversation rebuilt and its rule score computed again for it.
+
+    None when there is nothing to convert from, or when the rebuilt record would not pass the
+    quality gate every converted record passes (tracer config sft_conversion.min_tool_calls and
+    min_assistant_turns): the original then stays, and stays rejected.
+    """
     from legoflow_trace_crafter.rule_score import score_dataset
     from legoflow_trace_crafter.utils import convert_json_to_lf_format
 
@@ -105,10 +118,21 @@ def rebuild_record(trial: Path, original: dict) -> dict | None:
     if intermediate is None:
         return None
     scored = score_dataset([{**intermediate, "_instance_id": original.get("_instance_id")}], quiet=True)
-    rows, _ = convert_json_to_lf_format(scored, tokenizer_name=TOKENIZER, compute_token_stats=False)
+    if not scored:
+        return None
+    # The gate reads tool calls from the record's structure, so it is applied where the converter
+    # applies it: on the intermediate record, before it is written out as text.
+    gate = _gate()
+    reason, messages = gate.verdict(scored[0], min_tool_calls=min_tool_calls, min_assistant_turns=min_assistant_turns,
+                                    is_preamble=gate.load_preamble_check())
+    if reason:
+        return None
+    intermediate = gate.strip_attribution({**scored[0], "messages": messages})
+    rows, _ = convert_json_to_lf_format([intermediate], tokenizer_name=TOKENIZER, compute_token_stats=False)
     if not rows:
         return None
-    return {**original, "messages": rows[0]["messages"], "_score": scored[0].get("_score") or original.get("_score")}
+    rebuilt = {**original, "messages": rows[0]["messages"], "_score": intermediate.get("_score") or original.get("_score")}
+    return gate.strip_attribution(rebuilt)
 
 
 def main() -> int:

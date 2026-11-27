@@ -389,8 +389,9 @@ def transcript_calls(trial: Path) -> list[dict]:
                     result = block.get("content")
                     text = result if isinstance(result, str) else " ".join(str(part.get("text", "")) for part in (result or []) if isinstance(part, dict))
                     # refused by the scaffold (never ran). A command that ran and failed is an ordinary observation.
-                    if text.lstrip().startswith(REFUSED_CALL_RESULT):
-                        failed.add(str(block.get("tool_use_id") or block.get("tool_call_id")))
+                    call_id = block.get("tool_use_id") or block.get("tool_call_id")
+                    if call_id and text.lstrip().startswith(REFUSED_CALL_RESULT):      # an error that names no call marks nothing
+                        failed.add(str(call_id))
     for call in calls:
         call["failed"] = str(call.get("id")) in failed
     return calls
@@ -581,10 +582,12 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
             row["final_patch_bytes"] = None if final_patch is None else len(final_patch)
             row["reference_overlap"] = None if overlap_with_reference is None else round(overlap_with_reference, 4)
             row["leak_signals"] = leak_signals(calls)
-            row["trial"] = str(solved[-1])
-            # the record against what the scaffold accepted; a task solved by more than one trial
-            # was converted from one of them, so the best match is the one that counts
-            row["fidelity"] = max((fidelity(transcript_calls(trial), calls) for trial in solved), key=lambda f: (f["recall"] or 0))
+            # The record against what the scaffold accepted. A task solved by more than one trial
+            # was converted from one of them: the trial it matches best is the one it came from.
+            matches = [(fidelity(transcript_calls(trial), calls), trial) for trial in solved]
+            if matches:
+                row["fidelity"], trial = max(matches, key=lambda pair: pair[0]["recall"] or 0)
+                row["trial"] = str(trial)
         verdict = decide(tokenizer, record.get("messages") or [], cutoff_len)
         row.update({key: value for key, value in verdict.items() if key not in ("action", "reason")})
         if row.get("integrity"):

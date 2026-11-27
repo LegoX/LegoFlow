@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -80,3 +82,25 @@ def test_a_record_is_rebuilt_from_the_last_logged_request(tmp_path):
     assert "b.c" in text and "b.c updated" in text and "a.c" not in text and "Done" in text and "working" not in text
     assert rebuilt["_instance_id"] == "owner__repo-1" and rebuilt.get("_score")
     assert rebuilt["messages"][-1]["role"] == "assistant"
+
+
+def test_a_rebuilt_record_passes_the_same_quality_gate_as_a_converted_one(tmp_path):
+    """The conversion's gate (scripts/sft_quality_gate.py) stands between every converted record and the
+    Trainer; a record converted again goes through it too."""
+    pytest.importorskip("legoflow_trace_crafter")
+    trial = tmp_path / "owner__repo-1__abcdef1"
+    (trial / "agent").mkdir(parents=True)
+    line = "x-anthropic-billing-header: cc_version=2.1.118.689; cc_entrypoint=sdk-cli; cch=1d5dc;\n\n"
+    request = {"model": "m", "tools": [], "system": [{"type": "text", "text": line + "You are a coding agent."}], "messages": [
+        {"role": "user", "content": "Fix the bug"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "b", "name": "Edit", "input": {"file_path": "b.c", "new_string": "y"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b", "content": "b.c updated"}]}]}
+    (trial / "agent" / "litellm-trajectory.jsonl").write_text(json.dumps(
+        {"request_time": 2, "success": True, "request_body": request, "response_body": {"choices": [{"message": {"role": "assistant", "content": "Done."}}]}}) + "\n")
+    original = {"_instance_id": "owner__repo-1", "messages": [], "_score": {}}
+    rebuilt = reconvert.rebuild_record(trial, original)
+    assert rebuilt["messages"][0]["content"] == "You are a coding agent."        # the attribution line is gone, as after any conversion
+    assert rebuilt["messages"][-1]["content"].endswith("Done.") and rebuilt["messages"][-1]["role"] == "assistant"
+    # the gate's thresholds apply as after any conversion: this record has one tool call
+    assert reconvert.rebuild_record(trial, original, min_tool_calls=2) is None
+    assert reconvert.rebuild_record(trial, original, min_assistant_turns=3) is None
