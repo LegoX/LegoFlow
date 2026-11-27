@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """What the fix of a solved trial is made of, and whether its record reproduces the calls the scaffold accepted.
 
-A solved trial is not yet a demonstration of a repair. Judged from the trial's own files and its task's reference
-solution:
+A solved trial is not yet a demonstration of a repair. Judged from the trial's own files, its task's image and
+its task's reference solution:
 
-    trial_integrity(trial, reference_patch)   solved, the signals, the problems
+    trial_integrity(trial, reference_patch)   solved, the layout of the task image, the signals, the problems
     integrity(calls, final_patch, ...)        the problems of one record: noop_solve, patch_missing, leaked_solution
-    leak_signals(calls)                       where else the agent could have met the fix
+    image_layout(dockerfile)                  which git state a task image leaves the agent with
+    leak_signals(calls, task, layout)         where else the agent could have met the fix
     transcript_calls(trial)                   the tool calls of a trial, Claude Code's transcript or Harbor's own record
     fidelity(accepted, recorded)              does the record reproduce the calls the scaffold accepted
 
@@ -22,7 +23,6 @@ import hashlib
 import json
 import re
 from pathlib import Path
-
 
 # Tool names that write a file whenever they are called, and multi-editor tools with the
 # commands that do (LegoFlow-Trace-Crafter rule_score.py: _PURE_EDIT_TOOL_NAMES and others).
@@ -133,11 +133,135 @@ HISTORY_SIGNALS = (
 )
 
 
-def leak_signals(calls: list[dict]) -> list[str]:
-    """Names of the ways a trajectory's shell commands mine the repository's history."""
-    commands = [str(call.get("parameters", {}).get("command") or "") for call in calls
-                if str(call.get("name") or "").lower() in SHELL_TOOL_NAMES]
-    return [name for name, pattern in HISTORY_SIGNALS if any(pattern.search(command) for command in commands)]
+# Where else the fix can be. The curator's task images clone the fixed commit and apply bug.patch (the
+# reference change reversed) to the working tree; Harbor records HEAD as its baseline and writes the trial's
+# final patch against it. What the Dockerfile does with .git afterwards decides what an agent can read:
+#   harbor-base   .git is deleted (4,785 of the pool's 4,970 tasks) or never existed: Harbor commits the buggy
+#                 tree itself as the only commit, the final patch is the agent's own change, and an empty one
+#                 means the task passed untouched
+#   fix-at-head   .git is left as the clone made it (66 tasks): HEAD is the fixed commit and the bug an
+#                 uncommitted change. A hunk-printing `git diff` shows the fix reversed, `git show HEAD:<file>`
+#                 the fixed file, `git checkout -- <file>` or `git stash` puts it back, and an empty final
+#                 patch means the tree was returned to the fix.
+# re-init, fixed-commit and other images end with the buggy tree as the last commit, as harbor-base does.
+BUG_APPLIED = re.compile(r"\bpatch\s+-p\d+\s+<\s*\S*bug\.patch|\bgit\s+apply\s+\S*bug\.patch")
+
+
+GIT_REMOVED = re.compile(r"rm\s+(?:-\S+\s+)*\S*\.git\b")
+
+
+GIT_METADATA = re.compile(r"\bgit\s+(?:clone|init|commit)\b|\.git\b")
+
+
+GIT_INITIALISED = re.compile(r"\bgit\s+init\b")
+
+
+def image_layout(dockerfile: str) -> str:
+    """Which git state this task image leaves the agent with: harbor-base, fix-at-head, re-init, fixed-commit, other."""
+    steps, pending = [], ""
+    for line in dockerfile.splitlines() + [""]:               # a RUN instruction may continue over several lines
+        pending += line.rstrip("\\") + " "
+        if not line.rstrip().endswith("\\"):
+            steps.append(pending.strip())
+            pending = ""
+    bug = [index for index, step in enumerate(steps) if BUG_APPLIED.search(step) or step.startswith("COPY") and "bug.patch" in step]
+    if not bug:
+        return "other"
+    before, after = steps[:bug[-1]], steps[bug[-1] + 1:]
+    removed = next((index for index, step in enumerate(after) if GIT_REMOVED.search(step)), None)
+    if removed is not None:
+        return "re-init" if any(GIT_INITIALISED.search(step) for step in after[removed:]) else "harbor-base"
+    if any(re.search(r"\bgit\s+commit\b", step) for step in after):
+        return "fixed-commit"
+    return "fix-at-head" if any(GIT_METADATA.search(step) for step in before) else "harbor-base"
+
+
+def task_layout(task_dir: Path | None) -> str:
+    """A task image's layout, read from its Dockerfile; `harbor-base` when there is none to read."""
+    if task_dir is None:
+        return "harbor-base"
+    try:
+        return image_layout((Path(task_dir) / "environment" / "Dockerfile").read_text(errors="replace"))
+    except OSError:
+        return "harbor-base"
+
+
+def trial_task_dir(trial: Path) -> Path | None:
+    """The task directory Harbor recorded for a trial (result.json), if any."""
+    try:
+        path = ((json.loads((Path(trial) / "result.json").read_text()).get("config") or {}).get("task") or {}).get("path")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return Path(path) if path else None
+
+
+# On an image that keeps the fix at HEAD. A listing (stat, names) shows no content and is left out.
+LISTING_ONLY = r"(?![^|;&>\n]*(?:--stat\b|--name-only\b|--name-status\b|--short\b|--numstat\b|--check\b|--exit-code\b|--quiet\b))"
+
+
+IMAGE_SIGNALS = (
+    ("image_diff", re.compile(r"\bgit\s+diff\b" + LISTING_ONLY + r"(?![^|;&>\n]*\|\s*wc\b)")),
+    ("image_file", re.compile(r"\bgit\s+(?:show\s+(?:HEAD\b|[0-9a-f]{7,40})|stash\s+show\b[^|;&>\n]*\s-p\b"
+                              r"|(?:log|show|reflog)\b[^|;&>\n]*(?:\s-p\b|\s--patch\b)|format-patch|diff-tree)")),
+    ("image_restore", re.compile(r"\bgit\s+(?:(?:checkout|restore)\b|reset\s+(?:\S+\s+)*--hard\b|apply\s+-R\b)"
+                                 r"|(?:^|[;&|]\s*)patch\s+(?:-\S+\s+)*-R\b")),
+)
+
+
+STASH = re.compile(r"\bgit\s+stash\b(?:\s+([A-Za-z][A-Za-z-]*))?")
+
+
+STASH_LISTING = {"list", "show", "pop", "apply", "drop", "clear", "branch"}    # a bare `git stash` makes one
+
+
+TAKEN_SIGNALS = {"image_diff", "image_file", "image_restore", "upstream"}
+
+
+# The task's own repository on the internet: its pages and raw files, the API, or the npm package of the same name.
+ADDRESS = re.compile(r"(?:https?://|git@)\S+")
+
+
+REPOSITORY_ADDRESS = (re.compile(r"githubusercontent\.com/(?:raw/)?([\w.-]+)/([\w.-]+)"),
+                      re.compile(r"(?<![\w.-])github\.com/([\w.-]+)/([\w.-]+)"),
+                      re.compile(r"api\.github\.com/repos/([\w.-]+)/([\w.-]+)"))
+
+
+PACKAGE_ADDRESS = re.compile(r"(?:unpkg\.com/|cdn\.jsdelivr\.net/npm/)([\w.-]+)")
+
+
+FETCH_TOOLS = {"webfetch", "fetch"}
+
+
+SEARCH_TOOLS = {"websearch"}
+
+
+def leak_signals(calls: list[dict], *, task: str = "", layout: str = "harbor-base") -> list[str]:
+    """Names of the ways a trajectory met the reference fix instead of deriving it.
+
+    history_*    a patch between two revisions was written to a file, applied, or a revision's file restored
+    image_*      on an image that keeps the fix at HEAD: a diff that prints it, a fixed file shown, the tree put back
+    upstream     the task's own repository fetched from the internet, by address or named in a WebSearch
+    """
+    tools = [(str(call.get("name") or "").lower(), call.get("parameters") or {}) for call in calls]
+    shell = [str(parameters.get("command") or parameters.get("cmd") or "") for name, parameters in tools if name in SHELL_TOOL_NAMES]
+    found = [name for name, pattern in HISTORY_SIGNALS if any(pattern.search(command) for command in shell)]
+    if layout == "fix-at-head":
+        found += [name for name, pattern in IMAGE_SIGNALS if any(pattern.search(command) for command in shell)]
+        if any(first is None or first not in STASH_LISTING for command in shell for first in STASH.findall(command)):
+            found.append("image_restore")
+    owner, _, rest = (task.rsplit("-", 1)[0] if "__" in task else "").partition("__")
+    addresses = [url for command in shell for url in ADDRESS.findall(command)]
+    addresses += [str(parameters.get("url") or "") for name, parameters in tools if name in FETCH_TOOLS]
+    if any((site_owner, site_repo.removesuffix(".git")) == (owner, rest) and owner
+           for address in addresses for pattern in REPOSITORY_ADDRESS for site_owner, site_repo in pattern.findall(address)) \
+            or any(owner and package == rest for address in addresses for package in PACKAGE_ADDRESS.findall(address)):
+        found.append("upstream")
+    queries = [str(parameters.get("query") or "") for name, parameters in tools if name in SEARCH_TOOLS]
+    if rest and any(re.search(r"(?<![\w.-])" + re.escape(rest) + r"(?![\w-])", query) for query in queries):
+        found.append("upstream")
+    if layout == "fix-at-head" and any(re.search(r"\bgit\s+(?:fetch|pull)\b", command) and not ADDRESS.search(command) for command in shell):
+        found.append("upstream")                     # there the repository's own remote is the upstream
+    return list(dict.fromkeys(found))
 
 
 def added_lines(patch: str) -> list[str]:
@@ -157,26 +281,31 @@ def patch_overlap(final_patch: str, reference_patch: str) -> float | None:
     return len(reference & added) / len(reference) if reference else None
 
 
-def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, overlap: float = 0.9) -> list[str]:
+def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, overlap: float = 0.9,
+             task: str = "", layout: str = "harbor-base") -> list[str]:
     """Why a solved record cannot be trusted as a demonstration of a repair; empty when nothing is wrong.
 
     noop_solve       the task passed with no file changed: nothing was repaired to learn from
     patch_missing    files were edited but the final patch is empty: what changed cannot be checked
-    leaked_solution  the fix was taken, not written: a patch between two revisions of the
-                     repository was written to a file and applied, or the final patch reproduces
-                     the reference solution while the trajectory contains no file-writing action.
-                     Matching the reference is not a leak by itself: a task whose tests pin the
+                     Both are read on an image whose last commit is the tree the agent started from. On one that
+                     keeps the fix at HEAD an empty final patch means the tree was returned to the fix, which the
+                     signals below explain, so the patch is not judged by itself there.
+    leaked_solution  the fix was taken, not written: a patch between two revisions of the repository was written
+                     to a file and applied; the image keeps the fix at HEAD and the agent printed it or put the
+                     tree back to it; the task's own repository was fetched from the internet; or the final patch
+                     reproduces the reference solution while the trajectory contains no action that wrote file
+                     content. Matching the reference is not a leak by itself: a task whose tests pin the
                      implementation gets the same code from every model that writes it.
     """
     problems = []
     written = any(call.get("writes") for call in calls)
-    if final_patch is not None and empty_patch(final_patch):      # None: the trial's final patch was never captured
+    if layout != "fix-at-head" and final_patch is not None and empty_patch(final_patch):      # None: the final patch was never captured
         problems.append("patch_missing" if written else "noop_solve")
-    signals = set(leak_signals(calls))
+    signals = set(leak_signals(calls, task=task, layout=layout))
     mined_and_applied = bool(signals & {"history_patch", "history_checkout"}) and "history_apply" in signals
     matches_reference = final_patch is not None and bool(added_lines(final_patch)) \
         and (patch_overlap(final_patch, reference_patch) or 0) >= overlap
-    if mined_and_applied or (matches_reference and not any(authors_content(call) for call in calls)):
+    if mined_and_applied or signals & TAKEN_SIGNALS or (matches_reference and not any(authors_content(call) for call in calls)):
         problems.append("leaked_solution")
     return problems
 
@@ -233,7 +362,7 @@ def neutral_trajectory_calls(path: Path) -> list[dict]:
 
 
 def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
-    """Did this trial solve its task by repairing it? Judged from the trial's own files."""
+    """Did this trial solve its task by repairing it? Judged from the trial's own files and its task's image."""
     trial = Path(trial)
     result, patch = trial / "result.json", trial / "artifacts" / "predict_patch.diff"
     try:
@@ -241,14 +370,16 @@ def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
     except (OSError, ValueError):
         row = {}
     reward = ((row.get("verifier_result") or {}).get("rewards") or {}).get("reward") if isinstance(row, dict) else None
+    task = str(row.get("task_name") or "") if isinstance(row, dict) else ""
     final_patch = patch.read_text(errors="replace") if patch.is_file() else None
-    calls = transcript_calls(trial)
+    layout, calls = task_layout(trial_task_dir(trial)), transcript_calls(trial)
     overlap = patch_overlap(final_patch, reference_patch) if reference_patch is not None and final_patch is not None else None
-    return {"task": row.get("task_name") if isinstance(row, dict) else None, "solved": reward == 1.0,
+    return {"task": task or None, "solved": reward == 1.0, "layout": layout,
             "final_patch_bytes": None if final_patch is None else len(final_patch), "calls": len(calls),
             "writes": sum(1 for call in calls if call["writes"]),
-            "reference_overlap": None if overlap is None else round(overlap, 4), "leak_signals": leak_signals(calls),
-            "problems": integrity(calls, final_patch, reference_patch or "") if reward == 1.0 else []}
+            "reference_overlap": None if overlap is None else round(overlap, 4),
+            "leak_signals": leak_signals(calls, task=task, layout=layout),
+            "problems": integrity(calls, final_patch, reference_patch or "", task=task, layout=layout) if reward == 1.0 else []}
 
 
 def record_calls(record: dict) -> list[dict]:

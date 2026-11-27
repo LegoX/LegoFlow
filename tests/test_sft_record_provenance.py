@@ -1,8 +1,13 @@
 """scripts/sft_record_provenance.py: what the fix of a solved trial is made of, and whether its record
 reproduces the calls the scaffold accepted.
+
+The curator's task images clone the fixed commit and apply bug.patch to the working tree. What the Dockerfile
+leaves of .git decides what an agent can read: on most images it is deleted and Harbor commits the buggy tree
+itself; on some HEAD is still the fix, and `git diff` prints it reversed.
 """
 
 from __future__ import annotations
+
 import importlib.util
 import json
 import sys
@@ -13,22 +18,6 @@ spec = importlib.util.spec_from_file_location("sft_record_provenance", ROOT / "s
 provenance = importlib.util.module_from_spec(spec)
 sys.modules.setdefault(spec.name, provenance)
 spec.loader.exec_module(provenance)
-
-
-def a_transcript(trial: Path, calls: list[tuple[str, dict]], failed: set[int] = frozenset()) -> None:
-    """A Claude Code transcript: one JSON line per event; tool calls are blocks of assistant messages.
-    The calls in `failed` came back with an error."""
-    (trial / "agent").mkdir(parents=True)
-    lines = [json.dumps({"type": "system", "text": "x"})]
-    lines += [json.dumps({"type": "assistant", "message": {"content": [
-        {"type": "thinking", "thinking": "hmm"}, {"type": "tool_use", "id": f"toolu_{index:02d}", "name": name, "input": input_}]}})
-        for index, (name, input_) in enumerate(calls)]
-    lines += [json.dumps({"type": "user", "message": {"content": [
-        {"type": "tool_result", "tool_use_id": f"toolu_{index:02d}", "content": "<tool_use_error>File has not been read yet." if index in failed else "ok",
-         **({"is_error": True} if index in failed else {})} for index in range(len(calls))]}}),
-        json.dumps({"type": "assistant", "message": {"content": "plain text, not a list"}}),
-        json.dumps({"type": "result", "subtype": "success"})]
-    (trial / "agent" / "claude-code.txt").write_text("{not json at all\n" + "\n".join(lines) + "\n")
 
 
 def test_tool_calls_are_found_and_the_ones_that_rewrite_files_are_told_from_the_rest():
@@ -85,6 +74,92 @@ def test_integrity_names_why_a_solved_record_cannot_be_trusted():
     assert provenance.integrity([edit], "+int b;\n", "+int z;\n") == []
 
 
+CLONED_AT_FIX = ("FROM x\nRUN git clone https://github.com/o/r.git src && cd src && git checkout --detach FETCH_HEAD\n"
+                 "RUN git reset --hard\nCOPY bug.patch /tmp/bug.patch\nRUN patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\n")
+
+
+def test_the_image_layout_says_whether_the_reference_fix_is_reachable_from_the_container():
+    """The curator's images clone the fixed commit and apply bug.patch to the working tree. What is left of .git
+    afterwards decides whether `git diff` shows the agent the fix."""
+    assert provenance.image_layout(CLONED_AT_FIX) == "fix-at-head"                                   # 66 tasks of the pool: HEAD is the fix
+    assert provenance.image_layout(CLONED_AT_FIX + "RUN rm -rf /app/src/.git\n") == "harbor-base"      # 4,785: Harbor commits the buggy tree itself
+    assert provenance.image_layout(CLONED_AT_FIX + "RUN cd /app/src && rm -rf .git && git init && \\\n    git add -A && git commit -m baseline\n") == "re-init"
+    assert provenance.image_layout(CLONED_AT_FIX + "RUN git add -A && git commit -m base\n") == "fixed-commit"
+    copied_in = "FROM x\n# Apply bug.patch to revert to the buggy state\nCOPY bug.patch /tmp/bug.patch\nRUN patch -p1 -f < /tmp/bug.patch || true\n"
+    assert provenance.image_layout(copied_in) == "harbor-base"        # the source was not cloned: there is no .git to keep
+    assert provenance.image_layout("FROM x\nRUN pip install r\n") == "other"
+    assert provenance.task_layout(Path("/tmp/does-not-exist-anywhere")) == provenance.task_layout(None) == "harbor-base"   # no Dockerfile to read
+
+
+def bash(command: str) -> dict:
+    return {"name": "Bash", "parameters": {"command": command}}
+
+
+def test_signals_name_where_the_fix_could_have_come_from():
+    task = "0no-co__gql.tada-128"
+    # an image that keeps the fix at HEAD: the working tree's diff against it is the fix reversed
+    assert provenance.leak_signals([bash("git diff --stat && git diff -- src/x.ts")], layout="fix-at-head") == ["image_diff"]
+    assert provenance.leak_signals([bash("git show HEAD:src/api.ts")], layout="fix-at-head") == ["image_file"]
+    assert provenance.leak_signals([bash("git checkout HEAD -- src/a.ts deps/b.h")], layout="fix-at-head") == ["image_restore"]
+    assert provenance.leak_signals([bash("git stash && go test ./...; git stash pop")], layout="fix-at-head") == ["image_restore"]
+    for listing in ["git diff --stat", "git diff --name-only HEAD", "git diff main harbor-baseline --stat", "git show --stat HEAD",
+                    "git log --oneline -5", "git diff | wc -l", "git stash list", "git status"]:
+        assert provenance.leak_signals([bash(listing)], layout="fix-at-head") == []
+    # the same commands where HEAD is the buggy tree that Harbor committed: the agent's own work, or nothing
+    for command in ["git diff", "git diff --stat && git diff", "git show HEAD:src/api.ts", "git stash", "git checkout -- src/a.ts",
+                    "git log --oneline -3 && git status", "git add -A && git diff --cached"]:
+        assert provenance.leak_signals([bash(command)], task=task, layout="harbor-base") == []
+    # the task's own repository fetched from the internet, from any image and through any tool
+    fetch = [bash("curl -sL https://raw.githubusercontent.com/0no-co/gql.tada/main/src/api.ts | head -40")]
+    assert provenance.leak_signals(fetch, task=task) == ["upstream"] and provenance.leak_signals(fetch, task=task, layout="fix-at-head") == ["upstream"]
+    assert provenance.leak_signals([{"name": "WebFetch", "parameters": {"url": "https://github.com/0no-co/gql.tada/blob/main/src/api.ts"}}], task=task) == ["upstream"]
+    assert provenance.leak_signals([{"name": "WebFetch", "parameters": {"url": "https://unpkg.com/gql.tada@1.4.0/dist/gql-tada.d.ts"}}], task=task) == ["upstream"]
+    assert provenance.leak_signals([{"name": "WebSearch", "parameters": {"query": "gql.tada readFragment generic type parameter overload"}}], task=task) == ["upstream"]
+    assert provenance.leak_signals([{"name": "WebFetch", "parameters": {"url": "https://www.typescriptlang.org/docs/handbook/generics.html"}}], task=task) == []
+    assert provenance.leak_signals([bash("git clone https://github.com/google/googletest.git /tmp/gt")], task=task) == []
+    # a path or an import that merely spells the repository's name is not a fetch
+    for command in ['cat > x.go <<\'EOF\'\nimport "github.com/0no-co/gql.tada/dist"\nEOF', "find /go/pkg/mod/github.com/0no-co/gql.tada -type f",
+                    "ls /app/gopath/src/github.com/0no-co/gql.tada", "git init -q --bare remote.git && git clone -q remote.git work", "git pull"]:
+        assert provenance.leak_signals([bash(command)], task=task) == []
+    assert provenance.leak_signals([bash("git pull")], task=task, layout="fix-at-head") == ["upstream"]     # there the remote is the upstream itself
+    assert provenance.leak_signals(fetch) == []                                                          # no task named: nothing to compare the address with
+
+
+def test_integrity_reads_the_final_patch_by_the_image_the_task_ran_on():
+    edit = {"name": "Edit", "parameters": {"file_path": "x.c"}, "writes": True}
+    restored = [{"name": "bash", "parameters": {"command": "git checkout HEAD -- a.c b.c"}, "writes": False}]
+    looked = [{"name": "Bash", "parameters": {"command": "git diff"}, "writes": False}, edit]
+    assert provenance.integrity([], "", "") == ["noop_solve"]                                   # HEAD is the tree the agent started from: nothing changed
+    assert provenance.integrity(restored, "", "", layout="fix-at-head") == ["leaked_solution"]  # HEAD is the fix: an empty patch means it was put back
+    assert provenance.integrity(looked, "+int b;\n", "+int z;\n", layout="fix-at-head") == ["leaked_solution"]
+    assert provenance.integrity(looked, "+int b;\n", "+int z;\n") == []                       # elsewhere `git diff` shows the agent its own work
+    assert provenance.integrity([edit], "+int b;\n", "+int z;\n", layout="fix-at-head") == []
+    assert provenance.integrity([edit], "", "", layout="fix-at-head") == []                     # written out exactly as the reference has it
+    fetched = [{"name": "WebFetch", "parameters": {"url": "https://raw.githubusercontent.com/0no-co/gql.tada/main/src/api.ts"}}, edit]
+    assert provenance.integrity(fetched, "+export const a = 1;\n", "+export const a = 1;\n", task="0no-co__gql.tada-128") == ["leaked_solution"]
+    assert provenance.integrity(fetched, "+export const a = 1;\n", "+export const a = 1;\n") == []
+
+
+def test_a_trial_is_judged_on_the_image_its_task_ran_on(tmp_path):
+    for task, tail, calls, patch in (
+            ("h2o__h2o-2061", "", [("bash", {"command": "git checkout HEAD -- a.c b.c"})], ""),
+            ("gophish__gophish-1940", "RUN rm -rf /app/src/.git\n",
+             [("Bash", {"command": "git diff --stat && git diff"})] * 2 + [("Edit", {"file_path": "a.go"})], "+func f() {}\n")):
+        environment = tmp_path / "pool" / task / "environment"
+        environment.mkdir(parents=True)
+        (environment / "Dockerfile").write_text(CLONED_AT_FIX + tail)
+        trial = tmp_path / f"{task[:30]}__abcdef1"
+        a_transcript(trial, calls)
+        (trial / "artifacts").mkdir()
+        (trial / "artifacts" / "predict_patch.diff").write_text(patch)
+        (trial / "result.json").write_text(json.dumps({"task_name": task, "verifier_result": {"rewards": {"reward": 1.0}},
+                                                       "config": {"task": {"path": str(tmp_path / "pool" / task)}}}))
+    kept = provenance.trial_integrity(tmp_path / "h2o__h2o-2061__abcdef1", "")
+    assert (kept["layout"], kept["leak_signals"], kept["problems"]) == ("fix-at-head", ["image_restore"], ["leaked_solution"])
+    clean = provenance.trial_integrity(tmp_path / "gophish__gophish-1940__abcdef1", "")
+    assert (clean["layout"], clean["problems"]) == ("harbor-base", [])
+
+
 def test_a_fix_that_matches_the_reference_is_not_a_leak_when_the_agent_wrote_it():
     """A task whose tests pin the implementation gets the same code from every model. Four solves of one
     such task matched the reference at 90-100% and each was written with edit calls."""
@@ -92,6 +167,22 @@ def test_a_fix_that_matches_the_reference_is_not_a_leak_when_the_agent_wrote_it(
     same = "+int b;\n+int c;\n+int d;\n"
     assert provenance.integrity(written, same, same) == []
     assert provenance.integrity([], "", "", ) == ["noop_solve"] and provenance.integrity(written, "", "") == ["patch_missing"]
+
+
+def a_transcript(trial: Path, calls: list[tuple[str, dict]], failed: set[int] = frozenset()) -> None:
+    """A Claude Code transcript: one JSON line per event; tool calls are blocks of assistant messages.
+    The calls in `failed` came back with an error."""
+    (trial / "agent").mkdir(parents=True)
+    lines = [json.dumps({"type": "system", "text": "x"})]
+    lines += [json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "hmm"}, {"type": "tool_use", "id": f"toolu_{index:02d}", "name": name, "input": input_}]}})
+        for index, (name, input_) in enumerate(calls)]
+    lines += [json.dumps({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": f"toolu_{index:02d}", "content": "<tool_use_error>File has not been read yet." if index in failed else "ok",
+         **({"is_error": True} if index in failed else {})} for index in range(len(calls))]}}),
+        json.dumps({"type": "assistant", "message": {"content": "plain text, not a list"}}),
+        json.dumps({"type": "result", "subtype": "success"})]
+    (trial / "agent" / "claude-code.txt").write_text("{not json at all\n" + "\n".join(lines) + "\n")
 
 
 def test_tool_calls_are_read_from_a_claude_code_trial_transcript(tmp_path):

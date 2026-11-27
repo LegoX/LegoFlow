@@ -8,7 +8,8 @@ the platform it runs on. A cell with few repositories behind it says little, so 
 backed off to the wider cell it sits in.
 
   usable     a trial that solved the task and whose record passes the integrity checks
-             (scripts/lf_supervised_view.py: not a no-op, not a fix taken from the repository)
+             (scripts/sft_record_provenance.py: not a no-op, and its fix neither read from the task
+             image nor fetched from the upstream repository)
   assigned   a task rolled out once under one scaffold, however many trials Harbor needed for it
   rate       (1 + usable) / (2 + assigned) in a cell, taken from the narrowest cell that at
              least --min-repos independent repositories support

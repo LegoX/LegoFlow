@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,11 +21,12 @@ spec = importlib.util.spec_from_file_location("lf_supervised_view", ROOT / "scri
 view = importlib.util.module_from_spec(spec)
 sys.modules.setdefault(spec.name, view)
 spec.loader.exec_module(view)
-
 spec_provenance = importlib.util.spec_from_file_location("sft_record_provenance", ROOT / "scripts" / "sft_record_provenance.py")
 provenance = importlib.util.module_from_spec(spec_provenance)
 sys.modules.setdefault(spec_provenance.name, provenance)
 spec_provenance.loader.exec_module(provenance)
+
+
 class CharTokenizer:
     """One token per character; offsets are the characters' spans."""
 
@@ -346,8 +348,8 @@ def test_the_port_matches_the_trainer_encoder_on_the_records_on_disk():
     import types
 
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    from llamafactory.data.template import get_template_and_fix_tokenizer
     from llamafactory.data.processor.supervised import SupervisedDatasetProcessor
+    from llamafactory.data.template import get_template_and_fix_tokenizer
     from transformers import AutoTokenizer
     try:
         from llamafactory.hparams.data_args import DataArguments
@@ -376,3 +378,9 @@ def test_the_port_matches_the_trainer_encoder_on_the_records_on_disk():
                 assert (seen["input_ids"], seen["labels"]) == (real_ids, real_labels), (record["_instance_id"], cutoff)
                 compared += 1
         assert compared >= 17
+
+
+def test_the_view_still_runs_as_a_command():
+    """It is loaded by path from other scripts, which does not need its main guard; the command line does."""
+    out = subprocess.run([sys.executable, str(ROOT / "scripts" / "lf_supervised_view.py"), "--help"], capture_output=True, text=True)
+    assert out.returncode == 0 and "usage: lf_supervised_view.py" in out.stdout, out.stderr

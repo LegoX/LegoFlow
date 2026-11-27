@@ -274,7 +274,8 @@ def test_a_task_that_was_passed_without_a_repair_is_banded_invalid_and_left_out_
     assert proc.returncode == 0, proc.stderr
     report = json.loads(out.read_text())
     assert report["bands"]["h__noop-8"] == {"band": "invalid", "trials": 2, "solved": 1, "timeouts": 0, "environment_failures": 0,
-                                            "agent_errors": 0, "bad_passes": 1, "bad_pass_reasons": {"noop_solve": 1}}
+                                            "agent_errors": 0, "bad_passes": 1, "bad_pass_reasons": {"noop_solve": 1},
+                                            "tainted_passes": 0, "tainted_pass_reasons": {}}
     assert report["bands"]["i__clean-9"]["band"] == "unknown" and report["bands"]["i__clean-9"]["bad_passes"] == 0
     assert report["band_counts"] == {"invalid": 1, "unknown": 1}
     # the curator's selector leaves such tasks out, and says so
@@ -287,6 +288,30 @@ def test_a_task_that_was_passed_without_a_repair_is_banded_invalid_and_left_out_
     assert "invalid" not in report["frontier_bands"]["selected"]
     chosen = select(pool, "--count", "60", "--bands", str(bands), dry=False)     # the whole pool: still without the two
     assert len(chosen) == 54 and not {"acme__pyproj-100", "acme__pyproj-101"} & set(chosen)
+
+
+def test_a_pass_that_took_the_fix_from_somewhere_is_left_out_of_the_evidence_about_the_task(pool, tmp_path):
+    """Such a task is sound: the trial's pass says neither that the agent can solve it nor that there is a record to train on."""
+    jobs, tasks = tmp_path / "jobs", tmp_path / "tasks"
+    copied = jobs / "j1" / "j__copied-10__abcdef1"
+    (copied / "artifacts").mkdir(parents=True)
+    (copied / "artifacts" / "predict_patch.diff").write_text("+int b;\n")     # the reference, line for line, written by nobody
+    (copied / "result.json").write_text(json.dumps({"task_name": "j__copied-10", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    (tasks / "j__copied-10" / "solution").mkdir(parents=True)
+    (tasks / "j__copied-10" / "solution" / "fix.patch").write_text("+int b;\n")
+    trial(jobs / "j1", "j__copied-10", 0.0, name="2")
+    trial(jobs / "j1", "j__copied-10", 0.0, name="3")
+    trial(jobs / "j1", "k__frontier-11", 1.0)                                    # an older trial without a patch: evidence as before
+    trial(jobs / "j1", "k__frontier-11", 0.0, name="2")
+    out = tmp_path / "bands.json"
+    proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--tasks-dir", str(tasks),
+                           "--out", str(out)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(out.read_text())
+    assert report["bands"]["j__copied-10"] == {"band": "impossible", "trials": 2, "solved": 0, "timeouts": 0, "environment_failures": 0,
+                                               "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {},
+                                               "tainted_passes": 1, "tainted_pass_reasons": {"leaked_solution": 1}}
+    assert report["bands"]["k__frontier-11"]["band"] == "frontier" and report["bands"]["k__frontier-11"]["tainted_passes"] == 0
 
 
 def test_bands_need_results(tmp_path):

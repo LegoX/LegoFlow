@@ -125,8 +125,9 @@ A solved rollout is not yet training data. Before the merge, the `sft` stage
 judges every converted record against the Trainer's own preprocessing
 (`RSI_RECORD_ADMISSION=off|shadow|apply`, default `shadow`): a record longer than
 the Trainer's cutoff loses the repair at its end, and a solved rollout can be a
-no-op or a fix lifted from the repository's history. The first round's seven
-records were all unusable as they stood.
+no-op, or its fix read from the task image's git history or fetched from the
+upstream repository. The first round's seven records were all unusable as they
+stood.
 
 Two analysis tools stand where the training signal will be once there are GPUs:
 `scripts/task_yield.py` estimates, per language, scaffold and platform, how often a

@@ -14,11 +14,15 @@ each task (legoflow.frontier_bands.v1):
   unknown     not enough evidence yet (unexplored, or mostly trials that never
               got to the end)
   invalid     passed at least once without a repair to learn from: the task passed
-              with no file changed, or the fix was taken from the repository's own
-              history (scripts/sft_record_provenance.py at the repository root judges
-              each solved trial from its final patch and its tool calls). Such a
-              task teaches nothing and its passes do not count; the curator leaves
-              it out of every pool. The reasons travel with the band.
+              with no file changed (scripts/sft_record_provenance.py at the repository root judges
+              each solved trial from its final patch and its tool calls). Such a task teaches
+              nothing and its passes do not count; the curator leaves it out of every pool.
+              The reasons travel with the band.
+
+A pass whose fix was taken from somewhere - the reference solution left in the task image's git
+history, or the task's own repository fetched from the internet - is counted as a `tainted_pass`
+with its reason and left out of everything else: the task is sound, but that pass says neither
+that the agent can solve it nor that there is a record to train on.
 
 Only a trial in which the agent ran to completion is evidence that a task
 cannot be solved. A trial that hit the time limit, crashed or lost its
@@ -68,11 +72,12 @@ def load_view():
 
 
 def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, dict]:
-    """Per task: trial counts by outcome over every trial of every job, and how many passes were not repairs."""
+    """Per task: trial counts by outcome over every trial of every job, passes that were no repair, passes that took the fix."""
     view = load_view()
     references = {path.parent.parent.name: path for path in tasks_dir.glob("*/solution/fix.patch")} if tasks_dir else {}
     tasks: dict[str, dict] = collections.defaultdict(
-        lambda: {"trials": 0, "solved": 0, "timeouts": 0, "environment_failures": 0, "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {}})
+        lambda: {"trials": 0, "solved": 0, "timeouts": 0, "environment_failures": 0, "agent_errors": 0,
+                 "bad_passes": 0, "bad_pass_reasons": {}, "tainted_passes": 0, "tainted_pass_reasons": {}})
     for job in jobs:
         for result_path in sorted(job.glob("*/result.json")):
             try:
@@ -93,6 +98,12 @@ def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, di
             if reward == 1.0:
                 reference = references.get(task)
                 problems = view.trial_integrity(result_path.parent, reference.read_text(errors="replace") if reference else None)["problems"]
+                if problems == ["leaked_solution"]:    # the task is sound; this trial is no evidence about it
+                    entry["trials"] -= 1
+                    entry["solved"] -= 1
+                    entry["tainted_passes"] += 1
+                    entry["tainted_pass_reasons"]["leaked_solution"] = entry["tainted_pass_reasons"].get("leaked_solution", 0) + 1
+                    continue
                 if problems:
                     entry["bad_passes"] += 1
                     for problem in problems:

@@ -11,7 +11,9 @@ none of them shows in the verifier's reward or in the converter's rule score:
   it solved nothing         the task passed with no file changed (noop_solve), or files were
                             edited but the final patch is empty (patch_missing).
   the fix was not written   the agent took it out of the repository's history and applied it,
-                            or its final patch reproduces the reference solution (leaked_solution).
+                            read it from a task image that keeps it at HEAD, fetched the task's own
+                            repository from the internet, or its final patch reproduces the reference
+                            solution without any action that wrote file content (leaked_solution).
 
 A record that lost edits (lost_edits) is converted again from its trial's last logged request
 by scripts/reconvert_record.py before it is judged, so that the calls that succeeded alongside a

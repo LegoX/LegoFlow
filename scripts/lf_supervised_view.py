@@ -31,7 +31,8 @@ from pathlib import Path
 # Loaded by path by the scripts that use it, so the module beside it is made importable the same way.
 sys.path.append(str(Path(__file__).resolve().parent))
 from sft_record_provenance import (  # noqa: E402
-    TOOL_RESPONSE, digest, fidelity, integrity, leak_signals, parse_tool_calls, patch_overlap, transcript_calls,
+    TOOL_RESPONSE, digest, fidelity, integrity, leak_signals, parse_tool_calls, patch_overlap, task_layout, transcript_calls,
+    trial_task_dir,
 )
 
 IGNORE_INDEX = -100
@@ -357,22 +358,22 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
                  for call in parse_tool_calls(message.get("content") or "")]
         row["edits_detected"] = sum(1 for call in calls if call["writes"])
         solved = solved_by_task.get(instance, [])
-        if solved:                                  # with the trial's own patch: is the record a repair at all?
-            patch = solved[-1] / "artifacts" / "predict_patch.diff"
+        if solved:                                  # with the trial it came from: is the record a repair at all?
+            # A task solved by more than one trial was converted from one of them: the trial whose accepted calls
+            # the record reproduces best. Its patch and its task's image judge the record.
+            row["fidelity"], trial = max(((fidelity(transcript_calls(trial), calls), trial) for trial in solved),
+                                         key=lambda pair: pair[0]["recall"] or 0)
+            row["trial"] = str(trial)
+            patch = trial / "artifacts" / "predict_patch.diff"
             final_patch = patch.read_text(errors="replace") if patch.is_file() else None
             reference = tasks_dir / instance / "solution" / "fix.patch" if tasks_dir else None
             reference_patch = reference.read_text(errors="replace") if reference and reference.is_file() else ""
+            layout = task_layout(tasks_dir / instance if tasks_dir else trial_task_dir(trial))
             overlap_with_reference = patch_overlap(final_patch, reference_patch)
-            row["integrity"] = integrity(calls, final_patch, reference_patch, overlap=overlap)
+            row["integrity"] = integrity(calls, final_patch, reference_patch, overlap=overlap, task=instance, layout=layout)
             row["final_patch_bytes"] = None if final_patch is None else len(final_patch)
             row["reference_overlap"] = None if overlap_with_reference is None else round(overlap_with_reference, 4)
-            row["leak_signals"] = leak_signals(calls)
-            # The record against what the scaffold accepted. A task solved by more than one trial
-            # was converted from one of them: the trial it matches best is the one it came from.
-            matches = [(fidelity(transcript_calls(trial), calls), trial) for trial in solved]
-            if matches:
-                row["fidelity"], trial = max(matches, key=lambda pair: pair[0]["recall"] or 0)
-                row["trial"] = str(trial)
+            row["leak_signals"] = leak_signals(calls, task=instance, layout=layout)
         verdict = decide(tokenizer, record.get("messages") or [], cutoff_len)
         row.update({key: value for key, value in verdict.items() if key not in ("action", "reason")})
         if row.get("integrity"):
