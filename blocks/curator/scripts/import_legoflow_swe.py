@@ -19,7 +19,8 @@ no LLM, no network beyond the one Hugging Face download.
 
 What it does per task:
   * minimal static validation (task.toml parses; the declared file set exists
-    and is non-empty where a file must carry content)
+    and is non-empty where a file must carry content; the image does not keep
+    the reference fix at HEAD, which `git diff` would show the agent)
   * maps the language from task.toml `metadata.tags` (the 4-tag schema's
     first tag) into the existing `artifacts/swe_tasks/{lang}-cc/` pool layout
   * copies the task directory in (never overwriting a locally curated task)
@@ -45,6 +46,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -201,7 +203,8 @@ def validate_task_dir(task_dir: Path) -> str | None:
 
     The publisher verified these tasks against Oracle/NOP before shipping;
     re-running Docker here would burn ~15 min per task for signal we already
-    have, so this checks only that the declared layout is intact.
+    have, so this checks only that the declared layout is intact, and that
+    the image does not keep the reference fix within the agent's reach.
     """
     toml_path = task_dir / "task.toml"
     if not toml_path.is_file():
@@ -229,7 +232,17 @@ def validate_task_dir(task_dir: Path) -> str | None:
     for rel in REQUIRED_NON_EMPTY:
         if (task_dir / rel).stat().st_size == 0:
             return f"empty {rel}"
+    if _image_layout((task_dir / "environment" / "Dockerfile").read_text(errors="replace")) == "fix-at-head":
+        return "image keeps the reference fix at HEAD: the Dockerfile leaves .git as the clone made it after applying bug.patch"
     return None
+
+
+def _image_layout(dockerfile: str) -> str:
+    """Which git state an image leaves the agent with (scripts/sft_record_provenance.py at the repository root)."""
+    spec = importlib.util.spec_from_file_location("import_provenance", BLOCK_DIR.parent.parent / "scripts" / "sft_record_provenance.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.image_layout(dockerfile)
 
 
 def iter_subset_dirs(source_root: Path, subset: str) -> list[Path]:

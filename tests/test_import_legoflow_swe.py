@@ -219,6 +219,24 @@ def test_invalid_and_unmappable_tasks_skipped_with_reason(tmp_path):
     assert manifest["counts"]["skipped"] == 2
 
 
+def test_a_task_whose_image_keeps_the_fix_at_head_is_skipped_with_reason(tmp_path):
+    """The curator's images clone the fixed commit and apply bug.patch to the working tree. One that then
+    leaves .git as the clone made it shows the agent the fix with `git diff`; every solved trial on such an
+    image in the first round took it."""
+    dataset = make_dataset(tmp_path / "dataset")
+    write_task(dataset / "tasks", "ownerf__repof-606", ["python", "library", "x", "y"])
+    (dataset / "tasks" / "ownerf__repof-606" / "environment" / "Dockerfile").write_text(
+        "FROM python:3.11-slim\nWORKDIR /app\n"
+        "RUN git clone https://github.com/o/r.git src && cd src && git checkout --detach FETCH_HEAD\n"
+        "COPY bug.patch /tmp/bug.patch\nRUN patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\n", encoding="utf-8")
+    pool, attach_dir = tmp_path / "pool", tmp_path / "attach"
+    result = run_import(pool, attach_dir, dataset_dir=dataset)
+    assert result.returncode == 0, result.stderr
+    reasons = {e["task_id"]: e["reason"] for e in attach_manifest(attach_dir)["skipped"]}
+    assert "fix at HEAD" in reasons["ownerf__repof-606"]
+    assert not (pool / "py-cc" / "ownerf__repof-606").exists() and "ownerf__repof-606" not in read_manifest(pool, "py")
+
+
 def test_import_is_idempotent(tmp_path):
     dataset = make_dataset(tmp_path / "dataset")
     pool, attach_dir = tmp_path / "pool", tmp_path / "attach"
