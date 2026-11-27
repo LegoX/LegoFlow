@@ -102,6 +102,20 @@ path, consumed by the curator's trained-supply check. The receipt lists the
 trained task ids (`instances`, from the LF records' `_instance_id`) so the
 curator can count SFT data per tag.
 
+## What a long record becomes
+
+LLaMA-Factory encodes a conversation turn by turn from its first turn and stops
+at `training.cutoff_len`; the rest of the record is dropped. An agent
+trajectory's first turns are its search and its last are its repair, so a
+solved rollout longer than the cutoff trains on the search and never on the
+fix. With this block's default (`qwen3_5`, 131,072) none of the first round's
+seven records, 153k–516k tokens each, would have shown the student an edit.
+Before a merge the Tracer measures each record against this block's own
+template and cutoff (`scripts/lf_supervised_view.py` at the repository root,
+`blocks/tracer/scripts/admit_sft_records.py`); the two must be kept in step
+when `training.template`, `training.cutoff_len` or `training.mask_history`
+changes, because only the first two are ported and `mask_history` is not.
+
 ## Dashboard
 
 `dashboard/` is a real-time, read-only web UI (React + a Python `server.py`) for
