@@ -38,6 +38,9 @@ Usage:
   python3 scripts/build_pool_feedback.py --out artifacts/pool_feedback/frontier_bands.json \
       [--jobs NAME ...] [--min-trials 2]
 With no --jobs every job directory under runtime_info.input.harbor_job.jobs_dir is read.
+--add-jobs NAME ... bands over those jobs and those already recorded in the output file, so
+that the bands accumulate from one round to the next (a band describes the harness that
+produced the trials: add jobs of a comparable harness).
 """
 
 from __future__ import annotations
@@ -148,6 +151,8 @@ def build(jobs: list[Path], min_trials: int, tasks_dir: Path | None = None) -> d
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--jobs", nargs="*", default=None, help="tracer job names (default: every job under jobs_dir)")
+    parser.add_argument("--add-jobs", nargs="*", metavar="NAME",
+                        help="band over these jobs and those already recorded in --out: a task not rolled out in this round keeps what earlier ones showed")
     parser.add_argument("--jobs-dir", default=None, type=Path, help="override runtime_info.input.harbor_job.jobs_dir")
     parser.add_argument("--config", default=None, type=Path, help="tracer config naming the jobs directory")
     parser.add_argument("--min-trials", type=int, default=2, help="scored trials a task needs before it leaves `unknown`")
@@ -167,6 +172,15 @@ def main() -> int:
     if missing:
         print(f"ERROR: job dir(s) not found: {', '.join(missing)}", file=sys.stderr)
         return 2
+    if args.add_jobs is not None:
+        earlier = []
+        if args.out.is_file():
+            try:
+                earlier = [Path(job).name for job in (json.loads(args.out.read_text(encoding="utf-8")).get("jobs") or [])]
+            except (OSError, ValueError, AttributeError) as exc:
+                print(f"WARNING: cannot read the jobs already recorded in {args.out} ({exc})", file=sys.stderr)
+        names = sorted(set(earlier) | set(args.add_jobs))
+        jobs = [root / name for name in names if (root / name).is_dir()]      # a job directory that is gone is dropped
     report = build(jobs, args.min_trials, args.tasks_dir)
     if not report["bands"]:
         print(f"ERROR: no trial results under {', '.join(str(job) for job in jobs) or root}", file=sys.stderr)

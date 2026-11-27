@@ -185,6 +185,12 @@ case "$STAGE" in
     # read from its profile, the values its training YAML is generated from.
     admission="${RSI_RECORD_ADMISSION:-shadow}"
     [[ "$admission" =~ ^(off|shadow|apply)$ ]] || die "RSI_RECORD_ADMISSION must be off, shadow or apply (got '$admission')"
+    # What the rollouts showed about each task, for the next round's pool: this round's Tracer jobs and every
+    # earlier one. Without a trial to read there is nothing to band.
+    band_args=(--tasks-dir "${RSI_TASKS_DIR:-$curator/artifacts/merged_swe_tasks}")
+    [[ -d "$curator/artifacts/merged_swe_tasks" || -n "${RSI_TASKS_DIR:-}" ]] || band_args=()
+    run "$tracer" "" python3 scripts/build_pool_feedback.py --add-jobs ${jobs//,/ } ${band_args[@]+"${band_args[@]}"} \
+        --out artifacts/pool_feedback/frontier_bands.json || say "no task bands written (nothing to band yet)"
     admitted=()
     if [[ "$admission" != off ]]; then
         template="qwen3_5" cutoff="131072"

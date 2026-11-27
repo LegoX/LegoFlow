@@ -331,6 +331,24 @@ def test_a_task_with_a_clean_solve_is_not_made_invalid_by_one_pass_that_was_no_r
     assert (mixed["band"], mixed["solved"], mixed["bad_passes"]) == ("frontier", 2, 1)      # solved in 2 of 3 trials, one of them no repair
 
 
+def test_bands_grow_with_each_round_s_jobs_and_keep_what_earlier_rounds_showed(tmp_path):
+    """A task not rolled out in this round keeps the band its earlier trials earned; a job directory that is
+    gone is dropped."""
+    jobs, out = tmp_path / "jobs", tmp_path / "bands.json"
+    trial(jobs / "j1", "a__saturated-1", 1.0)
+    subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--jobs", "j1", "--out", str(out)], capture_output=True, text=True)
+    trial(jobs / "j2", "a__saturated-1", 0.0)
+    trial(jobs / "j2", "b__unknown-2", 0.0)
+    proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--add-jobs", "j2", "j1-gone",
+                           "--out", str(out)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(out.read_text())
+    assert [Path(job).name for job in report["jobs"]] == ["j1", "j2"]                    # the one that no longer exists is dropped
+    assert report["bands"]["a__saturated-1"] == {"band": "frontier", "trials": 2, "solved": 1, "timeouts": 0, "environment_failures": 0,
+                                                  "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {}, "tainted_passes": 0, "tainted_pass_reasons": {}}
+    assert report["bands"]["b__unknown-2"]["band"] == "unknown"
+
+
 def test_bands_need_results(tmp_path):
     (tmp_path / "jobs" / "empty").mkdir(parents=True)
     proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(tmp_path / "jobs"),

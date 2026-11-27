@@ -57,6 +57,9 @@ def tree(tmp_path):
                         ("evaluator", "build_weakness_report.py")):
         write(tmp_path / "blocks" / block / "scripts" / name, PY_STUB, executable=True)
     write(tmp_path / "blocks" / "tracer" / "scripts" / "admit_sft_records.py", STUB_ADMIT, executable=True)
+    write(tmp_path / "blocks" / "tracer" / "scripts" / "build_pool_feedback.py",                        # the task bands are built by the real script
+          (REPO / "blocks" / "tracer" / "scripts" / "build_pool_feedback.py").read_text())
+    write(tmp_path / "scripts" / "sft_record_provenance.py", (REPO / "scripts" / "sft_record_provenance.py").read_text())
     shutil.copy2(REPO / "blocks" / "tracer" / "scripts" / "merge_sft_data.py", tmp_path / "blocks" / "tracer" / "scripts" / "merge_sft_data.py")
     shutil.copytree(REPO / "blocks" / "tracer" / "dashboard", tmp_path / "blocks" / "tracer" / "dashboard",
                     ignore=shutil.ignore_patterns("__pycache__", ".cache", "site"))
@@ -84,7 +87,7 @@ def tracer_jobs(tmp_path: Path) -> None:
     for job, record_id in (("tr-20260101000000", "owner__repo-1"), ("tr-20260101000000-rpr1", "owner__repo-2")):
         (jobs / job).mkdir(parents=True)
         write(sft / job / "lf.json", json.dumps([{"messages": [], "_instance_id": record_id}]))
-        write(jobs / job / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
+        write(jobs / job / "result.json", json.dumps({"task_name": record_id, "verifier_result": {"rewards": {"reward": 1.0}}, "finished_at": "2026-01-01T01:00:00"}))
 
 
 def trained(tmp_path: Path) -> str:
@@ -279,6 +282,24 @@ def test_sft_refuses_a_trainer_profile_the_admission_cannot_stand_in_for(tree):
         proc = run("sft", TRAJGEN_CONFIG=tr, SFT_CONFIG=trainer)
         assert proc.returncode != 0 and key in proc.stderr, proc.stderr
     assert not any("admit_sft_records.py" in line or "merge_sft_data.py" in line for line in calls(record))
+
+
+def test_sft_bands_the_tasks_over_this_round_s_jobs_and_earlier_ones(tree):
+    """What the rollouts showed about each task is the Tracer's message to the Curator; the pool stage reads it."""
+    tmp_path, run, record = tree
+    tracer_jobs(tmp_path)
+    tr = profile(tmp_path, "tracer", "tr", {"harbor_job": {"job_name_prefix": "tr"}})
+    for job, task in (("tr-20260101000000", "owner__repo-1"), ("tr-20260101000000-rpr1", "owner__repo-2")):    # solved in both of its trials
+        for trial in ("abcdef1", "ghijkl2"):
+            write(tmp_path / "blocks" / "tracer" / "artifacts" / "jobs" / job / f"{task}__{trial}" / "result.json",
+                  json.dumps({"task_name": task, "verifier_result": {"rewards": {"reward": 1.0}}}))
+    proc = run("sft", TRAJGEN_CONFIG=tr, RSI_RECORD_ADMISSION="off")
+    assert proc.returncode == 0, proc.stderr
+    bands = tmp_path / "blocks" / "tracer" / "artifacts" / "pool_feedback" / "frontier_bands.json"
+    assert bands.is_file(), proc.stdout + proc.stderr
+    report = json.loads(bands.read_text())
+    assert sorted(Path(job).name for job in report["jobs"]) == ["tr-20260101000000", "tr-20260101000000-rpr1"]
+    assert {task: entry["band"] for task, entry in report["bands"].items()} == {"owner__repo-1": "saturated", "owner__repo-2": "saturated"}
 
 
 def test_train_takes_only_this_rounds_dataset(tree):
