@@ -376,3 +376,42 @@ def test_a_trial_whose_final_patch_was_never_captured_is_not_judged_by_it():
     trial = tmp_path_stub = None
     uncaptured = Path("/tmp/does-not-exist-anywhere")
     assert view.trial_integrity(uncaptured, "")["problems"] == []
+
+
+def a_call(name: str, **parameters) -> dict:
+    return {"name": name, "parameters": parameters}
+
+
+def test_fidelity_tells_a_record_that_reproduces_the_accepted_calls_from_one_that_does_not():
+    accepted = [a_call("Bash", command="ls"), a_call("Edit", file_path="a.c", old_string="x", new_string="y"), a_call("Bash", command="make")]
+    exact = view.fidelity(accepted, accepted)
+    assert (exact["recall"], exact["precision"], exact["missing"], exact["extra"], exact["verdict"]) == (1.0, 1.0, 0, 0, "exact")
+    # spacing and the order of parameters are how a call is written down, not what it says
+    reordered = [a_call("Bash", command="  ls\n"), a_call("Edit", new_string="y", file_path="a.c", old_string="x"), a_call("Bash", command="make")]
+    assert view.fidelity(accepted, reordered)["verdict"] == "exact"
+    # a transcript writes a list as Python does, a record as JSON does: the same list
+    todos = [a_call("TodoWrite", todos="[{'content': 'Fix it', 'status': 'done'}]")]
+    assert view.fidelity(todos, [a_call("todowrite", todos='[{"status": "done", "content": "Fix it"}]')])["verdict"] == "exact"
+    lost = view.fidelity(accepted, accepted[:1] + accepted[2:])          # the edit is gone from the record
+    assert (lost["verdict"], lost["missing"], lost["missing_writes"]) == ("lost_edits", 1, 1)
+    extra = view.fidelity(accepted, accepted + [a_call("Bash", command="cat > f.c <<'EOF'\nint b;\nEOF")])
+    assert (extra["verdict"], extra["extra"]) == ("extra", 1)              # a call the scaffold never accepted
+    assert view.fidelity(accepted, accepted[:2] + [a_call("Read", file_path="x")])["verdict"] == "incomplete"
+
+
+def test_the_admission_table_reports_whether_the_record_reproduces_the_accepted_calls(tmp_path):
+    job, tasks = tmp_path / "jobs" / "j1", tmp_path / "tasks"
+    messages = a_record(units=1)                       # SYS, TASK, <think>t</think>ANSWER0, output, LAST: no tool call in it
+    record = {"messages": messages, "_instance_id": "owner__repo-1", "_score": {}}
+    trial = job / "owner__repo-1__abcdef1"
+    a_transcript(trial, [("Bash", {"command": "ls"}), ("Edit", {"file_path": "a.c", "old_string": "x", "new_string": "y"})])
+    (trial / "artifacts").mkdir()
+    (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
+    (trial / "result.json").write_text(json.dumps({"task_name": "owner__repo-1", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job, tasks_dir=tasks)[0]
+    assert (row["fidelity"]["verdict"], row["fidelity"]["missing_writes"]) == ("lost_edits", 1)
+    assert (row["action"], row["reason"]) == ("reject", "lost_edits")          # the record is not what the agent did
+    record["messages"][2]["content"] += "<tool_call>\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>" \
+                                        "<tool_call>\n<function=Edit>\n<parameter=new_string>y</parameter>\n<parameter=file_path>a.c</parameter>\n<parameter=old_string>x</parameter>\n</function>\n</tool_call>"
+    row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job, tasks_dir=tasks)[0]
+    assert row["fidelity"]["verdict"] == "exact" and row["action"] == "use"

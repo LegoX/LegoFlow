@@ -22,6 +22,8 @@ transformers is installed (the tracer's legoflow-trace-crafter uv env).
 from __future__ import annotations
 
 import argparse
+import ast
+import collections
 import hashlib
 import json
 import os
@@ -360,10 +362,10 @@ def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, over
 
 def transcript_calls(trial: Path) -> list[dict]:
     """The tool calls of a Claude Code trial, read from its transcript (agent/claude-code.txt)."""
-    path = trial / "agent" / "claude-code.txt"
+    path = Path(trial) / "agent" / "claude-code.txt"
     calls: list[dict] = []
     if not path.is_file():                         # another scaffold: Harbor's own record of the steps
-        return neutral_trajectory_calls(trial / "agent" / "trajectory.json")
+        return neutral_trajectory_calls(Path(trial) / "agent" / "trajectory.json")
     with path.open(errors="replace") as handle:
         for line in handle:
             if '"tool_use"' not in line:
@@ -429,6 +431,46 @@ def kept_messages(tokenizer, messages: list[dict], cutoff_len: int) -> list[dict
         kept.append(question)
         kept.append({**messages[answer["index"] + (1 if has_system else 0)], "content": messages[answer["index"] + (1 if has_system else 0)]["content"][:answer["supervised_chars"]]})
     return kept
+
+
+def _canonical_call(call: dict) -> tuple:
+    """A tool call as the scaffold accepted it and as a record writes it down, compared by what it says."""
+    parameters = call.get("parameters") or {}
+    return (str(call.get("name") or "").lower(), tuple(sorted((str(key), _canonical_value(value)) for key, value in parameters.items())))
+
+
+def _canonical_value(value) -> str:
+    """A parameter's value as text: whitespace collapsed; a list or mapping written out in one canonical way,
+    since a transcript shows it as Python prints it and a record as JSON does."""
+    text = str(value).strip()
+    if text[:1] in "[{":
+        try:
+            return json.dumps(ast.literal_eval(text), sort_keys=True)
+        except (ValueError, SyntaxError, TypeError):
+            pass
+    return re.sub(r"\s+", " ", text)
+
+
+def fidelity(accepted: list[dict], recorded: list[dict]) -> dict:
+    """Does the record reproduce the tool calls the scaffold accepted?
+
+    Calls are compared as a multiset, by name and by parameters with their whitespace normalised.
+    A file-writing call of the agent that is missing from the record is the serious case: the
+    record is then not what the agent did. `incomplete` and `extra` are lesser mismatches.
+    """
+    left, right = collections.Counter(map(_canonical_call, accepted)), collections.Counter(map(_canonical_call, recorded))
+    common = sum((left & right).values())
+    total_left, total_right = sum(left.values()), sum(right.values())
+    missing = list((left - right).elements())
+    missing_writes = sum(1 for name, parameters in missing if call_writes_file(name, dict(parameters)))
+    recall = round(common / total_left, 4) if total_left else None
+    precision = round(common / total_right, 4) if total_right else None
+    verdict = ("lost_edits" if missing_writes else "incomplete" if recall is not None and recall < 0.98
+               else "extra" if precision is not None and precision < 0.98 else "exact")
+    return {"recall": recall, "precision": precision, "missing": len(missing), "extra": sum((right - left).values()),
+            "missing_writes": missing_writes, "verdict": verdict}
+
+
 
 
 def tail_window(tokenizer, messages: list[dict], cutoff_len: int) -> tuple[list[dict], int]:
@@ -518,10 +560,15 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
             row["final_patch_bytes"] = None if final_patch is None else len(final_patch)
             row["reference_overlap"] = None if overlap_with_reference is None else round(overlap_with_reference, 4)
             row["leak_signals"] = leak_signals(calls)
+            # the record against what the scaffold accepted; a task solved by more than one trial
+            # was converted from one of them, so the best match is the one that counts
+            row["fidelity"] = max((fidelity(transcript_calls(trial), calls) for trial in solved), key=lambda f: (f["recall"] or 0))
         verdict = decide(tokenizer, record.get("messages") or [], cutoff_len)
         row.update({key: value for key, value in verdict.items() if key not in ("action", "reason")})
         if row.get("integrity"):
             row.update(action="reject", reason=row["integrity"][0])
+        elif (row.get("fidelity") or {}).get("verdict") == "lost_edits":
+            row.update(action="reject", reason="lost_edits")
         else:
             row.update(action=verdict["action"], reason=verdict["reason"])
         rows.append(row)
