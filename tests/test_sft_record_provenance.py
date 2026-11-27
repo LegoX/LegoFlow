@@ -312,6 +312,26 @@ def test_exact_means_every_call_and_no_other_and_says_whether_the_order_was_kept
     assert provenance.fidelity([], [], comparable=False)["verdict"] == "unknown"
 
 
+def test_each_way_a_record_can_differ_from_what_the_scaffold_accepted_is_named():
+    """The check compares calls as a multiset. What it does not compare: which result followed a call, and
+    whether the ending is the agent's own. A record altered in those ways still reads as exact."""
+    accepted = [a_call("Read", file_path="a.c"), a_call("Edit", file_path="a.c", old_string="x", new_string="y"),
+                a_call("Bash", command="go test ./..."), a_call("Bash", command="git diff --stat")]
+    cases = {
+        "a read is gone": (accepted[1:], ("incomplete", False)),
+        "the edit is gone": (accepted[:1] + accepted[2:], ("lost_edits", False)),
+        "a call is written twice": (accepted + accepted[2:], ("extra", False)),
+        "a call the agent never made": (accepted + [a_call("Bash", command="rm -rf build")], ("extra", False)),
+        "two calls in a row are swapped": ([accepted[0], accepted[1], accepted[3], accepted[2]], ("exact", False)),
+        "the same calls, spacing and parameter order aside": (
+            [a_call("Read", file_path=" a.c"), a_call("Edit", new_string="y", file_path="a.c", old_string="x"),
+             a_call("Bash", command="go  test ./..."), a_call("Bash", command="git diff --stat")], ("exact", True)),
+    }
+    for name, (recorded, expected) in cases.items():
+        seen = provenance.fidelity(accepted, recorded)
+        assert (seen["verdict"], seen["order_kept"]) == expected, name
+
+
 def test_a_call_that_came_back_with_an_error_is_marked_so(tmp_path):
     trial = tmp_path / "owner__repo-1__abcdef1"
     a_transcript(trial, [("Edit", {"file_path": "a.c"}), ("Bash", {"command": "ls"}), ("Edit", {"file_path": "b.c"})], failed={0})
