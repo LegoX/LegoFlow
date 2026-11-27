@@ -31,7 +31,8 @@ toward the tags the evaluator found weak and the trainer has no data for.
              and tasks carrying any other target tag are taken first
   bands      scripts/build_pool_feedback.py output from Tracer: inside a stratum,
              frontier tasks (sometimes solved) come first, then unexplored, then
-             saturated, then impossible ones
+             saturated, then impossible ones; tasks banded `invalid` (passed
+             without a repair) are left out of the pool and listed in the report
   excluded   task ids that must never be selected (the evaluator's frozen eval
              split, so a model is never trained on the tasks it is scored on).
              With --exclude-level repo, every task of an excluded task's
@@ -70,7 +71,7 @@ EASY_MAX = 4.0
 MEDIUM_MAX = 7.0
 # Tracer outcome bands, most useful for SFT first: a task that is sometimes
 # solved is the learnable zone; one that is never solved yields no positives.
-BAND_ORDER = {"frontier": 0, "unknown": 1, "saturated": 2, "impossible": 3}
+BAND_ORDER = {"frontier": 0, "unknown": 1, "saturated": 2, "impossible": 3, "invalid": 4}
 
 
 def die(message: str) -> None:
@@ -395,6 +396,11 @@ def main() -> int:
         dim["bin"] = difficulty_bin(dim)
         tasks.append(dim)
 
+    # A task that was once passed without a repair (Tracer bands it `invalid`) teaches nothing:
+    # it is left out of every pool, and the report names the ones that were.
+    invalid_excluded = sorted(t["task_name"] for t in tasks if bands.get(t["task_name"]) == "invalid")
+    if invalid_excluded:
+        tasks = [t for t in tasks if bands.get(t["task_name"]) != "invalid"]
     if not tasks:
         die("source pool manifest lists no tasks present on disk")
 
@@ -455,7 +461,7 @@ def main() -> int:
                           "selected": len(selected),
                           "languages_selected": dict(sorted(Counter(t["language"] for t in selected).items()))}
     if bands_report is not None:
-        report["frontier_bands"] = {"path": str(bands_path), "pool": bands_report,
+        report["frontier_bands"] = {"path": str(bands_path), "pool": bands_report, "invalid_excluded": invalid_excluded,
                                     "selected": dict(sorted(Counter(bands.get(t["task_name"], "unknown") for t in selected).items()))}
 
     if args.dry_run:

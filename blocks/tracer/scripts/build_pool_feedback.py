@@ -13,6 +13,12 @@ each task (legoflow.frontier_bands.v1):
               costs rollouts and yields no positive trajectory
   unknown     not enough evidence yet (unexplored, or mostly trials that never
               got to the end)
+  invalid     passed at least once without a repair to learn from: the task passed
+              with no file changed, or the fix was taken from the repository's own
+              history (scripts/lf_supervised_view.py at the repository root judges
+              each solved trial from its final patch and its tool calls). Such a
+              task teaches nothing and its passes do not count; the curator leaves
+              it out of every pool. The reasons travel with the band.
 
 Only a trial in which the agent ran to completion is evidence that a task
 cannot be solved. A trial that hit the time limit, crashed or lost its
@@ -33,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import importlib.util
 import json
 import sys
 from datetime import datetime, timezone
@@ -53,10 +60,19 @@ def jobs_dir(config: Path | None) -> Path:
     return path if path.is_absolute() else BLOCK_DIR / path
 
 
-def read_trials(jobs: list[Path]) -> dict[str, dict]:
-    """Per task: trial counts by outcome, over every trial of every job."""
+def load_view():
+    spec = importlib.util.spec_from_file_location("pool_feedback_view", BLOCK_DIR.parent.parent / "scripts" / "lf_supervised_view.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, dict]:
+    """Per task: trial counts by outcome over every trial of every job, and how many passes were not repairs."""
+    view = load_view()
+    references = {path.parent.parent.name: path for path in tasks_dir.glob("*/solution/fix.patch")} if tasks_dir else {}
     tasks: dict[str, dict] = collections.defaultdict(
-        lambda: {"trials": 0, "solved": 0, "timeouts": 0, "environment_failures": 0, "agent_errors": 0})
+        lambda: {"trials": 0, "solved": 0, "timeouts": 0, "environment_failures": 0, "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {}})
     for job in jobs:
         for result_path in sorted(job.glob("*/result.json")):
             try:
@@ -74,6 +90,13 @@ def read_trials(jobs: list[Path]) -> dict[str, dict]:
                 continue
             entry["trials"] += 1
             entry["solved"] += reward == 1.0
+            if reward == 1.0:
+                reference = references.get(task)
+                problems = view.trial_integrity(result_path.parent, reference.read_text(errors="replace") if reference else None)["problems"]
+                if problems:
+                    entry["bad_passes"] += 1
+                    for problem in problems:
+                        entry["bad_pass_reasons"][problem] = entry["bad_pass_reasons"].get(problem, 0) + 1
             if exception == "AgentTimeoutError":
                 entry["timeouts"] += 1
             elif exception:
@@ -82,7 +105,12 @@ def read_trials(jobs: list[Path]) -> dict[str, dict]:
 
 
 def band(entry: dict, min_trials: int) -> str:
-    """`impossible` needs min_trials completed, unsolved trials; the other bands min_trials scored trials."""
+    """`impossible` needs min_trials completed, unsolved trials; the other bands min_trials scored trials.
+
+    A single pass that was no repair makes the task `invalid`, whatever else happened on it.
+    """
+    if entry.get("bad_passes"):
+        return "invalid"
     finished = entry["trials"] - entry["timeouts"] - entry["agent_errors"]
     if entry["solved"] == 0:
         return "impossible" if finished >= min_trials else "unknown"
@@ -91,8 +119,8 @@ def band(entry: dict, min_trials: int) -> str:
     return "saturated" if entry["solved"] == entry["trials"] else "frontier"
 
 
-def build(jobs: list[Path], min_trials: int) -> dict:
-    trials = read_trials(jobs)
+def build(jobs: list[Path], min_trials: int, tasks_dir: Path | None = None) -> dict:
+    trials = read_trials(jobs, tasks_dir)
     bands = {task: {"band": band(entry, min_trials), **entry} for task, entry in sorted(trials.items())}
     return {
         "schema": SCHEMA,
@@ -110,6 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jobs-dir", default=None, type=Path, help="override runtime_info.input.harbor_job.jobs_dir")
     parser.add_argument("--config", default=None, type=Path, help="tracer config naming the jobs directory")
     parser.add_argument("--min-trials", type=int, default=2, help="scored trials a task needs before it leaves `unknown`")
+    parser.add_argument("--tasks-dir", type=Path, help="the task pool, for each task's reference solution (the leaked-solution check)")
     parser.add_argument("--out", required=True, type=Path, help="output JSON path")
     return parser.parse_args()
 
@@ -125,7 +154,7 @@ def main() -> int:
     if missing:
         print(f"ERROR: job dir(s) not found: {', '.join(missing)}", file=sys.stderr)
         return 2
-    report = build(jobs, args.min_trials)
+    report = build(jobs, args.min_trials, args.tasks_dir)
     if not report["bands"]:
         print(f"ERROR: no trial results under {', '.join(str(job) for job in jobs) or root}", file=sys.stderr)
         return 2

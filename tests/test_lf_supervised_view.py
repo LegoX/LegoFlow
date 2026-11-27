@@ -368,3 +368,11 @@ def test_the_record_as_the_trainer_keeps_it_can_be_written_back_out():
     # so the record still ends with an answer
     cutoff = whole["total_tokens"] - len(last_question) - len(last_answer) + 1
     assert view.kept_messages(CharTokenizer(), messages, cutoff_len=cutoff) == messages[:7]
+
+
+def test_a_trial_whose_final_patch_was_never_captured_is_not_judged_by_it():
+    """Older runs did not capture the patch. Absent is not empty: an empty patch is a no-op, a missing one says nothing."""
+    assert view.integrity([], None, "") == [] and view.integrity([], "", "") == ["noop_solve"]
+    trial = tmp_path_stub = None
+    uncaptured = Path("/tmp/does-not-exist-anywhere")
+    assert view.trial_integrity(uncaptured, "")["problems"] == []

@@ -347,11 +347,12 @@ def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, over
     """
     problems = []
     written = any(call.get("writes") for call in calls)
-    if empty_patch(final_patch):
+    if final_patch is not None and empty_patch(final_patch):      # None: the trial's final patch was never captured
         problems.append("patch_missing" if written else "noop_solve")
     signals = set(leak_signals(calls))
     mined_and_applied = bool(signals & {"history_patch", "history_checkout"}) and "history_apply" in signals
-    matches_reference = bool(added_lines(final_patch)) and (patch_overlap(final_patch, reference_patch) or 0) >= overlap
+    matches_reference = final_patch is not None and bool(added_lines(final_patch)) \
+        and (patch_overlap(final_patch, reference_patch) or 0) >= overlap
     if mined_and_applied or (matches_reference and not any(authors_content(call) for call in calls)):
         problems.append("leaked_solution")
     return problems
@@ -404,11 +405,12 @@ def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
     except (OSError, ValueError):
         row = {}
     reward = ((row.get("verifier_result") or {}).get("rewards") or {}).get("reward") if isinstance(row, dict) else None
-    final_patch = patch.read_text(errors="replace") if patch.is_file() else ""
+    final_patch = patch.read_text(errors="replace") if patch.is_file() else None
     calls = transcript_calls(trial)
-    overlap = patch_overlap(final_patch, reference_patch) if reference_patch is not None else None
+    overlap = patch_overlap(final_patch, reference_patch) if reference_patch is not None and final_patch is not None else None
     return {"task": row.get("task_name") if isinstance(row, dict) else None, "solved": reward == 1.0,
-            "final_patch_bytes": len(final_patch), "calls": len(calls), "writes": sum(1 for call in calls if call["writes"]),
+            "final_patch_bytes": None if final_patch is None else len(final_patch), "calls": len(calls),
+            "writes": sum(1 for call in calls if call["writes"]),
             "reference_overlap": None if overlap is None else round(overlap, 4), "leak_signals": leak_signals(calls),
             "problems": integrity(calls, final_patch, reference_patch or "") if reward == 1.0 else []}
 
@@ -508,12 +510,12 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
         solved = solved_by_task.get(instance, [])
         if solved:                                  # with the trial's own patch: is the record a repair at all?
             patch = solved[-1] / "artifacts" / "predict_patch.diff"
-            final_patch = patch.read_text(errors="replace") if patch.is_file() else ""
+            final_patch = patch.read_text(errors="replace") if patch.is_file() else None
             reference = tasks_dir / instance / "solution" / "fix.patch" if tasks_dir else None
             reference_patch = reference.read_text(errors="replace") if reference and reference.is_file() else ""
             overlap_with_reference = patch_overlap(final_patch, reference_patch)
             row["integrity"] = integrity(calls, final_patch, reference_patch, overlap=overlap)
-            row["final_patch_bytes"] = len(final_patch)
+            row["final_patch_bytes"] = None if final_patch is None else len(final_patch)
             row["reference_overlap"] = None if overlap_with_reference is None else round(overlap_with_reference, 4)
             row["leak_signals"] = leak_signals(calls)
         verdict = decide(tokenizer, record.get("messages") or [], cutoff_len)

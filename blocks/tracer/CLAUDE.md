@@ -87,7 +87,7 @@ Reasoning text is not recoverable on the OpenCode path: the gateway returns reas
 
 ## RSI loop: outcome bands
 
-`python3 scripts/build_pool_feedback.py --out artifacts/pool_feedback/frontier_bands.json [--jobs NAME ...]` bands every task Tracer rolled out on by what the rollouts showed — `frontier` (solved in some trials, not others), `saturated`, `impossible`, `unknown` — with the trial counts behind each band. The curator's pool selector uses it to prefer frontier tasks and defer never-solved ones (`runtime_info.output.frontier_bands`). A band describes the harness that produced the trials: build it from jobs with comparable time limits.
+`python3 scripts/build_pool_feedback.py --out artifacts/pool_feedback/frontier_bands.json [--jobs NAME ...]` bands every task Tracer rolled out on by what the rollouts showed — `frontier` (solved in some trials, not others), `saturated`, `impossible`, `unknown`, `invalid` — with the trial counts behind each band. `invalid` is a task that was passed at least once without a repair to learn from: with no file changed, or with the fix taken from the repository's own history (each solved trial is judged from its final patch and its tool calls, `scripts/lf_supervised_view.py` at the repository root; pass `--tasks-dir <pool>` so the reference solution can be compared). The curator's pool selector uses the bands to prefer frontier tasks and defer never-solved ones, and leaves `invalid` tasks out of every pool (`runtime_info.output.frontier_bands`). A band describes the harness that produced the trials: build it from jobs with comparable time limits. A band describes the harness that produced the trials: build it from jobs with comparable time limits.
 
 ## Repos
 

@@ -320,8 +320,10 @@ optionality is the cycle-breaker that keeps `/root:run` dispatch deadlock-free):
   artifacts/targeting/pool_round_NNN` builds the training pool toward them:
   strata of a targeted language get `(1 + selection.target_boost)` times their
   share and tasks carrying a target tag are taken first. `--bands` orders
-  candidates by Tracer's outcome bands (`selection.frontier_path`). Tasks of
-  the frozen evaluation split are never selected — at `task` level, or at
+  candidates by Tracer's outcome bands (`selection.frontier_path`); a task
+  Tracer banded `invalid` (passed once without a repair to learn from) is left
+  out of every pool and named in the report (`frontier_bands.invalid_excluded`).
+  Tasks of the frozen evaluation split are never selected — at `task` level, or at
   `repo` level, which also leaves out every other task of their repositories
   (training on the repository an evaluation task comes from inflates the score
   through familiarity alone). A configured split that cannot be read is an

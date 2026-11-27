@@ -260,6 +260,35 @@ def test_tasks_are_banded_by_what_the_rollouts_showed(tmp_path):
     assert report["bands"]["e__unknown-5"]["environment_failures"] == 2
 
 
+def test_a_task_that_was_passed_without_a_repair_is_banded_invalid_and_left_out_of_pools(pool, tmp_path):
+    jobs = tmp_path / "jobs"
+    noop = jobs / "j1" / "h__noop-8__abcdef1"
+    (noop / "artifacts").mkdir(parents=True)
+    (noop / "artifacts" / "predict_patch.diff").write_text("")      # solved with nothing changed
+    (noop / "result.json").write_text(json.dumps({"task_name": "h__noop-8", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    trial(jobs / "j1", "h__noop-8", 0.0, name="2")
+    trial(jobs / "j1", "i__clean-9", 1.0)                        # no patch was captured for this older trial: nothing to say
+    out = tmp_path / "bands.json"
+    proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--out", str(out)],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(out.read_text())
+    assert report["bands"]["h__noop-8"] == {"band": "invalid", "trials": 2, "solved": 1, "timeouts": 0, "environment_failures": 0,
+                                            "agent_errors": 0, "bad_passes": 1, "bad_pass_reasons": {"noop_solve": 1}}
+    assert report["bands"]["i__clean-9"]["band"] == "unknown" and report["bands"]["i__clean-9"]["bad_passes"] == 0
+    assert report["band_counts"] == {"invalid": 1, "unknown": 1}
+    # the curator's selector leaves such tasks out, and says so
+    bands = tmp_path / "frontier_bands.json"
+    bands.write_text(json.dumps({"schema": "legoflow.frontier_bands.v1", "bands": {
+        "acme__pyproj-100": {"band": "invalid", "bad_pass_reasons": {"noop_solve": 1}}, "acme__pyproj-101": {"band": "invalid"},
+        "acme__pyproj-105": {"band": "frontier"}}}))
+    report = select(pool, "--count", "6", "--bands", str(bands))
+    assert report["frontier_bands"]["invalid_excluded"] == ["acme__pyproj-100", "acme__pyproj-101"]
+    assert "invalid" not in report["frontier_bands"]["selected"]
+    chosen = select(pool, "--count", "60", "--bands", str(bands), dry=False)     # the whole pool: still without the two
+    assert len(chosen) == 54 and not {"acme__pyproj-100", "acme__pyproj-101"} & set(chosen)
+
+
 def test_bands_need_results(tmp_path):
     (tmp_path / "jobs" / "empty").mkdir(parents=True)
     proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(tmp_path / "jobs"),
