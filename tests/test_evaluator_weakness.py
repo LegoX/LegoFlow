@@ -1137,12 +1137,12 @@ def test_audit_slice_membership_refuses_silent_redraw(tmp_path):
             "--dataset-dir", str(dataset_dir), "--n", "3", "--seed", "1",
             "--strata", "language", "--out", str(out), "--meta", str(meta_path)]
     assert subprocess.run(base, capture_output=True, text=True).returncode == 0
-    frozen_ids = out.read_text(encoding="utf-8")
-    frozen_meta = meta_path.read_text(encoding="utf-8")
 
     # Idempotent same-params re-run stays allowed.
     again = subprocess.run(base, capture_output=True, text=True)
     assert again.returncode == 0, again.stderr
+    frozen_ids = out.read_text(encoding="utf-8")
+    frozen_meta = meta_path.read_text(encoding="utf-8")
 
     # Seed drift: refused, files untouched, and --rotate does NOT unlock it.
     reseeded = subprocess.run(base + ["--seed", "2"], capture_output=True, text=True)
