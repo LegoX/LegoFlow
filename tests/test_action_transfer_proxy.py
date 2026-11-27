@@ -90,8 +90,12 @@ def test_each_repository_is_held_out_once_and_scored_with_and_without_the_order_
     out = proxy.leave_one_repository_out(rows)
     assert sorted(out["per_repository"]) == ["a", "b", "c"]                 # two records of one repository: one held-out score
     model = proxy.fit([rows[2]["tail"], rows[3]["tail"]])                     # fitted to the other repositories' records only
+    # every mix is judged on the same thing: the whole trajectory of the held-out repository
     assert out["per_repository"]["a"]["tail"]["bigram"] == pytest.approx(
-        (proxy.log_loss(model, rows[0]["tail"]) + proxy.log_loss(model, rows[1]["tail"])) / 2)
+        (proxy.log_loss(model, rows[0]["full"]) + proxy.log_loss(model, rows[1]["full"])) / 2)
+    head_model = proxy.fit([rows[2]["head"], rows[3]["head"]])
+    assert out["per_repository"]["a"]["head"]["bigram"] == pytest.approx(
+        (proxy.log_loss(head_model, rows[0]["full"]) + proxy.log_loss(head_model, rows[1]["full"])) / 2)
     for mix in ("full", "head", "tail"):
         assert out["mean"][mix]["bigram"] == pytest.approx(sum(out["per_repository"][repo][mix]["bigram"] for repo in "abc") / 3)
     assert out["tail_mix_better_repositories"] == {

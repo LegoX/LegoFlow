@@ -11,7 +11,8 @@ It tests transfer of coarse action order. It says nothing about code correctness
 language model would learn, or about the value of particular patch tokens; a mix that has never
 shown an edit cannot predict one, which is exactly the difference it is used for.
 
-Each repository is left out once, whatever its number of records, and every mix is also scored
+Each repository is left out once, whatever its number of records, every mix is judged on the
+whole trajectory of the held-out repository, and each is also scored
 with a control that ignores order (how often each kind of action occurs in the mix): an advantage
 of action order has to show beyond that. The `tail` mix is the record the admission let through
 (lf.admitted.json beside an LF file, with the admission's own verdicts from admission.json); where
@@ -156,7 +157,9 @@ def contrast(candidate: list, control: list, held_out: list) -> dict:
 
 def leave_one_repository_out(rows: list[dict], mixes: tuple[str, ...] = ("full", "head", "tail")) -> dict:
     """Each repository in turn is predicted from the other repositories' records, for every mix: with the model
-    over pairs of actions and with the control that ignores their order."""
+    over pairs of actions and with the control that ignores their order. Every mix is judged on the same
+    thing, the whole trajectory of the held-out repository: a mix judged on a target of its own kind would
+    only be compared with itself."""
     by_repo: dict[str, list[dict]] = collections.defaultdict(list)
     for row in rows:
         by_repo[str(row["repo"])].append(row)
@@ -164,9 +167,9 @@ def leave_one_repository_out(rows: list[dict], mixes: tuple[str, ...] = ("full",
     for repo, held in sorted(by_repo.items()):
         rest = [row for other, group in by_repo.items() if other != repo for row in group]
         if rest:
+            whole = [{"repo": repo, "sequence": row["full"]} for row in held]       # the same target for every mix
             per_repository[repo] = {name: {
-                "bigram": mean_log_loss(fit([row[name] for row in rest]), [{"repo": repo, "sequence": row[name]} for row in held]),
-                "unigram": mean_log_loss(fit_unigram([row[name] for row in rest]), [{"repo": repo, "sequence": row[name]} for row in held], loss=unigram_log_loss)}
+                "bigram": mean_log_loss(fit([row[name] for row in rest]), whole), "unigram": mean_log_loss(fit_unigram([row[name] for row in rest]), whole, loss=unigram_log_loss)}
                 for name in mixes}
     out = {"per_repository": per_repository, "mean": {}, "tail_mix_better_repositories": {}}
     for name in mixes:

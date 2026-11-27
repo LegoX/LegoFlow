@@ -10,7 +10,8 @@ backed off to the wider cell it sits in.
   usable     a trial that solved the task and whose record passes the integrity checks
              (scripts/sft_record_provenance.py: not a no-op, and its fix neither read from the task
              image nor fetched from the upstream repository)
-  assigned   a task rolled out once under one scaffold, however many trials Harbor needed for it
+  assigned   a task rolled out once under one scaffold, however many trials Harbor needed for it;
+             solved and measured when any of those trials was
   rate       (1 + usable) / (2 + assigned) in a cell, taken from the narrowest cell that at
              least --min-repos independent repositories support
 
@@ -40,13 +41,16 @@ def repository_of(task: str) -> str:
 
 
 def assignments(trials: list[dict]) -> list[dict]:
-    """One row per task, scaffold and platform; usable when any of its trials was."""
+    """One row per task, scaffold and platform; solved, measured and usable when any of its trials was.
+
+    Harbor retries a trial: the first attempt can die before the verifier runs and a later one solve."""
     rows: dict[tuple[str, str, str], dict] = {}
     for trial in trials:
         key = (str(trial.get("task")), str(trial.get("scaffold")), str(trial.get("platform")))
-        if key not in rows:
-            rows[key] = {**trial, "repo": trial.get("repo") or repository_of(str(trial.get("task"))), "usable": False}
-        rows[key]["usable"] = rows[key]["usable"] or bool(trial.get("usable"))
+        row = rows.setdefault(key, {**trial, "repo": trial.get("repo") or repository_of(str(trial.get("task"))),
+                                    "solved": False, "measured": False, "usable": False})
+        for flag in ("solved", "measured", "usable"):
+            row[flag] = row[flag] or bool(trial.get(flag))
     return list(rows.values())
 
 

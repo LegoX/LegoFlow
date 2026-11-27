@@ -52,6 +52,15 @@ def test_a_task_counts_once_per_scaffold_and_platform_however_many_trials_harbor
     assert all(r["repo"] == "owner__repo" for r in rows if r["task"].startswith("owner__repo"))
 
 
+def test_an_assignment_is_solved_and_measured_when_any_of_its_trials_was():
+    """Harbor retries a trial: the first attempt can die before the verifier runs and a later one solve the task."""
+    trials = [{"task": "o__a-1", "scaffold": "claude_code", "platform": "native", "solved": False, "measured": False, "usable": False},
+              {"task": "o__a-1", "scaffold": "claude_code", "platform": "native", "solved": True, "measured": True, "usable": True},
+              {"task": "o__b-2", "scaffold": "claude_code", "platform": "native", "solved": True, "measured": True, "usable": False}]
+    assert [(r["task"], r["solved"], r["measured"], r["usable"]) for r in yield_.assignments(trials)] == [
+        ("o__a-1", True, True, True), ("o__b-2", True, True, False)]
+
+
 def test_leaving_one_repository_out_scores_the_cells_against_the_overall_rate():
     # go is always usable, python never: a predictor that may use the language should beat the overall rate
     rows = [row(f"go{i}", True, language="go") for i in range(8)] + [row(f"py{i}", False, language="python") for i in range(8)]
