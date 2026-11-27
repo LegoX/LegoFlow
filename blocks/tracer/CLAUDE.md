@@ -73,7 +73,7 @@ existing `HARBOR_EXCLUDE_TASKS` namespace — never acted on silently.
 
 - Claude Code's attribution header is switched off for rollouts (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`; a profile that sets it in `agent.env` keeps its value). The header carries a hash that changes with every call and the proxy passes it into the first message as text, where it defeats the gateway's prompt cache: every tracer job on disk hit the cache on 0.3–28% of its prompt tokens against 90–96% for the evaluator jobs, which already switched it off. An `x-anthropic-billing-header:` text block at the start of the first message in a trajectory record is the sign.
 
-Stop a job with `bash scripts/stop.sh [--job NAME] [--dry-run]` — Harbor first, then the proxy, then leftovers. Without `--job` it stops every running job of this block.
+Stop a job with `bash scripts/stop.sh [--job NAME] [--dry-run]` (`NAME` is a prefix and names the job's repair passes too; a whole job name, with its timestamp, names that job alone) — Harbor first, then the proxy, then leftovers. Without `--job` it stops every running job of this block.
 
 ## SFT conversion on real logs
 

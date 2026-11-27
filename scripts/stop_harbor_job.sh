@@ -78,8 +78,16 @@ stop_pids() {  # stop_pids <label> <signal> <pids...>
 
 # A job filter narrows every match: Harbor's command line names its job, and
 # the proxy's names the job's LiteLLM artifact directory.
+# --job is a prefix, so that "arm-a" names arm-a-<timestamp> and its repair passes.
+# A whole job name (it ends in its -20<timestamp>) names that job alone: the stall
+# watchdog of a job must not reach the repair pass that follows it.
 JOB_RE=".*--job-name ${JOB//./\\.}"
 PROXY_JOB_RE=".*artifacts/litellm/${JOB//./\\.}"
+case "$JOB" in
+    *-20[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+        JOB_RE="${JOB_RE}( |\$)"
+        PROXY_JOB_RE="${PROXY_JOB_RE}(/|\$)" ;;
+esac
 HARBOR_PIDS="$(pids_of "harbor run .*${BLOCK_RE}${JOB_RE}")"
 stop_pids "Harbor job(s) of $(basename "$BLOCK_DIR")" INT $HARBOR_PIDS
 # Anything that ignored the interrupt (or was listed in a dry run) is terminated.

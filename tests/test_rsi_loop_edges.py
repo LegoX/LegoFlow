@@ -305,6 +305,25 @@ def test_stop_lists_and_stops_only_the_named_blocks_job(tmp_path):
         reap(theirs_proc)
 
 
+def test_a_whole_job_name_stops_that_job_and_not_its_repair_pass(tmp_path):
+    """--job is a prefix ("arm-a" names the arm and its repair passes); a whole job name, with
+    its timestamp, names that job alone. The stall watchdog passes whole names."""
+    block = tmp_path / "evaluator"
+    block.mkdir()
+    job = spawn_fake_harbor(block, "arm-a-20260101000000")
+    repair = spawn_fake_harbor(block, "arm-a-20260101000000-rpr1")
+    try:
+        time.sleep(0.5)
+        script = REPO / "scripts" / "stop_harbor_job.sh"
+        real = subprocess.run(["bash", str(script), str(block), "--job", "arm-a-20260101000000", "--grace", "10"],
+                              capture_output=True, text=True)
+        assert real.returncode == 0, real.stderr
+        assert job.poll() is not None and repair.poll() is None
+    finally:
+        reap(job)
+        reap(repair)
+
+
 def test_every_harbor_block_ships_a_stop_script():
     for block in ("tracer", "evaluator"):
         path = REPO / "blocks" / block / "scripts" / "stop.sh"
