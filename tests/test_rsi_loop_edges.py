@@ -314,6 +314,23 @@ def test_a_pass_that_took_the_fix_from_somewhere_is_left_out_of_the_evidence_abo
     assert report["bands"]["k__frontier-11"]["band"] == "frontier" and report["bands"]["k__frontier-11"]["tainted_passes"] == 0
 
 
+def test_a_task_with_a_clean_solve_is_not_made_invalid_by_one_pass_that_was_no_repair(tmp_path):
+    """One questionable rollout must not retire a task that has given a usable record. A task whose every
+    pass changed nothing has shown that there is nothing to learn from it."""
+    jobs = tmp_path / "jobs"
+    for name, patch in (("t", "+int b;\n"), ("u", "")):          # a repair, then a pass that changed nothing
+        folder = jobs / "j1" / f"j__mixed-12__abcdef1{name}"
+        (folder / "artifacts").mkdir(parents=True)
+        (folder / "artifacts" / "predict_patch.diff").write_text(patch)
+        (folder / "result.json").write_text(json.dumps({"task_name": "j__mixed-12", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    trial(jobs / "j1", "j__mixed-12", 0.0, name="w")
+    out = tmp_path / "bands.json"
+    proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--out", str(out)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    mixed = json.loads(out.read_text())["bands"]["j__mixed-12"]
+    assert (mixed["band"], mixed["solved"], mixed["bad_passes"]) == ("frontier", 2, 1)      # solved in 2 of 3 trials, one of them no repair
+
+
 def test_bands_need_results(tmp_path):
     (tmp_path / "jobs" / "empty").mkdir(parents=True)
     proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(tmp_path / "jobs"),

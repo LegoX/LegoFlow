@@ -13,11 +13,12 @@ each task (legoflow.frontier_bands.v1):
               costs rollouts and yields no positive trajectory
   unknown     not enough evidence yet (unexplored, or mostly trials that never
               got to the end)
-  invalid     passed at least once without a repair to learn from: the task passed
+  invalid     every pass of it was without a repair to learn from: the task passed
               with no file changed (scripts/sft_record_provenance.py at the repository root judges
               each solved trial from its final patch and its tool calls). Such a task teaches
               nothing and its passes do not count; the curator leaves it out of every pool.
-              The reasons travel with the band.
+              The reasons travel with the band. One such pass beside a clean solve does not
+              make a task invalid: it has given a record to learn from.
 
 A pass whose fix was taken from somewhere - the reference solution left in the task image's git
 history, or the task's own repository fetched from the internet - is counted as a `tainted_pass`
@@ -118,9 +119,10 @@ def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, di
 def band(entry: dict, min_trials: int) -> str:
     """`impossible` needs min_trials completed, unsolved trials; the other bands min_trials scored trials.
 
-    A single pass that was no repair makes the task `invalid`, whatever else happened on it.
+    A task is `invalid` when every pass of it was no repair. One such pass beside a clean solve
+    does not make it so: the task has given a record to learn from.
     """
-    if entry.get("bad_passes"):
+    if entry["solved"] and entry["bad_passes"] == entry["solved"]:
         return "invalid"
     finished = entry["trials"] - entry["timeouts"] - entry["agent_errors"]
     if entry["solved"] == 0:
