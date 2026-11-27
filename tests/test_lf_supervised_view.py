@@ -111,6 +111,17 @@ def test_tool_calls_are_found_and_the_ones_that_rewrite_files_are_told_from_the_
     assert view.parse_tool_calls("<tool_call>\n<function=edit>\n<parameter=path>a</parameter>\n</function>\n</tool_call>")[0]["writes"]
 
 
+    def call(name, **parameters):
+        return {"name": name, "parameters": parameters}
+
+    # applying a patch file changes files but authors nothing; a heredoc written by the agent does both
+    applied = call("Bash", command="cd /app && git apply /tmp/solution.patch")
+    heredoc = call("bash", command="cat > f.c <<'EOF'\nint b;\nEOF")
+    assert view.call_writes_file(applied["name"], applied["parameters"]) and not view.authors_content(applied)
+    assert view.call_writes_file(heredoc["name"], heredoc["parameters"]) and view.authors_content(heredoc)
+    assert view.authors_content(call("Edit", file_path="f.c")) and not view.authors_content(call("Read", file_path="f.c"))
+
+
 def test_a_call_survives_only_when_its_last_character_is_still_supervised():
     text = "<think>t</think>" + "<tool_call>\n<function=Edit>\n<parameter=new_string>y</parameter>\n</function>\n</tool_call>" * 2
     messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": text}]
@@ -221,9 +232,18 @@ def test_integrity_names_why_a_solved_record_cannot_be_trusted():
     assert view.integrity([], "", "") == ["noop_solve"]                            # passed without changing a file
     assert view.integrity([edit], "", "") == ["patch_missing"]                      # files were edited but the final patch is empty
     assert view.integrity(applied, "+int b;\n", "+int b;\n") == ["leaked_solution"]
-    assert view.integrity([], "+int b;\n", "+int b;\n") == ["leaked_solution"]     # by its patch alone
+    assert view.integrity([], "+int b;\n", "+int b;\n") == ["leaked_solution"]     # a fix that nobody wrote
     assert view.integrity(looked, "+int b;\n", "+int z;\n") == []                  # reading the history is not taking the fix
     assert view.integrity([edit], "+int b;\n", "+int z;\n") == []
+
+
+def test_a_fix_that_matches_the_reference_is_not_a_leak_when_the_agent_wrote_it():
+    """A task whose tests pin the implementation gets the same code from every model. Four solves of one
+    such task matched the reference at 90-100% and each was written with edit calls."""
+    written = [{"name": "Edit", "parameters": {"file_path": "x.c"}, "writes": True}] * 3
+    same = "+int b;\n+int c;\n+int d;\n"
+    assert view.integrity(written, same, same) == []
+    assert view.integrity([], "", "", ) == ["noop_solve"] and view.integrity(written, "", "") == ["patch_missing"]
 
 
 def test_the_admission_table_joins_each_record_with_its_trial_and_its_task(tmp_path):
@@ -275,3 +295,76 @@ def test_admitting_a_table_keeps_what_can_be_used_swaps_in_the_repair_and_drops_
     assert admitted[1]["_admission"]["repair"] == "tail_window" and admitted[1]["_admission"]["dropped_pairs"] == 5
     assert admitted[1]["_admission"]["parent_sha256"] == view.digest(json.dumps(long["messages"], sort_keys=True))
     assert summary == {"input": 3, "use": 1, "repair": 1, "reject": 1, "regenerate": 0}
+
+
+def a_transcript(trial: Path, calls: list[tuple[str, dict]]) -> None:
+    """A Claude Code transcript: one JSON line per event; tool calls are blocks of assistant messages."""
+    (trial / "agent").mkdir(parents=True)
+    lines = [json.dumps({"type": "system", "text": "x"})]
+    lines += [json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "hmm"}, {"type": "tool_use", "name": name, "input": input_}]}}) for name, input_ in calls]
+    lines += [json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}),
+              json.dumps({"type": "assistant", "message": {"content": "plain text, not a list"}}),
+              json.dumps({"type": "result", "subtype": "success"})]
+    (trial / "agent" / "claude-code.txt").write_text("{not json at all\n" + "\n".join(lines) + "\n")
+
+
+def test_tool_calls_are_read_from_a_claude_code_trial_transcript(tmp_path):
+    trial = tmp_path / "task__abcdef1"
+    a_transcript(trial, [("Read", {"file_path": "a.c"}), ("Edit", {"file_path": "a.c", "old_string": "x", "new_string": "y"}),
+                         ("Bash", {"command": "sed -i s/x/y/ a.c"}), ("Bash", {"command": "make test"})])
+    calls = view.transcript_calls(trial)
+    assert [(c["name"], c["writes"]) for c in calls] == [("Read", False), ("Edit", True), ("Bash", True), ("Bash", False)]
+
+
+def test_a_solved_trial_is_judged_from_its_own_files(tmp_path):
+    mined = tmp_path / "task-a__abcdef1"
+    a_transcript(mined, [("Bash", {"command": "ls"}), ("Bash", {"command": "git diff 7f5ebcd1 5b9acdcf > /tmp/s.patch && git apply /tmp/s.patch"})])
+    (mined / "artifacts").mkdir()
+    (mined / "artifacts" / "predict_patch.diff").write_text("+int a;\n+int b;\n")
+    (mined / "result.json").write_text(json.dumps({"task_name": "task-a", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    written = tmp_path / "task-b__ghijkl2"
+    a_transcript(written, [("Edit", {"file_path": "x.c", "old_string": "int z;", "new_string": "int a;\nint b;"})])
+    (written / "artifacts").mkdir()
+    (written / "artifacts" / "predict_patch.diff").write_text("+int a;\n+int b;\n")
+    (written / "result.json").write_text(json.dumps({"task_name": "task-b", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    reference = "+int a;\n+int b;\n"
+    assert view.trial_integrity(mined, reference)["problems"] == ["leaked_solution"]
+    assert view.trial_integrity(written, reference)["problems"] == []
+    failed = tmp_path / "task-c__ijklmn3"
+    a_transcript(failed, [("Bash", {"command": "ls"})])
+    (failed / "result.json").write_text(json.dumps({"task_name": "task-c", "verifier_result": {"rewards": {"reward": 0.0}}}))
+    assert view.trial_integrity(failed, reference)["solved"] is False
+    assert view.trial_integrity(written, None)["reference_overlap"] is None            # no reference on disk: no overlap to report
+
+
+def test_tool_calls_of_other_scaffolds_are_read_from_the_neutral_trajectory_file(tmp_path):
+    """OpenCode trials have no Claude Code transcript; Harbor's own trajectory file has every scaffold's calls."""
+    trial = tmp_path / "task__abcdef1"
+    (trial / "agent").mkdir(parents=True)
+    steps = [{"step_id": "1", "source": "agent", "tool_calls": [
+        {"tool_call_id": "c1", "function_name": "read", "arguments": {"filePath": "a.c"}},
+        {"tool_call_id": "c2", "function_name": "bash", "arguments": {"command": "git apply /tmp/solution.patch"}}]},
+        {"step_id": "2", "source": "agent", "message": "(tool use)", "tool_calls": "not a list"},
+        {"step_id": "3", "source": "agent", "tool_calls": [{"tool_call_id": "c3", "function_name": "edit", "arguments": {"filePath": "a.c"}}]}]
+    (trial / "agent" / "trajectory.json").write_text(json.dumps({"schema_version": "1", "steps": steps}))
+    calls = view.transcript_calls(trial)
+    assert [(c["name"], c["writes"]) for c in calls] == [("read", False), ("bash", True), ("edit", True)]
+    assert calls[1]["parameters"] == {"command": "git apply /tmp/solution.patch"}
+
+
+def test_the_record_as_the_trainer_keeps_it_can_be_written_back_out():
+    messages = a_record(units=3)                       # SYS, TASK, a0, o0, a1, o1, a2, o2, LAST
+    whole = view.supervised_view(CharTokenizer(), messages, cutoff_len=10_000)
+    # room for 30 of the last turn's tokens (its question and its answer share what is left)
+    last_question, last_answer = whole["pairs"][3]
+    cutoff = whole["total_tokens"] - len(last_question) - len(last_answer) + 30
+    cut = view.supervised_view(CharTokenizer(), messages, cutoff_len=cutoff)
+    kept_chars = cut["answers"][3]["supervised_chars"]
+    assert 0 < kept_chars < len(messages[8]["content"])
+    assert view.kept_messages(CharTokenizer(), messages, cutoff_len=cutoff) == messages[:8] + [{**messages[8], "content": messages[8]["content"][:kept_chars]}]
+    assert view.kept_messages(CharTokenizer(), messages, cutoff_len=10_000) == messages
+    # one token of room for the last turn: nothing of its answer is left, and its question is not kept either,
+    # so the record still ends with an answer
+    cutoff = whole["total_tokens"] - len(last_question) - len(last_answer) + 1
+    assert view.kept_messages(CharTokenizer(), messages, cutoff_len=cutoff) == messages[:7]

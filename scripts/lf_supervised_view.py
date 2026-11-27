@@ -148,15 +148,31 @@ def call_writes_file(name: str, parameters: dict) -> bool:
     return False
 
 
+# Applying a patch file changes files, but the content in it was written somewhere else.
+PATCH_APPLICATION = re.compile(r"\bgit\s+apply\b|(?:^|[\n;&|]\s*)patch\s+-")
+
+
 def shell_writes_file(command: str) -> bool:
-    """A shell command that rewrites a file: cat/echo/printf/tee/patch into a path, or sed/perl in place."""
-    if SED_IN_PLACE.search(command):
+    """A shell command that rewrites a file: cat/echo/printf/tee/patch into a path, sed or perl in place, a patch applied."""
+    if SED_IN_PLACE.search(command) or PATCH_APPLICATION.search(command):
         return True
     for pattern in SHELL_WRITE_PATTERNS:
         for path in pattern.findall(command):
             path = path.strip("'\"")
             if path and not path.startswith("/dev/") and not path.startswith("&") and not path.isdigit():
                 return True
+    return False
+
+
+def authors_content(call: dict) -> bool:
+    """The agent wrote file content of its own: an edit tool, or a shell command that writes. Applying a patch file does not."""
+    name = str(call.get("name") or "").lower()
+    if name in PURE_EDIT_TOOLS:
+        return True
+    if name in MULTI_EDITOR_TOOLS:
+        return str((call.get("parameters") or {}).get("command") or "").strip().lower() in EDITOR_WRITE_COMMANDS
+    if name in SHELL_TOOL_NAMES:
+        return shell_writes_file(PATCH_APPLICATION.sub("", str((call.get("parameters") or {}).get("command") or "")))
     return False
 
 
@@ -323,18 +339,94 @@ def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, over
 
     noop_solve       the task passed with no file changed: nothing was repaired to learn from
     patch_missing    files were edited but the final patch is empty: what changed cannot be checked
-    leaked_solution  the fix was taken from the repository's history rather than written, judged by a
-                     revision patch that was then applied, or by the final patch reproducing the
-                     reference solution. Reading the history alone is not enough.
+    leaked_solution  the fix was taken, not written: a patch between two revisions of the
+                     repository was written to a file and applied, or the final patch reproduces
+                     the reference solution while the trajectory contains no file-writing action.
+                     Matching the reference is not a leak by itself: a task whose tests pin the
+                     implementation gets the same code from every model that writes it.
     """
     problems = []
+    written = any(call.get("writes") for call in calls)
     if empty_patch(final_patch):
-        problems.append("patch_missing" if any(call.get("writes") for call in calls) else "noop_solve")
+        problems.append("patch_missing" if written else "noop_solve")
     signals = set(leak_signals(calls))
     mined_and_applied = bool(signals & {"history_patch", "history_checkout"}) and "history_apply" in signals
-    if mined_and_applied or (patch_overlap(final_patch, reference_patch) or 0) >= overlap:
+    matches_reference = bool(added_lines(final_patch)) and (patch_overlap(final_patch, reference_patch) or 0) >= overlap
+    if mined_and_applied or (matches_reference and not any(authors_content(call) for call in calls)):
         problems.append("leaked_solution")
     return problems
+
+
+def transcript_calls(trial: Path) -> list[dict]:
+    """The tool calls of a Claude Code trial, read from its transcript (agent/claude-code.txt)."""
+    path = trial / "agent" / "claude-code.txt"
+    calls: list[dict] = []
+    if not path.is_file():                         # another scaffold: Harbor's own record of the steps
+        return neutral_trajectory_calls(trial / "agent" / "trajectory.json")
+    with path.open(errors="replace") as handle:
+        for line in handle:
+            if '"tool_use"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            content = event.get("message").get("content") if isinstance(event, dict) and isinstance(event.get("message"), dict) else None
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    parameters = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    calls.append({"name": block.get("name"), "parameters": parameters, "writes": call_writes_file(block.get("name") or "", parameters)})
+    return calls
+
+
+def neutral_trajectory_calls(path: Path) -> list[dict]:
+    """Tool calls from Harbor's scaffold-neutral trajectory file (agent/trajectory.json), when there is no transcript."""
+    calls: list[dict] = []
+    try:
+        steps = (json.loads(path.read_text()) or {}).get("steps") or []
+    except (OSError, ValueError, AttributeError):
+        return calls
+    for step in steps if isinstance(steps, list) else []:
+        for call in (step.get("tool_calls") if isinstance(step, dict) and isinstance(step.get("tool_calls"), list) else []):
+            if isinstance(call, dict):
+                parameters = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+                calls.append({"name": call.get("function_name"), "parameters": parameters,
+                              "writes": call_writes_file(call.get("function_name") or "", parameters)})
+    return calls
+
+
+def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
+    """Did this trial solve its task by repairing it? Judged from the trial's own files."""
+    trial = Path(trial)
+    result, patch = trial / "result.json", trial / "artifacts" / "predict_patch.diff"
+    try:
+        row = json.loads(result.read_text()) if result.is_file() else {}
+    except (OSError, ValueError):
+        row = {}
+    reward = ((row.get("verifier_result") or {}).get("rewards") or {}).get("reward") if isinstance(row, dict) else None
+    final_patch = patch.read_text(errors="replace") if patch.is_file() else ""
+    calls = transcript_calls(trial)
+    overlap = patch_overlap(final_patch, reference_patch) if reference_patch is not None else None
+    return {"task": row.get("task_name") if isinstance(row, dict) else None, "solved": reward == 1.0,
+            "final_patch_bytes": len(final_patch), "calls": len(calls), "writes": sum(1 for call in calls if call["writes"]),
+            "reference_overlap": None if overlap is None else round(overlap, 4), "leak_signals": leak_signals(calls),
+            "problems": integrity(calls, final_patch, reference_patch or "") if reward == 1.0 else []}
+
+
+def kept_messages(tokenizer, messages: list[dict], cutoff_len: int) -> list[dict]:
+    """The record as the Trainer keeps it: whole turns, then the answer cut where the cutoff falls, then nothing."""
+    view = supervised_view(tokenizer, messages, cutoff_len)
+    if not view["valid"]:
+        return list(messages)
+    has_system = messages[0].get("role") == "system"
+    kept = list(messages[:1]) if has_system else []
+    for index, answer in enumerate(view["answers"]):
+        question = messages[(1 if has_system else 0) + 2 * index]
+        if answer["supervised_chars"] <= 0 and index > 0:
+            break
+        kept.append(question)
+        kept.append({**messages[answer["index"] + (1 if has_system else 0)], "content": messages[answer["index"] + (1 if has_system else 0)]["content"][:answer["supervised_chars"]]})
+    return kept
 
 
 def tail_window(tokenizer, messages: list[dict], cutoff_len: int) -> tuple[list[dict], int]:
