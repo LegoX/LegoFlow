@@ -143,13 +143,14 @@ def classify(summary: dict, *, has_tools: bool, first_turn: bool, force_tool: bo
     if not force_tool or not has_tools or is_pinned(tool_choice):
         return None
     if not summary["text"].strip():
-        # Reasoning that stops without a text or a tool call ends a headless
-        # agent's session with an empty result (3 of 2,186 kept replies in one
-        # campaign; each ended a trial). A reply cut at the output limit is a
-        # reasoning runaway, and one with nothing at all may be a filtered
-        # reply the bridge reported as end_turn: both are left alone.
-        reasoning = summary.get("thinking", "").strip()
-        return "force_tool" if reasoning and summary["stop_reason"] not in FINAL_STOP_REASONS else None
+        # A reply with no text and no tool call ends a headless agent's session
+        # (3 of 2,186 kept replies in one campaign; each ended a trial). Nothing
+        # at all is never an answer either: the model reasoned and stopped, or
+        # the upstream stream was cut before its first content and the proxy's
+        # bridge closed it as an empty reply, message_stop included (18 of 25
+        # cut requests in one loaded run reached the agent that way). A reply cut
+        # at the output limit is a reasoning runaway and is left alone.
+        return None if summary["stop_reason"] in FINAL_STOP_REASONS else "force_tool"
     if first_turn:
         return "force_tool"
     return "force_tool" if is_preamble(summary["text"]) else None
@@ -323,7 +324,9 @@ class ProxyGuard(CustomLogger):
         body = self._original_body(request_data)        # what the client asked for
         if kind is None:
             summary = parse_anthropic_sse(b"".join(buffered))
-            kind = classify(summary, has_tools=bool(body.get("tools")), tool_choice=body.get("tool_choice"),
+            # A re-issue carries the forced choice this guard set, not the client's: a
+            # reply to it that comes back empty is cut like any other.
+            kind = classify(summary, has_tools=bool(body.get("tools")), tool_choice=None if depth else body.get("tool_choice"),
                             first_turn=not any(m.get("role") == "assistant" for m in body.get("messages") or []),
                             force_tool=self.force_tool)
         if kind is None:

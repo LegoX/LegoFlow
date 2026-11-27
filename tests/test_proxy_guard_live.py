@@ -70,6 +70,16 @@ class Upstream(BaseHTTPRequestHandler):
         if STATE["left"]:
             mode, STATE["left"] = STATE["mode"], STATE["left"] - 1
 
+        if mode == "gone":  # closed before any content: the proxy's bridge hands this on as an empty reply
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
+
         if mode == "abort":  # chunked body closed before its terminating chunk
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -296,10 +306,31 @@ def test_reply_without_text_or_tool_call_is_reissued_forcing_a_tool_call(stack):
     assert (view["stop_reason"], view["tool_use"]) == ("tool_use", 1)
 
 
-def test_reply_with_nothing_at_all_is_not_reissued(stack):
-    view, calls, _ = run(stack, "silent", 1)                 # the bridge reports a filtered reply the same way
+def test_reply_with_nothing_at_all_is_reissued_too(stack):
+    """Whatever produces it (a model that returns nothing, a filtered reply), it ends the agent's session."""
+    view, calls, choices = run(stack, "silent", 1)
 
-    assert calls == 1 and (view["stop_reason"], view["tool_use"]) == ("end_turn", 0)
+    assert calls == 2 and choices == [None, "required"]
+    assert (view["stop_reason"], view["tool_use"]) == ("tool_use", 1)
+
+
+def test_a_stream_cut_before_its_first_content_is_reissued(stack):
+    """The proxy's bridge closes such a stream as a reply with nothing in it, message_stop
+    included, so it does not look like a cut: in one loaded run 18 of 25 cut requests
+    reached the agent this way while the guard logged nothing."""
+    view, calls, choices = run(stack, "gone", 1)
+
+    assert calls == 2 and choices == [None, "required"]
+    assert (view["stop_reason"], view["tool_use"], view["arg_deltas"]) == ("tool_use", 1, 6)
+
+
+def test_a_forced_request_that_comes_back_empty_is_reissued_again(stack):
+    """The re-issue carries the forced tool call this guard asked for; that is not the client's pin,
+    so a second cut is rescued too (under load every second attempt of the hard-cut test ended here)."""
+    view, calls, choices = run(stack, "gone", 2)
+
+    assert calls == 3 and choices == [None, "required", "required"]     # "any" reaches the upstream as "required"
+    assert (view["stop_reason"], view["tool_use"], view["arg_deltas"]) == ("tool_use", 1, 6)
 
 
 def test_a_client_that_pinned_the_tool_choice_is_not_overridden(stack):

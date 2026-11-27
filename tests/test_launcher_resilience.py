@@ -90,8 +90,10 @@ def summary(**overrides):
     ({"text": "  \n", "thinking": "Let me look at the tests.", "stop_reason": None}, {"first_turn": False}, "force_tool"),
     # a reply cut at the output limit is a reasoning runaway: re-issuing would only pay for another
     ({"text": "", "thinking": "Let me look" * 5000, "stop_reason": "max_tokens"}, {"first_turn": False}, None),
-    # nothing at all may be a filtered reply, which the bridge reports as end_turn: never re-issued
-    ({"text": "", "thinking": "", "stop_reason": "end_turn"}, {"first_turn": False}, None),
+    # nothing at all is also what a stream cut before its first content looks like once the
+    # proxy's bridge has closed it (message_stop included), so it is re-issued too
+    ({"text": "", "thinking": "", "stop_reason": "end_turn"}, {"first_turn": False}, "force_tool"),
+    ({"text": "", "thinking": "", "stop_reason": None}, {"first_turn": False}, "force_tool"),
     ({"text": "", "thinking": "Let me look.", "stop_reason": "stop_sequence"}, {"first_turn": False}, None),
     ({"text": "", "thinking": "Let me look.", "stop_reason": "refusal"}, {"first_turn": False}, None),
     ({"text": "", "thinking": "Let me look.", "stop_reason": "end_turn"}, {"first_turn": False, "has_tools": False}, None),
