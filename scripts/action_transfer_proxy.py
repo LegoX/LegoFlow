@@ -37,7 +37,7 @@ INSPECT = re.compile(
 
 
 def view():
-    spec = importlib.util.spec_from_file_location("action_transfer_view", Path(__file__).resolve().parent / "lf_supervised_view.py")
+    spec = importlib.util.spec_from_file_location("action_transfer_provenance", Path(__file__).resolve().parent / "sft_record_provenance.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

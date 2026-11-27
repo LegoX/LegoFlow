@@ -5,7 +5,7 @@ The converter (LegoFlow-Trace-Crafter, a read-only checkout) leaves a call the s
 to run out of the record, and with it the whole answer that made it: when one of a batch of
 parallel calls is refused, the calls that succeeded alongside it are lost too. In one record of
 the first round two edits of a file were dropped that way, although the agent made them, they
-succeeded, and later turns build on them. scripts/lf_supervised_view.py (repository root) reports
+succeeded, and later turns build on them. scripts/sft_record_provenance.py (repository root) reports
 such a record as `lost_edits`.
 
 This runs the converter's own rendering again on the trial's last logged request, then removes
@@ -60,7 +60,7 @@ def drop_refused_calls(messages: list[dict]) -> list[dict]:
 
 
 def load_view():
-    spec = importlib.util.spec_from_file_location("reconvert_view", BLOCK_DIR.parent.parent / "scripts" / "lf_supervised_view.py")
+    spec = importlib.util.spec_from_file_location("reconvert_provenance", BLOCK_DIR.parent.parent / "scripts" / "sft_record_provenance.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

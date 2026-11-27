@@ -161,7 +161,7 @@ def main() -> int:
 
 
 def load_view():
-    spec = importlib.util.spec_from_file_location("sft_task_yield_view", Path(__file__).resolve().parent / "lf_supervised_view.py")
+    spec = importlib.util.spec_from_file_location("sft_task_yield_provenance", Path(__file__).resolve().parent / "sft_record_provenance.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

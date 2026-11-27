@@ -15,7 +15,7 @@ each task (legoflow.frontier_bands.v1):
               got to the end)
   invalid     passed at least once without a repair to learn from: the task passed
               with no file changed, or the fix was taken from the repository's own
-              history (scripts/lf_supervised_view.py at the repository root judges
+              history (scripts/sft_record_provenance.py at the repository root judges
               each solved trial from its final patch and its tool calls). Such a
               task teaches nothing and its passes do not count; the curator leaves
               it out of every pool. The reasons travel with the band.
@@ -61,7 +61,7 @@ def jobs_dir(config: Path | None) -> Path:
 
 
 def load_view():
-    spec = importlib.util.spec_from_file_location("pool_feedback_view", BLOCK_DIR.parent.parent / "scripts" / "lf_supervised_view.py")
+    spec = importlib.util.spec_from_file_location("pool_feedback_provenance", BLOCK_DIR.parent.parent / "scripts" / "sft_record_provenance.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
