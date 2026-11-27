@@ -5,9 +5,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -202,6 +204,27 @@ def test_a_one_turn_pass_is_a_result_not_a_failure(job):
 def test_unscored_verifier_timeouts_are_not_repaired(job):
     trial(job, "keep__verifier-1", None, "VerifierTimeoutError")
     assert "keep__verifier-1" in status.classify(job)["keep"]
+
+
+def test_an_agent_that_quit_soon_after_starting_is_told_from_a_turn_cap_and_a_missing_environment(tmp_path):
+    job = tmp_path / "main"
+    now = time.time()
+
+    def finished(name, seconds, exception="NonZeroAgentExitCodeError"):
+        folder = job / f"{name}__abcdef1"
+        folder.mkdir(parents=True)
+        (folder / "result.json").write_text(json.dumps({
+            "task_name": name, "exception_info": {"exception_type": exception},
+            "agent_execution": {"started_at": "2026-11-27T22:00:00Z",
+                                "finished_at": f"2026-11-27T22:{seconds // 60:02d}:{seconds % 60:02d}Z"}}))
+
+    finished("refused__task-1", 26)                      # every call rejected
+    finished("capped__task-2", 3 * 3600)                 # worked for three hours, then ran out of turns
+    finished("unbuilt__task-3", 5, "RuntimeError")       # no agent ever ran
+    finished("refused__task-4", 26)
+    os.utime(job / "refused__task-4__abcdef1" / "result.json", (now - 3600, now - 3600))
+    assert status.agents_quit_since(job, 0) == ["refused__task-1__abcdef1", "refused__task-4__abcdef1"]
+    assert status.agents_quit_since(job, now - 60) == ["refused__task-1__abcdef1"]      # only since the watchdog began
 
 
 def test_cli_prints_shell_ready_lines(job):

@@ -25,9 +25,18 @@
 # night). So a pause far longer than the interval between two passes puts the
 # watchdog at rest for --idle-minutes: every trial gets a fresh idle window.
 
-# The loop ends when the job is finished, or when the process that started it is
-# gone. Harbor writes the job's result.json as soon as the first trial finishes
-# and keeps updating it; only a non-null finished_at marks the end.
+# The watchdog also ends the job itself when the upstream refuses every call.
+# An agent whose model calls are all rejected gives up seconds after its first
+# one; Harbor retries it and moves on, and each further task dies the same way.
+# One quota that ran out at night consumed 99 trials in three hours like this.
+# Four agents quitting within minutes of starting is never a model result, so
+# the job is stopped while the tasks it has not started are still unstarted;
+# scripts/harbor_repair.sh re-runs what was cut once the upstream answers.
+#
+# The loop ends when the job is finished, when the job is stopped this way, or
+# when the process that started it is gone. Harbor writes the job's result.json
+# as soon as the first trial finishes and keeps updating it; only a non-null
+# finished_at marks the end.
 set -uo pipefail
 
 BLOCK_DIR="${1:?usage: harbor_stall_watchdog.sh <block-dir> --job <job-dir> [--idle-minutes N] [--interval S] [--dry-run]}"
@@ -53,6 +62,8 @@ done
     echo "harbor_stall_watchdog.sh: --idle-minutes and --interval must be positive integers, --grace a non-negative one" >&2; exit 2; }
 DOCKER="${HARBOR_DOCKER:-docker}"
 LOG="$JOB/stall_watchdog.log"
+CLASSIFIER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/harbor_trial_status.py"
+REFUSED_AFTER=4      # agents that quit soon after starting, since this watchdog began
 PARENT=$PPID
 KILLED=" "      # trials already ended in this run: Harbor needs a moment to react
 LAST_PASS=0     # when the previous pass ran
@@ -106,8 +117,20 @@ newest_write() {  # newest_write <trial dir> <now>: seconds since the agent last
 }
 
 log "watchdog started: idle threshold ${IDLE_MINUTES} min, every ${INTERVAL} s$( [[ "$DRY_RUN" == 1 ]] && echo ' (dry run)')"
+STARTED=$(now)
 while ! job_finished; do
     kill -0 "$PARENT" 2>/dev/null || { log "starter is gone; exiting"; exit 0; }
+    quit="$(python3 "$CLASSIFIER" --job-dir "$JOB" --quit-since "$STARTED" 2>/dev/null | sed -n 's/^QUIT=//p')"
+    if [[ "${quit:-0}" -ge "$REFUSED_AFTER" ]]; then
+        if [[ "$DRY_RUN" == 1 ]]; then
+            log "$quit agents quit within minutes of starting: the upstream is refusing their calls; would stop the job"
+            echo "$quit agents quit soon after starting; would stop the job"
+            exit 0
+        fi
+        log "$quit agents quit within minutes of starting: the upstream is refusing their calls; stopping the job so its unstarted tasks stay unrun"
+        bash "$BLOCK_DIR/scripts/stop.sh" --job "$(basename "$JOB")" >>"$LOG" 2>&1 || log "stop.sh failed"
+        exit 0
+    fi
     NOW=$(now)
     if (( LAST_PASS > 0 && NOW - LAST_PASS > INTERVAL * 5 )); then
         SETTLED_AT=$NOW

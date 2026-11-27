@@ -6,6 +6,7 @@ Harbor and everything about what the watchdog decides and who it kills.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -84,9 +85,9 @@ def world(tmp_path):
     return tmp_path, job, trial
 
 
-def start(tmp_path: Path, *args: str) -> subprocess.Popen:
+def start(tmp_path: Path, *args: str, block: Path | None = None) -> subprocess.Popen:
     env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "FAKE_DIR": str(tmp_path)}
-    command = " ".join(f"'{part}'" for part in (str(WATCHDOG), str(REPO / "blocks/tracer"), "--job", str(tmp_path / "job"),
+    command = " ".join(f"'{part}'" for part in (str(WATCHDOG), str(block or REPO / "blocks/tracer"), "--job", str(tmp_path / "job"),
                                                  "--interval", "1", "--grace", "1", *args))
     # a starter that lives as long as the test needs it
     return subprocess.Popen(["bash", "-c", f"({command}) & wd=$!; sleep 8; kill $wd 2>/dev/null; wait $wd; true"],
@@ -97,6 +98,59 @@ def kills(tmp_path: Path) -> list[str]:
     path = tmp_path / "kills.log"
     # one line per signal: "<container> <-TERM|-KILL> <pid>"
     return [line.removeprefix("exec ") for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def quit_trial(job: Path, name: str, seconds: int, exception: str = "NonZeroAgentExitCodeError") -> None:
+    """A finished trial whose agent exited with an error `seconds` after starting."""
+    folder = job / f"{name}__abcdef1"
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps({
+        "task_name": name, "verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": {"exception_type": exception},
+        "agent_execution": {"started_at": "2026-11-27T22:00:00Z",
+                            "finished_at": f"2026-11-27T22:{seconds // 60:02d}:{seconds % 60:02d}Z"}}))
+
+
+def block_with_a_recording_stop(tmp_path: Path) -> Path:
+    block = tmp_path / "block"
+    (block / "scripts").mkdir(parents=True)
+    (block / "scripts" / "stop.sh").write_text('#!/usr/bin/env bash\necho "stop.sh $*" >>"$FAKE_DIR/stop.log"\n')
+    (block / "scripts" / "stop.sh").chmod(0o755)
+    return block
+
+
+def test_the_job_is_stopped_when_agents_keep_quitting_right_after_they_start(world):
+    """Every model call rejected: each agent gives up within seconds and Harbor moves on to the next
+    task, so a quota that ran out consumed 99 trials in three hours. Stopping the job leaves the
+    tasks it has not started yet unrun."""
+    tmp_path, job, trial = world
+    for i in range(1, 5):
+        quit_trial(job, f"refused__task-{i}", seconds=26)
+    proc = start(tmp_path, block=block_with_a_recording_stop(tmp_path))
+    proc.wait(timeout=40)
+    assert (tmp_path / "stop.log").read_text().splitlines() == ["stop.sh --job job"]
+    assert "4 agents quit within minutes of starting: the upstream is refusing their calls" in (job / "stall_watchdog.log").read_text()
+
+
+def test_a_few_quick_exits_do_not_stop_the_job(world):
+    tmp_path, job, trial = world
+    quit_trial(job, "refused__task-1", seconds=26)
+    quit_trial(job, "refused__task-2", seconds=26)
+    quit_trial(job, "capped__task-3", seconds=3 * 3600)                      # ran out of its turn budget after three hours
+    quit_trial(job, "unbuilt__task-4", seconds=5, exception="RuntimeError")  # the environment never came up
+    proc = start(tmp_path, block=block_with_a_recording_stop(tmp_path))
+    proc.wait(timeout=40)
+    assert not (tmp_path / "stop.log").exists()
+    assert "refusing" not in (job / "stall_watchdog.log").read_text()
+
+
+def test_a_dry_run_reports_the_refusing_upstream_and_stops_nothing(world):
+    tmp_path, job, trial = world
+    for i in range(1, 5):
+        quit_trial(job, f"refused__task-{i}", seconds=26)
+    proc = start(tmp_path, "--dry-run", block=block_with_a_recording_stop(tmp_path))
+    proc.wait(timeout=40)
+    assert not (tmp_path / "stop.log").exists()
+    assert "would stop the job" in (job / "stall_watchdog.log").read_text()
 
 
 def test_it_ends_only_the_agent_of_a_stalled_trial(world):

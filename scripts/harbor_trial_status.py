@@ -29,10 +29,12 @@ nothing from emulation.
 Tasks of the dataset that have no trial directory at all (the job was cut
 short) are in neither list and so are not excluded: a re-run picks them up.
 
-Output (two lines, made for a shell to read):
+Output (lines made for a shell to read):
   RETRY=<n>
   EXCLUDE_ARGS=<--exclude-task-name ... for every task to keep>
   REASONS=<json: reason -> task count>
+  QUIT=<n>                   only with --quit-since: trials finished since that
+                             instant whose agent quit within minutes of starting
 
 Usage:
   python3 scripts/harbor_trial_status.py --job-dir <job> [--max-one-turn 1] [--build-failures-only]
@@ -42,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import json
 import sys
 from pathlib import Path
@@ -186,6 +189,39 @@ def classify(job_dir: Path, max_one_turn: int = 1, build_failures_only: bool = F
     return {"retry": retry, "keep": keep, "reasons": dict(sorted(reasons.items()))}
 
 
+QUIT_MINUTES = 5     # an agent that exits with an error this fast never worked on the task
+
+
+def agents_quit_since(job_dir: Path, since: float) -> list[str]:
+    """Trials finished since `since` whose agent exited with an error soon after starting.
+
+    An agent whose every model call is rejected gives up seconds after its first
+    one. Harbor retries it, then moves on to the next task, and each of those
+    dies the same way: one quota that ran out consumed 99 trials in three hours.
+    Such a trial still gets a verifier score, over a repository the agent never
+    touched.
+    """
+    quit_ = []
+    for result in sorted(job_dir.glob("*/result.json")):
+        try:
+            if result.stat().st_mtime < since:
+                continue
+            row = json.loads(result.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(row, dict) or (row.get("exception_info") or {}).get("exception_type") != "NonZeroAgentExitCodeError":
+            continue
+        agent = row.get("agent_execution") or {}
+        try:
+            span = (datetime.datetime.fromisoformat(agent["finished_at"].replace("Z", "+00:00"))
+                    - datetime.datetime.fromisoformat(agent["started_at"].replace("Z", "+00:00"))).total_seconds()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if span < QUIT_MINUTES * 60:
+            quit_.append(result.parent.name)
+    return quit_
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--job-dir", required=True, type=Path)
@@ -193,6 +229,8 @@ def main() -> int:
                         help="a scored-0 trial with at most this many agent turns counts as giving up (default 1)")
     parser.add_argument("--build-failures-only", action="store_true",
                         help="re-run only the tasks whose every trial failed to build or start its environment")
+    parser.add_argument("--quit-since", type=float, default=None, metavar="EPOCH",
+                        help="also print QUIT=<n>: trials finished since this instant whose agent quit soon after starting")
     args = parser.parse_args()
     if not args.job_dir.is_dir():
         print(f"ERROR: job dir not found: {args.job_dir}", file=sys.stderr)
@@ -201,6 +239,8 @@ def main() -> int:
     print(f"RETRY={len(status['retry'])}")
     print("EXCLUDE_ARGS=" + " ".join(f"--exclude-task-name {task}" for task in status["keep"]))
     print("REASONS=" + json.dumps(status["reasons"], sort_keys=True))
+    if args.quit_since is not None:
+        print(f"QUIT={len(agents_quit_since(args.job_dir, args.quit_since))}")
     return 0
 
 
