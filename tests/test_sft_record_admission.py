@@ -36,9 +36,11 @@ def test_the_table_is_written_for_every_job_and_in_apply_mode_so_are_the_admitte
     sft_root, jobs_root = tmp_path / "sft_data", tmp_path / "jobs"
     (sft_root / "j1").mkdir(parents=True)
     (sft_root / "j1" / "lf.json").write_text(json.dumps(records()))
-    for record in records():                       # each record has its solved trial, with the patch it left behind
+    for record in records():                       # each record has its solved trial, with its transcript and the patch it left behind
         trial = jobs_root / "j1" / f"{record['_instance_id'][:30]}__abcdef1"
         (trial / "artifacts").mkdir(parents=True)
+        (trial / "agent").mkdir()
+        (trial / "agent" / "claude-code.txt").write_text("")            # solved without a tool call, as the record says
         (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
         (trial / "result.json").write_text(json.dumps({"task_name": record["_instance_id"], "verifier_result": {"rewards": {"reward": 1.0}}}))
 

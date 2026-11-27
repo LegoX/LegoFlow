@@ -191,10 +191,11 @@ def test_the_decision_names_the_cheapest_step_that_makes_the_record_usable():
 def test_the_admission_table_joins_each_record_with_its_trial_and_its_task(tmp_path):
     job, tasks = tmp_path / "jobs" / "j1", tmp_path / "tasks"
     for name, patch in (("owner__repo-1", ""), ("owner__repo-2", "+int b;\n"), ("owner__repo-3", "+int b;\n")):
-        trial = job / f"{name}__abcdef1" / "artifacts"
-        trial.mkdir(parents=True)
-        (trial / "predict_patch.diff").write_text(patch)
-        (trial.parent / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
+        trial = job / f"{name}__abcdef1"
+        a_transcript(trial, [])                                              # solved without a tool call: so was the record
+        (trial / "artifacts").mkdir()
+        (trial / "artifacts" / "predict_patch.diff").write_text(patch)
+        (trial / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
         solution = tasks / name / "solution"
         solution.mkdir(parents=True)
         (solution / "fix.patch").write_text("+int z;\n" if name.endswith("3") else "+int b;\n")
@@ -213,13 +214,31 @@ def test_the_admission_table_joins_each_record_with_its_trial_and_its_task(tmp_p
 def test_records_are_joined_to_trials_by_task_name_harbor_truncates_the_directory_name(tmp_path):
     job = tmp_path / "jobs" / "j1"
     name = "oneapi-src__unified-memory-framework-429"
-    trial = job / f"{name[:30]}__Vp9n3kg" / "artifacts"
-    trial.mkdir(parents=True)
-    (trial / "predict_patch.diff").write_text("+int b;\n")
-    (trial.parent / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
+    trial = job / f"{name[:30]}__Vp9n3kg"
+    (trial / "agent").mkdir(parents=True)
+    (trial / "agent" / "trajectory.json").write_text(json.dumps({"steps": []}))   # OpenCode: Harbor's own record of the steps
+    (trial / "artifacts").mkdir()
+    (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
+    (trial / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
     record = {"messages": a_record(units=1), "_instance_id": name, "_agent_type": "opencode", "_score": {}}
     row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job)[0]
     assert row["final_patch_bytes"] == len("+int b;\n") and row["action"] == "use"
+
+
+def test_a_record_whose_fix_cannot_be_traced_is_not_admitted_on_its_length_alone(tmp_path):
+    """That nothing can be found out about where a fix came from is not the same as nothing being wrong."""
+    job, tasks = tmp_path / "jobs" / "j1", tmp_path / "tasks"
+    names = ("owner__repo-1", "owner__repo-2", "owner__repo-3")
+    for name in names[1:]:                                                   # no trial of the job solved the first task
+        (job / f"{name}__abcdef1").mkdir(parents=True)
+        (job / f"{name}__abcdef1" / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
+    a_transcript(job / "owner__repo-2__abcdef1", [])                          # the second: its final patch was never captured
+    (job / "owner__repo-3__abcdef1" / "artifacts").mkdir()                    # the third: its transcript is gone
+    (job / "owner__repo-3__abcdef1" / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
+    records = [{"messages": a_record(units=1), "_instance_id": name, "_agent_type": "claudecode", "_score": {}} for name in names]
+    table = view.admission_table(CharTokenizer(), records, cutoff_len=10_000, job_dir=job, tasks_dir=tasks)
+    assert [(row["action"], row["reason"]) for row in table] == [
+        ("reject", "no_solved_trial"), ("reject", "patch_not_captured"), ("reject", "unknown")]
 
 
 def test_admitting_a_table_keeps_what_can_be_used_swaps_in_the_repair_and_drops_the_rest():

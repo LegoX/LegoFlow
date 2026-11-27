@@ -282,7 +282,7 @@ def patch_overlap(final_patch: str, reference_patch: str) -> float | None:
 
 
 def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, overlap: float = 0.9,
-             task: str = "", layout: str = "harbor-base") -> list[str]:
+             task: str = "", layout: str = "harbor-base", require_patch: bool = False) -> list[str]:
     """Why a solved record cannot be trusted as a demonstration of a repair; empty when nothing is wrong.
 
     noop_solve       the task passed with no file changed: nothing was repaired to learn from
@@ -290,6 +290,9 @@ def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, over
                      Both are read on an image whose last commit is the tree the agent started from. On one that
                      keeps the fix at HEAD an empty final patch means the tree was returned to the fix, which the
                      signals below explain, so the patch is not judged by itself there.
+    patch_not_captured  the trial's final patch was never captured, so what changed cannot be checked
+                     (only where `require_patch` is set: for a record about to be admitted; a task's
+                     evidence is judged without it)
     leaked_solution  the fix was taken, not written: a patch between two revisions of the repository was written
                      to a file and applied; the image keeps the fix at HEAD and the agent printed it or put the
                      tree back to it; the task's own repository was fetched from the internet; or the final patch
@@ -299,7 +302,9 @@ def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, over
     """
     problems = []
     written = any(call.get("writes") for call in calls)
-    if layout != "fix-at-head" and final_patch is not None and empty_patch(final_patch):      # None: the final patch was never captured
+    if final_patch is None:                                  # None: the trial's final patch was never captured
+        return ["patch_not_captured"] if require_patch else []
+    if layout != "fix-at-head" and empty_patch(final_patch):
         problems.append("patch_missing" if written else "noop_solve")
     signals = set(leak_signals(calls, task=task, layout=layout))
     mined_and_applied = bool(signals & {"history_patch", "history_checkout"}) and "history_apply" in signals
@@ -382,6 +387,12 @@ def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
             "problems": integrity(calls, final_patch, reference_patch or "", task=task, layout=layout) if reward == 1.0 else []}
 
 
+def has_transcript(trial: Path) -> bool:
+    """Is there a record of the trial's tool calls to compare with: Claude Code's transcript, or Harbor's own."""
+    trial = Path(trial)
+    return (trial / "agent" / "claude-code.txt").is_file() or (trial / "agent" / "trajectory.json").is_file()
+
+
 def record_calls(record: dict) -> list[dict]:
     """The tool calls written in a record's answers."""
     return [call for message in record.get("messages") or [] if message.get("role") == "assistant"
@@ -406,12 +417,17 @@ def _canonical_value(value) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def fidelity(accepted: list[dict], recorded: list[dict]) -> dict:
+def fidelity(accepted: list[dict], recorded: list[dict], *, comparable: bool = True) -> dict:
     """Does the record reproduce the tool calls the scaffold accepted?
 
     Calls are compared as a multiset, by name and by parameters with their whitespace normalised.
-    A file-writing call of the agent that is missing from the record is the serious case: the
-    record is then not what the agent did. `incomplete` and `extra` are lesser mismatches.
+    `exact` is every accepted call present and no other. A file-writing call of the agent that is
+    missing from the record is the serious case, `lost_edits`: the record is then not what the agent
+    did. Any other missing call is `incomplete`; a call the scaffold never accepted is `extra`.
+    `order_kept` says whether the record also writes them in the order the scaffold accepted them:
+    a parallel batch may be written in another order and still be exact. `unknown` (the caller passes
+    `comparable=False`, for a trial whose transcript cannot be read) is not a match, whatever either
+    side holds.
     """
     expected = [call for call in accepted if not call.get("failed")]     # a call that failed is not expected in a record
     left, right = collections.Counter(map(_canonical_call, expected)), collections.Counter(map(_canonical_call, recorded))
@@ -419,9 +435,11 @@ def fidelity(accepted: list[dict], recorded: list[dict]) -> dict:
     total_left, total_right = sum(left.values()), sum(right.values())
     missing = list((left - right).elements())
     missing_writes = sum(1 for name, parameters in missing if call_writes_file(name, dict(parameters)))
+    extra = sum((right - left).values())
     recall = round(common / total_left, 4) if total_left else None
     precision = round(common / total_right, 4) if total_right else None
-    verdict = ("lost_edits" if missing_writes else "incomplete" if recall is not None and recall < 0.98
-               else "extra" if precision is not None and precision < 0.98 else "exact")
-    return {"recall": recall, "precision": precision, "missing": len(missing), "extra": sum((right - left).values()),
-            "missing_writes": missing_writes, "failed_not_expected": len(accepted) - len(expected), "verdict": verdict}
+    verdict = ("unknown" if not comparable else "lost_edits" if missing_writes else "incomplete" if missing else "extra" if extra else "exact")
+    return {"recall": recall, "precision": precision, "missing": len(missing), "extra": extra,
+            "missing_writes": missing_writes, "failed_not_expected": len(accepted) - len(expected),
+            "order_kept": list(map(_canonical_call, expected)) == list(map(_canonical_call, recorded)) if comparable else None,
+            "verdict": verdict}

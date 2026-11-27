@@ -258,6 +258,22 @@ def test_fidelity_tells_a_record_that_reproduces_the_accepted_calls_from_one_tha
     assert provenance.fidelity(accepted, accepted[:2] + [a_call("Read", file_path="x")])["verdict"] == "incomplete"
 
 
+def test_exact_means_every_call_and_no_other_and_says_whether_the_order_was_kept():
+    accepted = [a_call("Read", file_path="a.c"), a_call("Edit", file_path="a.c", old_string="x", new_string="y")] + [a_call("Bash", command=f"ls d{i}") for i in range(48)]
+    exact = provenance.fidelity(accepted, list(accepted))
+    assert exact["verdict"] == "exact" and exact["order_kept"] is True
+    one_read_gone = provenance.fidelity(accepted, accepted[1:])                 # one read of fifty is gone: not exact
+    assert (one_read_gone["verdict"], one_read_gone["missing"]) == ("incomplete", 1)
+    reordered = provenance.fidelity(accepted, accepted[1:] + accepted[:1])       # the same calls in another order, as a parallel batch is written
+    assert (reordered["verdict"], reordered["order_kept"]) == ("exact", False)
+    both = provenance.fidelity(accepted, accepted[1:] + [a_call("Read", file_path="b.c")])
+    assert both["verdict"] == "incomplete"                                      # something missing and something extra: the missing is named
+    assert provenance.fidelity([], list(accepted))["verdict"] == "extra"           # the scaffold accepted nothing: everything is extra
+    # a trial whose transcript cannot be read is not a match, whatever either side holds
+    assert provenance.fidelity(list(accepted), list(accepted), comparable=False)["verdict"] == "unknown"
+    assert provenance.fidelity([], [], comparable=False)["verdict"] == "unknown"
+
+
 def test_a_call_that_came_back_with_an_error_is_marked_so(tmp_path):
     trial = tmp_path / "owner__repo-1__abcdef1"
     a_transcript(trial, [("Edit", {"file_path": "a.c"}), ("Bash", {"command": "ls"}), ("Edit", {"file_path": "b.c"})], failed={0})
