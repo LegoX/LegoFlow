@@ -11,10 +11,10 @@
 #
 # For each pass, scripts/harbor_trial_status.py decides which tasks of the
 # latest job directory need another run; if there are none, it stops. Otherwise
-# the block's own start.sh is invoked with <BLOCK>_REPAIR_OF pointing at that
-# job directory, so the repair runs through the exact launch path of a normal
-# job (preflight, proxy and its guard, trajectory logging, conversion) and only
-# differs in two ways: the job is named <main job>-rpr<N> and every task that
+# the block's own start.sh is invoked with its repair hint (EVAL_REPAIR_OF or
+# TRAJGEN_REPAIR_OF) pointing at that job directory, so the repair runs through
+# the exact launch path of a normal job (preflight, proxy and its guard,
+# trajectory logging, conversion) and only differs in two ways: the job is named <main job>-rpr<N> and every task that
 # already has a usable trial is excluded.
 #
 # A repair is a job of its own on purpose: the main job's result.json keeps

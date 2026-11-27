@@ -443,3 +443,49 @@ def test_prune_keeps_networks_younger_than_ten_minutes(tmp_path):
     run_capacity(bin_dir, "--prune")
     assert not (tmp_path / "removed.log").exists()
 
+
+
+def _gateway(answer: int, body: bytes):
+    """A stand-in gateway on a free port that answers every request with `answer` and `body`."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(answer)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}/v1"
+
+
+def test_the_launch_probe_names_a_used_up_quota():
+    """A gateway answers a used-up quota and a bad key with the same 403; at night the message
+    "credentials are invalid" sent the operator looking in the wrong place."""
+    server, base = _gateway(403, json.dumps({"error": {"message": "用户额度不足, 剩余额度: $-32.49 (request id: 1)",
+                                                        "type": "new_api_error", "code": "insufficient_user_quota"}}).encode())
+    try:
+        proc = subprocess.run(["bash", str(ROOT / "blocks/evaluator/scripts/probe_llm_completion.sh"), base, "mock-model", "mock-key"],
+                              capture_output=True, text=True, timeout=120, env={**os.environ, "PROBE_TIMEOUT": "60"})
+    finally:
+        server.shutdown()
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "the account's quota is used up" in proc.stdout and "insufficient_user_quota" in proc.stdout
+
+
+def test_the_launch_probe_still_reports_a_rejected_key_as_one():
+    server, base = _gateway(403, b"<html>Forbidden</html>")
+    try:
+        proc = subprocess.run(["bash", str(ROOT / "blocks/evaluator/scripts/probe_llm_completion.sh"), base, "mock-model", "mock-key"],
+                              capture_output=True, text=True, timeout=120, env={**os.environ, "PROBE_TIMEOUT": "60"})
+    finally:
+        server.shutdown()
+    assert proc.returncode == 1 and "credentials/API key are invalid" in proc.stdout

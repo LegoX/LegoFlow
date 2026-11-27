@@ -79,7 +79,16 @@ try:
                 print(f"BAD2XX:{r.status}:missing_choices:{server}")
 except urllib.error.HTTPError as e:
     server = (e.headers.get("server") or "").lower() if e.headers else ""
-    print(f"HTTP:{e.code}:{server}")
+    detail = ""
+    if e.code in (401, 403, 429):  # what the gateway says: a used-up quota and a bad key both answer 403
+        try:
+            error = (json.loads(e.read(8192)) or {}).get("error") or {}
+            if isinstance(error, dict):
+                fields = [str(error.get(key) or "-").replace(":", " ").replace("\n", " ")[:160] for key in ("code", "message")]
+                detail = ":" + ":".join(fields)
+        except Exception:
+            pass
+    print(f"HTTP:{e.code}:{server}{detail}")
 except Exception as e:
     print(f"NET:{type(e).__name__}:{e}")
 PY
@@ -111,6 +120,7 @@ case "$RESULT" in
     exit 1 ;;
   HTTP:401:*|HTTP:403:*)
     code="$(cut -d: -f2 <<<"$RESULT")"
+    reason="$(cut -d: -f4- <<<"$RESULT")"
     host="$(BASE_URL="$BASE_URL" python3 - <<'PY'
 import os
 from urllib.parse import urlparse
@@ -122,7 +132,12 @@ PY
       echo "      Re-probe from a non-sandboxed shell on the node before trusting; this is NOT origin-down (502)."
       exit 77
     fi
-    echo "FAIL: upstream returned HTTP $code from $host — credentials/API key are invalid; do NOT launch."
+    if [[ "$reason" == *quota* || "$reason" == *额度* ]]; then
+      echo "FAIL: upstream returned HTTP $code from $host — the account's quota is used up; do NOT launch (and stop running jobs: every call now fails)."
+    else
+      echo "FAIL: upstream returned HTTP $code from $host — credentials/API key are invalid; do NOT launch."
+    fi
+    [[ -z "$reason" ]] || echo "      gateway said: $reason"
     exit 1 ;;
   HTTP:400:*|HTTP:404:*|HTTP:422:*)
     code="$(cut -d: -f2 <<<"$RESULT")"
