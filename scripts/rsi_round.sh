@@ -30,6 +30,7 @@
 #                               data? shadow records the verdict next to each job, apply lets only the
 #                               records that passed into the merge (tracer admit_sft_records.py)
 #   RSI_AUDIT_NOTE              free-text caveat recorded on the ledger row before closing
+#   RSI_FRONTIER_BANDS          Tracer's task bands for the pool stage (default: its artifacts/pool_feedback/frontier_bands.json)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -136,8 +137,15 @@ case "$STAGE" in
   pool)
     need "$directives" "the round's directives (run the target stage)"
     need "$split" "the frozen eval split (evaluator scripts/freeze_eval_split.py)"
+    # What Tracer's rollouts showed about each task steers the selection once its bands exist.
+    bands_args=()
+    if [[ -f "${RSI_FRONTIER_BANDS:-$tracer/artifacts/pool_feedback/frontier_bands.json}" ]]; then
+        bands_args=(--bands "${RSI_FRONTIER_BANDS:-$tracer/artifacts/pool_feedback/frontier_bands.json}")
+    else
+        say "no task bands yet ($tracer/artifacts/pool_feedback/frontier_bands.json): every task is selected as if never rolled out"
+    fi
     run "$curator" "" python3 scripts/select_stratified_tasks.py --plan "$directives" --exclude-ids "$split" \
-        --exclude-level "${RSI_EXCLUDE_LEVEL:-repo}" --count "${RSI_POOL_COUNT:-40}" --out "$pool"
+        --exclude-level "${RSI_EXCLUDE_LEVEL:-repo}" --count "${RSI_POOL_COUNT:-40}" --out "$pool" ${bands_args[@]+"${bands_args[@]}"}
     ;;
   rollout)
     need "$pool/verifiable_tasks.txt" "the round's training pool (run the pool stage)"

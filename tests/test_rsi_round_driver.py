@@ -151,6 +151,21 @@ def test_target_then_pool(tree):
                                       f"--out {tmp_path}/blocks/curator/artifacts/targeting/pool_round_001")
 
 
+def test_pool_selects_by_the_task_bands_once_tracer_has_written_them(tree):
+    """What the rollouts showed about each task (frontier, impossible, invalid) steers the pool as soon as
+    Tracer has written its bands; until then every task is selected as if it had never been rolled out."""
+    tmp_path, run, record = tree
+    directives = tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "directives_round_001.yaml"
+    write(directives, "round: 1\ntarget_tags: [language:go]\n")
+    write(tmp_path / "blocks" / "evaluator" / "artifacts" / "eval_split" / "eval_task_ids.txt", "owner__repo-9\n")
+    bands = tmp_path / "blocks" / "tracer" / "artifacts" / "pool_feedback" / "frontier_bands.json"
+    assert run("pool").returncode == 0 and "--bands" not in calls(record)[-1]
+    write(bands, json.dumps({"bands": {}}))
+    assert run("pool").returncode == 0 and calls(record)[-1].endswith(f"--out {tmp_path}/blocks/curator/artifacts/targeting/pool_round_001 --bands {bands}")
+    bands.unlink()
+    assert run("pool", RSI_FRONTIER_BANDS=str(directives)).returncode == 0 and calls(record)[-1].endswith(f"--bands {directives}")
+
+
 def test_rollout_must_target_this_rounds_pool(tree):
     tmp_path, run, record = tree
     pool = tmp_path / "blocks" / "curator" / "artifacts" / "targeting" / "pool_round_001"
