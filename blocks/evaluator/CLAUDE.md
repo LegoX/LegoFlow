@@ -305,7 +305,7 @@ Stop a job with `bash scripts/stop.sh [--job NAME] [--dry-run]`: Harbor first (i
 
 ## RSI loop: the closing evaluation
 
-A round's closing eval must be attributable to what was trained: set `local_model_serving.from_trainer_checkpoint` to the checkpoint the trainer wrote back (`runtime_info.output.checkpoint_path.value` in its profile). `prepare_repeat` copies the round receipt next to it into every trial directory, and `build_weakness_report.py --receipt` keys the measurement to `checkpoint_sha256`. `scripts/rsi_round.sh` (repo root) refuses a closing eval whose profile points elsewhere.
+A round's closing eval must be attributable to what was trained: set `local_model_serving.from_trainer_checkpoint` to the checkpoint the trainer wrote back (`runtime_info.output.checkpoint_path.value` in its profile). `prepare_repeat` copies the round receipt next to it into every job directory of the closing eval, its repair passes included, and `build_weakness_report.py --receipt` keys the measurement to `checkpoint_sha256`. `scripts/rsi_round.sh` (repo root) refuses a closing eval whose profile points elsewhere.
 
 ## Repository Policy
 
