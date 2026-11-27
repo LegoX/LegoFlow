@@ -462,3 +462,93 @@ def test_a_record_s_tool_calls_are_read_from_its_answers():
                                                                  "<tool_call>\n<function=Edit>\n<parameter=file_path>a.c</parameter>\n</function>\n</tool_call>"},
                            {"role": "user", "content": "ok"}, {"role": "assistant", "content": "Done."}]}
     assert [(call["name"], call["writes"]) for call in view.record_calls(record)] == [("Bash", False), ("Edit", True)]
+
+
+def test_each_tool_call_says_at_which_token_it_begins():
+    text = "<think>t</think>" + "<tool_call>\n<function=Edit>\n<parameter=new_string>y</parameter>\n</function>\n</tool_call>" * 2
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": text}]
+    whole = view.supervised_view(CharTokenizer(), messages, cutoff_len=10_000)
+    answer = whole["answers"][0]
+    call = "<tool_call>\n<function=Edit>\n<parameter=new_string>y</parameter>\n</function>\n</tool_call>"
+    first = answer["start_token"] + len("<think>t</think>")              # after the thought
+    assert [c["token"] for c in answer["calls"]] == [first, first + len(call)]
+
+
+def a_record_with_edits(pairs: int, edits_at: tuple[int, ...]) -> list[dict]:
+    """system, task, then `pairs` answers; the answers listed in `edits_at` each edit a file."""
+    messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "TASK"}]
+    for index in range(pairs):
+        call = ("<tool_call>\n<function=Edit>\n<parameter=file_path>a.c</parameter>\n<parameter=new_string>y</parameter>\n</function>\n</tool_call>"
+                if index in edits_at else "")
+        messages += [{"role": "assistant", "content": f"<think>t</think>ANSWER{index}" + call},
+                    {"role": "user", "content": "<tool_response>\n" + "o" * 60 + f"{index}\n</tool_response>"}]
+    return messages + [{"role": "assistant", "content": "<think>t</think>LAST"}]
+
+
+def test_the_strip_locates_each_edit_before_and_after_the_tail_window():
+    call = ("<tool_call>\n<function=Edit>\n<parameter=file_path>a.c</parameter>\n<parameter=new_string>y</parameter>\n</function>\n</tool_call>")
+    messages = a_record_with_edits(4, edits_at=(0, 2, 3))           # an early edit and two late ones
+    whole = view.supervised_view(CharTokenizer(), messages, cutoff_len=10_000)
+    third, second = whole["answers"][3]["calls"][0]["token"], whole["answers"][2]["calls"][0]["token"]
+    everything = view.strips(CharTokenizer(), messages, cutoff_len=10_000)             # the whole record fits
+    assert [(strip["edit"], strip["survives"]) for strip in everything[0]["before"]] == [(0, True), (1, True), (2, True)]
+    assert everything[0]["dropped_pairs"] == 0 and everything[0]["total_tokens"] == whole["total_tokens"]
+    assert everything[0]["before"] == everything[0]["after"]
+    # the cutoff falls between the second edit and the last one: the last edit is cut, the window brings it back
+    strips = view.strips(CharTokenizer(), messages, cutoff_len=second + len(call) + 5)
+    assert [(strip["edit"], strip["survives"]) for strip in strips[0]["before"]] == [(0, True), (1, True), (2, False)]
+    assert strips[0]["before"][2]["token"] - whole["answers"][3]["start_token"] == len("<think>t</think>ANSWER3")
+    assert strips[0]["dropped_pairs"] >= 1 and strips[0]["window_tokens"] <= second + len(call) + 5
+    # edits keep the numbers the record gave them; the window holds the last ones, all supervised
+    kept = len(strips[0]["after"])
+    assert [(strip["edit"], strip["survives"]) for strip in strips[0]["after"]] == [(number, True) for number in range(3 - kept, 3)]
+    assert kept < 3 and strips[0]["dropped_pairs"] >= 3 - kept
+    assert strips[0]["after"][-1]["token"] < strips[0]["window_tokens"] <= second + len(call) + 5
+
+
+def test_the_port_matches_the_trainer_encoder_on_the_records_on_disk():
+    """LLaMA-Factory's own encoder on every converted record on this machine, against the port.
+
+    Needs the trainer's read-only LLaMA-Factory checkout, its dependencies and the records, so it runs
+    only where those exist:
+        PYTHONPATH=blocks/trainer/repos/LLaMA-Factory/src uv run --no-project --python 3.12 --with torch \\
+            --with torchaudio --with torchvision --with pillow --with 'transformers<=5.6.0' --with 'datasets<=4.0.0' \\
+            --with 'accelerate<=1.11.0' --with 'peft<=0.18.1' --with 'trl<=0.24.0' --with typing_extensions --with pyyaml \\
+            --with omegaconf --with pytest python -m pytest tests/test_lf_supervised_view.py -k trainer_encoder
+    """
+    pytest.importorskip("llamafactory")
+    import glob
+    import os
+    import types
+
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    from llamafactory.data.template import get_template_and_fix_tokenizer
+    from llamafactory.data.processor.supervised import SupervisedDatasetProcessor
+    from transformers import AutoTokenizer
+    try:
+        from llamafactory.hparams.data_args import DataArguments
+    except Exception as exc:  # the hparams package pulls in the rest of the framework
+        pytest.skip(f"LLaMA-Factory's hparams cannot be imported here: {exc}")
+    files = [path for path in glob.glob(str(ROOT / "blocks/tracer/artifacts/sft_data/*/lf.json")) if "/round" not in path]
+    if not files:
+        pytest.skip("no converted record on this machine")
+    part = types.SimpleNamespace(merge_size=2)     # the multimodal plugin only checks that a processor has parts
+    stand_in = types.SimpleNamespace(image_processor=part, video_processor=part, feature_extractor=object())
+    for cutoff in (131072, 4096):
+        tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-35B-A3B-Base")
+        args = DataArguments(dataset="check", dataset_dir="datasets", template="qwen3_5", cutoff_len=cutoff)
+        processor = SupervisedDatasetProcessor(template=get_template_and_fix_tokenizer(tokenizer, args), tokenizer=tokenizer,
+                                               data_args=args, processor=stand_in)
+        compared = 0
+        for path in files:
+            for record in json.loads(Path(path).read_text()):
+                split = view.split_sharegpt(record.get("messages") or [])
+                if split is None:
+                    continue
+                system, prompt, response = split
+                real_ids, real_labels = processor._encode_data_example(
+                    prompt=prompt, response=response, system=system, tools=None, images=[], videos=[], audios=[])
+                seen = view.supervised_view(tokenizer, record["messages"], cutoff)
+                assert (seen["input_ids"], seen["labels"]) == (real_ids, real_labels), (record["_instance_id"], cutoff)
+                compared += 1
+        assert compared >= 17

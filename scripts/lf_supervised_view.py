@@ -233,17 +233,22 @@ def supervised_view(tokenizer, messages: list[dict], cutoff_len: int) -> dict:
         content = message.get("content") or ""
         thoughtless = THOUGHT_WORDS[0].strip() not in content and THOUGHT_WORDS[1].strip() not in content
         prepend = len(tokenizer.encode(THOUGHT_WORDS[0] + THOUGHT_WORDS[1], add_special_tokens=False)) if thoughtless else 0
+        calls = parse_tool_calls(content)
+        offsets = None
+        if calls or turn["kept_target"] > prepend:
+            offsets = tokenizer(ASSISTANT_SLOT.format(content=content), add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
         until = 0
         if turn["kept_target"] > prepend:
-            encoded = tokenizer(ASSISTANT_SLOT.format(content=content), add_special_tokens=False, return_offsets_mapping=True)
-            until = min(encoded["offset_mapping"][turn["kept_target"] - 1 - prepend][1], len(content))
+            until = min(offsets[turn["kept_target"] - 1 - prepend][1], len(content))
         answers.append({
             "index": 2 * index + 1,                 # the answer's turn, counted from the first user message
             "content_chars": len(content),
             "start_token": position + prepend,      # where the answer's own text begins in the kept sequence
             "supervised_chars": until,
             "supervised_until": until,
-            "calls": [{**call, "survives": call["end"] <= until} for call in parse_tool_calls(content)],
+            # `token`: where in the whole conversation the call begins
+            "calls": [{**call, "token": position + prepend + next(i for i, (start, _) in enumerate(offsets) if start >= call["start"]),
+                       "survives": call["end"] <= until} for call in calls],
         })
         position += turn["kept_target"]
     edits = [call for answer in answers for call in answer["calls"] if call["writes"]]
@@ -257,6 +262,29 @@ def supervised_view(tokenizer, messages: list[dict], cutoff_len: int) -> dict:
         "labels": labels,
         "edits": edits,
     }
+
+
+def strips(tokenizer, messages: list[dict], cutoff_len: int) -> list[dict]:
+    """For one record: where its edits sit, as the record is and after the tail window.
+
+    One entry per file-editing call, with the token it begins at and whether the Trainer supervises
+    it. `token` counts from the start of the conversation the entry describes: the whole record for
+    `before`, the window for `after`. Edits are numbered in the order the record makes them and keep
+    their numbers in the window, so the early ones a window drops can be told from the late ones.
+    """
+    full = supervised_view(tokenizer, messages, cutoff_len=10 ** 9)       # the record uncut: where its edits sit
+    if not full["valid"]:
+        return []
+    cut = supervised_view(tokenizer, messages, cutoff_len)                # what the Trainer makes of it
+    repaired, dropped = tail_window(tokenizer, messages, cutoff_len)
+    after = supervised_view(tokenizer, repaired, cutoff_len) if dropped else cut
+    lost = len(full["edits"]) - len(after["edits"])
+    return [{"cutoff": cutoff_len, "total_tokens": full["total_tokens"], "kept_tokens": cut["kept_tokens"],
+             "dropped_pairs": dropped, "window_tokens": after["total_tokens"],
+             "before": [{"edit": number, "token": call["token"], "survives": cut["edits"][number]["survives"]}
+                        for number, call in enumerate(full["edits"])],
+             "after": [{"edit": lost + number, "token": call["token"], "survives": call["survives"]}
+                       for number, call in enumerate(after["edits"])]}]
 
 
 def survival_score(edits: list[dict]) -> float | None:
@@ -640,6 +668,7 @@ def main() -> int:
     parser.add_argument("--job-dir", type=Path, help="the Harbor job the records were converted from: enables the integrity checks")
     parser.add_argument("--tasks-dir", type=Path, help="the task pool, for each task's reference solution")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--strips", type=Path, help="also write, per record, where its edits sit before and after the tail window")
     args = parser.parse_args()
     cutoff_len, template = args.cutoff_len, "qwen3_5"
     if args.train_yaml:
@@ -660,6 +689,11 @@ def main() -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"lf": str(args.lf), "tokenizer": args.tokenizer, "template": template, "cutoff_len": cutoff_len,
                                         "records": rows}, indent=1) + "\n")
+    if args.strips:
+        args.strips.parent.mkdir(parents=True, exist_ok=True)
+        args.strips.write_text(json.dumps({"cutoff_len": cutoff_len, "strips": {
+            str(record.get("_instance_id")): strips(tokenizer, record.get("messages") or [], cutoff_len)
+            for record in records}}, indent=1) + "\n")
     return 0
 
 
