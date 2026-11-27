@@ -58,11 +58,20 @@ def test_a_record_is_split_into_system_prompt_and_last_answer_like_the_trainer_d
 
 
 @pytest.mark.parametrize("broken", [
+    [],                                                   # nothing in it: the Trainer drops it, it is not a record to use
+    [{"role": "system", "content": "S"}],                 # a system prompt only
     [{"role": "system", "content": "S"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "tool"}],
     [{"role": "system", "content": "S"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q"}],
 ])
 def test_a_record_the_trainer_would_drop_is_reported_as_such(broken):
     assert view.split_sharegpt(broken) is None
+
+
+def test_settings_the_view_does_not_model_are_named():
+    assert view.unsupported_settings({"template": "qwen3_5", "cutoff_len": 131072, "mask_history": False, "train_on_prompt": False}) is None
+    assert view.unsupported_settings({"mask_history": True}) == "mask_history is set in the Trainer's configuration; the view models it only switched off"
+    assert "train_on_prompt" in view.unsupported_settings({"mask_history": False, "train_on_prompt": True})
+    assert view.contract_from_train_yaml.__doc__                                             # read from the Trainer's generated YAML
 
 
 def test_each_turn_is_a_masked_prompt_and_a_supervised_answer_in_the_qwen3_5_format():
@@ -147,6 +156,15 @@ def a_record(units: int, answer: str = "ANSWER", size: int = 20) -> list[dict]:
     for i in range(units):
         messages += [{"role": "assistant", "content": f"<think>t</think>{answer}{i}"}, {"role": "user", "content": "<tool_response>\n" + "o" * size + f"{i}\n</tool_response>"}]
     return messages + [{"role": "assistant", "content": "<think>t</think>LAST"}]
+
+
+def test_the_record_view_counts_characters_and_says_so():
+    """With a tokenizer of one token per character the two agree; with a real one they do not (one record
+    reported 220,243 "supervised tokens" in 131,072 kept positions), so the key is named for what it counts."""
+    messages = a_record(units=2)
+    seen = view.record_view(CharTokenizer(), {"_instance_id": "x", "messages": messages}, cutoff_len=10_000)
+    per_answer = sum(answer["supervised_chars"] for answer in view.supervised_view(CharTokenizer(), messages, 10_000)["answers"])
+    assert seen["supervised_chars"] == per_answer and "supervised_tokens" not in seen
 
 
 def test_the_tail_window_drops_the_earliest_turns_and_keeps_the_task_and_everything_after_them():

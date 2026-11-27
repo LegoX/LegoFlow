@@ -254,6 +254,18 @@ def test_sft_judges_every_record_against_the_trainers_cutoff_before_merging(tree
     assert bad.returncode != 0 and "RSI_RECORD_ADMISSION must be off, shadow or apply" in bad.stderr
 
 
+def test_sft_refuses_a_trainer_profile_the_admission_cannot_stand_in_for(tree):
+    """mask_history and train_on_prompt change what the Trainer keeps of a record; the admission models neither."""
+    tmp_path, run, record = tree
+    tracer_jobs(tmp_path)
+    tr = profile(tmp_path, "tracer", "tr", {"harbor_job": {"job_name_prefix": "tr"}})
+    for key in ("mask_history", "train_on_prompt"):
+        trainer = profile(tmp_path, "trainer", "masked", {"training": {key: True}})
+        proc = run("sft", TRAJGEN_CONFIG=tr, SFT_CONFIG=trainer)
+        assert proc.returncode != 0 and key in proc.stderr, proc.stderr
+    assert not any("admit_sft_records.py" in line or "merge_sft_data.py" in line for line in calls(record))
+
+
 def test_train_takes_only_this_rounds_dataset(tree):
     tmp_path, run, record = tree
     merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001" / "lf.json"

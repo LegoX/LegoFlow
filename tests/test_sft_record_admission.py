@@ -194,3 +194,14 @@ def test_bookkeeping_of_a_reconversion_follows_the_record_not_its_instance_id(tm
     admitted = json.loads((sft_root / "j1" / "lf.admitted.json").read_text())
     assert [record_.get("_admission", {}).get("reconverted") for record_ in admitted] == [None, True]
     assert [row.get("converted_again") for row in json.loads((sft_root / "j1" / "admission.json").read_text())["records"]] == [None, True]
+
+
+def test_the_admission_refuses_a_trainer_configuration_it_cannot_stand_in_for(tmp_path):
+    """The view keeps a conversation from its first turn and supervises every answer. A Trainer that masks
+    the history or the prompt does something else, and a verdict computed here would not describe it."""
+    for key in ("mask_history", "train_on_prompt"):
+        config = tmp_path / f"{key}.yaml"
+        config.write_text(f"template: qwen3_5\ncutoff_len: 131072\n{key}: true\n")
+        proc = subprocess.run([sys.executable, str(REPO / "blocks/tracer/scripts/admit_sft_records.py"), "--jobs", "none", "--train-yaml", str(config)],
+                              capture_output=True, text=True)
+        assert proc.returncode == 2 and key in proc.stderr, proc.stderr

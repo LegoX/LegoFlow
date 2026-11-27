@@ -65,13 +65,14 @@ def infer_seqlen(source_len: int, target_len: int, cutoff_len: int) -> tuple[int
 
 
 def split_sharegpt(messages: list[dict]) -> tuple[str, list[dict], list[dict]] | None:
-    """(system, prompt messages, [last answer]) the way the Trainer splits a record; None for one it drops."""
+    """(system, prompt messages, [last answer]) the way the Trainer splits a record; None for one it drops:
+    not an odd prompt ending with a question followed by exactly one answer, which is also nothing at all."""
     messages = list(messages)
     system = ""
     if messages and messages[0].get("role") == "system":
         system, messages = messages[0].get("content") or "", messages[1:]
     roles = [m.get("role") for m in messages]
-    if len(messages) % 2 != 0 or roles[::2] != ["user"] * len(roles[::2]) or roles[1::2] != ["assistant"] * len(roles[1::2]):
+    if len(messages) < 2 or len(messages) % 2 != 0 or roles[::2] != ["user"] * len(roles[::2]) or roles[1::2] != ["assistant"] * len(roles[1::2]):
         return None
     return system, messages[:-1], messages[-1:]
 
@@ -256,7 +257,7 @@ def record_view(tokenizer, record: dict, cutoff_len: int) -> dict:
         "kept_share": round(view["kept_tokens"] / view["total_tokens"], 4) if view["total_tokens"] else None,
         "answers": len(answers),
         "answers_supervised": len(supervised_answers),
-        "supervised_tokens": sum(a["supervised_chars"] for a in answers),
+        "supervised_chars": sum(a["supervised_chars"] for a in answers),       # characters, not tokens
         "edits": len(view["edits"]),
         "edits_supervised": sum(1 for edit in view["edits"] if edit["survives"]),
         "last_edit_supervised": view["edits"][-1]["survives"] if view["edits"] else None,
@@ -416,7 +417,21 @@ def contract_from_train_yaml(path: Path) -> dict:
     import yaml  # noqa: PLC0415
     with path.open() as handle:
         config = yaml.safe_load(handle) or {}
-    return {"template": config.get("template"), "cutoff_len": config.get("cutoff_len"), "mask_history": bool(config.get("mask_history"))}
+    return {"template": config.get("template"), "cutoff_len": config.get("cutoff_len"),
+            "mask_history": bool(config.get("mask_history")), "train_on_prompt": bool(config.get("train_on_prompt"))}
+
+
+# The view keeps a conversation from its first turn and supervises every answer. A Trainer set otherwise
+# does something the view does not model, and a verdict computed here would not describe it.
+SETTINGS_NOT_MODELLED = ("mask_history", "train_on_prompt")
+
+
+def unsupported_settings(contract: dict) -> str | None:
+    """Why the view cannot stand in for the Trainer under these settings; None when it can."""
+    for key in SETTINGS_NOT_MODELLED:
+        if contract.get(key):
+            return f"{key} is set in the Trainer's configuration; the view models it only switched off"
+    return None
 
 
 def main() -> int:

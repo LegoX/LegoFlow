@@ -112,9 +112,14 @@ fix. With this block's default (`qwen3_5`, 131,072) none of the first round's
 seven records, 153k–516k tokens each, would have shown the student an edit.
 Before a merge the Tracer measures each record against this block's own
 template and cutoff (`scripts/lf_supervised_view.py` at the repository root,
-`blocks/tracer/scripts/admit_sft_records.py`); the two must be kept in step
-when `training.template`, `training.cutoff_len` or `training.mask_history`
-changes, because only the first two are ported and `mask_history` is not.
+`blocks/tracer/scripts/admit_sft_records.py`); the view must be kept in step
+when `training.template` or `training.cutoff_len` changes, since those two
+are what it models. A profile that sets `training.mask_history` or
+`training.train_on_prompt` is refused there — by the round driver's `sft`
+stage and by the admission script — because a verdict computed against a
+Trainer the view does not model would describe nothing. What a solved
+record's fix is made of is judged in `scripts/sft_record_provenance.py` beside
+the view.
 
 ## Dashboard
 

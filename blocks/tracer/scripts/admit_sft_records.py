@@ -134,6 +134,10 @@ def main() -> int:
     if args.train_yaml:
         contract = view.contract_from_train_yaml(args.train_yaml)
         cutoff_len, template = contract["cutoff_len"] or cutoff_len, contract["template"] or template
+        problem = view.unsupported_settings(contract)
+        if problem:
+            print(f"ERROR: {problem}", file=sys.stderr)
+            return 2
     totals = run(args.jobs.split(","), mode=args.mode, cutoff_len=cutoff_len, tokenizer=view.load_tokenizer(args.tokenizer),
                  sft_root=DEFAULT_SFT_ROOT, jobs_root=DEFAULT_JOBS_ROOT,
                  template=template, tasks_dir=args.tasks_dir)

@@ -185,6 +185,10 @@ case "$STAGE" in
             template="$(cfg "$sft_profile" "$trainer" runtime_info.input.training.template)"
             cutoff="$(cfg "$sft_profile" "$trainer" runtime_info.input.training.cutoff_len)"
             template="${template:-qwen3_5}" cutoff="${cutoff:-131072}"
+            for knob in mask_history train_on_prompt; do      # what the admission does not model, it must not judge
+                setting="$(cfg "$sft_profile" "$trainer" "runtime_info.input.training.$knob")"
+                [[ "$setting" != true && "$setting" != True ]] || die "the Trainer profile sets training.$knob; the record admission models it only switched off"
+            done
         else
             say "no SFT_CONFIG: records are judged against the default Trainer contract ($template, cutoff $cutoff)"
         fi
