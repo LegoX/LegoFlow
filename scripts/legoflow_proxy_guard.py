@@ -117,6 +117,13 @@ def is_preamble(text: str) -> bool:
     return bool(text) and len(text) <= PREAMBLE_MAX_CHARS and "\n\n" not in text and bool(_PREAMBLE.match(text))
 
 
+def apply_rescue(body: dict, kind: str) -> dict:
+    """The request as it is re-issued for a rescue of this kind (a cut is re-sent unchanged)."""
+    if kind == "force_tool" and not (isinstance(body.get("tool_choice"), dict) and body["tool_choice"].get("type") == "any"):
+        body["tool_choice"] = {"type": "any"}     # one that already asked for any tool is re-sent as it was
+    return body
+
+
 def is_pinned(tool_choice) -> bool:
     """True when the client constrained the choice itself: no tools, or one named tool.
     "any" asks for some tool call, which is also what the guard's own re-issue sends."""
@@ -348,8 +355,7 @@ class ProxyGuard(CustomLogger):
 
         self._log(event="rescue", kind=kind, depth=depth, buffered_bytes=sum(len(c) for c in buffered),
                   wait_s=round(time.time() - started, 1), model=request_data.get("model"), stop_reason=summary.get("stop_reason"))
-        if kind == "force_tool":
-            body["tool_choice"] = {"type": "any"}
+        body = apply_rescue(body, kind)
         try:
             async for chunk in self._reissue(request_data, body):
                 yield chunk

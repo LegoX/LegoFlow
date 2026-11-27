@@ -118,6 +118,15 @@ def test_classify(summary_kwargs, classify_kwargs, expected):
     assert guard.classify(summary(**summary_kwargs), **kwargs) == expected
 
 
+def test_a_request_that_already_asked_for_any_tool_is_resent_as_it_was():
+    """The forced re-issue used to replace the client's choice with a bare "any", dropping keys it carried."""
+    body = {"tool_choice": {"type": "any", "disable_parallel_tool_use": True}, "temperature": 0.7}
+    assert guard.apply_rescue(body, "force_tool") == body
+    assert guard.apply_rescue({"tool_choice": "auto", "temperature": 0.7}, "force_tool") == {"tool_choice": {"type": "any"}, "temperature": 0.7}
+    pinned = {"tool_choice": {"type": "none"}, "temperature": 0.7}
+    assert guard.apply_rescue(pinned, "cut") == pinned
+
+
 @pytest.mark.parametrize("text, expected", [
     ("I'll start by exploring the repository structure to understand the codebase.", True),
     ("Let me look at the failing test first.", True),
