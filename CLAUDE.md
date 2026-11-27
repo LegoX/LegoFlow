@@ -121,6 +121,13 @@ trained on) all feed the curator; `scripts/rsi_round.sh <stage>` runs a round
 as ordered stages. See
 `RSI_RUNBOOK.md`.
 
+A solved rollout is not yet training data. Before the merge, the `sft` stage
+judges every converted record against the Trainer's own preprocessing
+(`RSI_RECORD_ADMISSION=off|shadow|apply`, default `shadow`): a record longer than
+the Trainer's cutoff loses the repair at its end, and a solved rollout can be a
+no-op or a fix lifted from the repository's history. The first round's seven
+records were all unusable as they stood.
+
 **Producer→consumer contract**: tracer consumes tasks from the selected
 local producer's `verifiable_tasks.txt`. SWE selects
 `curator.output.merged_tasks_dir`; terminal curation selects

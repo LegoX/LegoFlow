@@ -83,6 +83,12 @@ def parse_args() -> argparse.Namespace:
         help=f"Output directory (default: {DEFAULT_OUT_DIR}; block-dir relative)",
     )
     ap.add_argument(
+        "--admitted",
+        action="store_true",
+        help="Merge each job's lf.admitted.json (written by scripts/admit_sft_records.py --mode apply) "
+             "instead of lf.json: only the records that passed the Trainer-cutoff and integrity checks",
+    )
+    ap.add_argument(
         "--per-task-cap",
         type=int,
         default=0,
@@ -106,17 +112,21 @@ def num(value: Any) -> float | None:
     return None
 
 
-def load_job(job: str, job_dir: Path) -> list[dict[str, Any]]:
-    lf_path = job_dir / "lf.json"
+def load_job(job: str, job_dir: Path, admitted: bool = False) -> list[dict[str, Any]]:
+    """A job's records: lf.json, or with `admitted` what admit_sft_records.py let through in apply mode."""
+    name = "lf.admitted.json" if admitted else "lf.json"
+    lf_path = job_dir / name
     if not lf_path.is_file():
-        die(f"job '{job}' has no lf.json under {job_dir}")
+        hint = (f" (run scripts/admit_sft_records.py --jobs {job} --mode apply first)" if admitted and (job_dir / "lf.json").is_file()
+                else f" (admit_sft_records.py writes it in apply mode)" if admitted else "")
+        die(f"job '{job}' has no {name} under {job_dir}{hint}")
     try:
         with lf_path.open(encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, json.JSONDecodeError) as exc:
-        die(f"job '{job}' lf.json is unreadable: {exc}")
+        die(f"job '{job}' {name} is unreadable: {exc}")
     if not isinstance(data, list):
-        die(f"job '{job}' lf.json must be a JSON array (got {type(data).__name__})")
+        die(f"job '{job}' {name} must be a JSON array (got {type(data).__name__})")
     records: list[dict[str, Any]] = []
     for index, row in enumerate(data):
         if not isinstance(row, dict):
@@ -230,7 +240,7 @@ def main() -> int:
         job_dir = sft_root / job
         if job_dir.resolve() == out_dir.resolve():
             die(f"--out-dir must differ from job dir '{job}'")
-        records = load_job(job, job_dir)
+        records = load_job(job, job_dir, admitted=args.admitted)
         for index, row in enumerate(records):
             meta = row["meta_info"]
             unique = meta["unique_info"]
@@ -301,6 +311,8 @@ def main() -> int:
         json.dump(
             {
                 "jobs": jobs,
+                "admitted": args.admitted,
+                "repaired_records": sum(1 for row in lf_rows if "_admission" in row),
                 "per_task_cap": args.per_task_cap,
                 "selected_count": len(lf_rows),
                 "per_scaffold_counts": dict(sorted(per_scaffold_counts.items())),

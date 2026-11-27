@@ -26,6 +26,9 @@
 #   RSI_POOL_COUNT=40  RSI_EXCLUDE_LEVEL=repo  RSI_SFT_PER_TASK_CAP=2
 #   RSI_TRACER_JOBS             comma-separated main tracer job names (default: the tracer profile's prefix)
 #   RSI_ROLLOUT_CUTOFF          why the sft stage may merge while a tracer job is still running
+#   RSI_RECORD_ADMISSION       off | shadow (default) | apply: is each converted record usable training
+#                               data? shadow records the verdict next to each job, apply lets only the
+#                               records that passed into the merge (tracer admit_sft_records.py)
 #   RSI_AUDIT_NOTE              free-text caveat recorded on the ledger row before closing
 set -euo pipefail
 
@@ -169,7 +172,28 @@ case "$STAGE" in
         fi
         jobs="${jobs:+$jobs,}$(jobs_of "$tracer/artifacts/jobs" "$main")"
     done
-    run "$tracer" "" python3 scripts/merge_sft_data.py --jobs "$jobs" --per-task-cap "${RSI_SFT_PER_TASK_CAP:-2}" --out-dir "$merged"
+    # A solved trajectory is not yet training data: the Trainer may cut its repair off, it may
+    # have solved nothing, or its fix may not be its own. The Trainer's template and cutoff are
+    # read from its profile, the values its training YAML is generated from.
+    admission="${RSI_RECORD_ADMISSION:-shadow}"
+    [[ "$admission" =~ ^(off|shadow|apply)$ ]] || die "RSI_RECORD_ADMISSION must be off, shadow or apply (got '$admission')"
+    admitted=()
+    if [[ "$admission" != off ]]; then
+        template="qwen3_5" cutoff="131072"
+        if [[ -n "${SFT_CONFIG:-}" ]]; then
+            sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG}" trainer "$trainer")"
+            template="$(cfg "$sft_profile" "$trainer" runtime_info.input.training.template)"
+            cutoff="$(cfg "$sft_profile" "$trainer" runtime_info.input.training.cutoff_len)"
+            template="${template:-qwen3_5}" cutoff="${cutoff:-131072}"
+        else
+            say "no SFT_CONFIG: records are judged against the default Trainer contract ($template, cutoff $cutoff)"
+        fi
+        task_args=()
+        [[ -d "${RSI_TASKS_DIR:-$curator/artifacts/merged_swe_tasks}" ]] && task_args=(--tasks-dir "${RSI_TASKS_DIR:-$curator/artifacts/merged_swe_tasks}")
+        run "$tracer" "" python3 scripts/admit_sft_records.py --jobs "$jobs" --mode "$admission" --cutoff-len "$cutoff" --template "$template" ${task_args[@]+"${task_args[@]}"}
+        [[ "$admission" != apply ]] || admitted=(--admitted)
+    fi
+    run "$tracer" "" python3 scripts/merge_sft_data.py --jobs "$jobs" --per-task-cap "${RSI_SFT_PER_TASK_CAP:-2}" ${admitted[@]+"${admitted[@]}"} --out-dir "$merged"
     ;;
   train)
     need "$merged/lf.json" "the round's merged SFT dataset (run the sft stage)"

@@ -23,6 +23,15 @@ BLOCKS = ("curator", "tracer", "trainer", "evaluator")
 START_STUB = """#!/usr/bin/env bash
 echo "$(basename "$PWD") start.sh $(env | grep -E '^(EVAL_CONFIG|TRAJGEN_CONFIG|SFT_CONFIG|LEGOFLOW_RSI_ROUND)=' | sort | tr '\\n' ' ')args=$*" >> "$RECORD"
 """
+STUB_ADMIT = """#!/usr/bin/env python3
+import json, os, shutil, sys
+from pathlib import Path
+with open(os.environ["RECORD"], "a") as fh:
+    fh.write("python tracer admit_sft_records.py " + " ".join(sys.argv[1:]) + "\\n")
+jobs = sys.argv[sys.argv.index("--jobs") + 1].split(",")
+for job in jobs:                                   # the real one writes what it admitted; the merge then reads that
+    shutil.copy2(Path("artifacts/sft_data") / job / "lf.json", Path("artifacts/sft_data") / job / "lf.admitted.json")
+"""
 PY_STUB = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -47,6 +56,7 @@ def tree(tmp_path):
     for block, name in (("curator", "apply_targeting.py"), ("curator", "select_stratified_tasks.py"),
                         ("evaluator", "build_weakness_report.py")):
         write(tmp_path / "blocks" / block / "scripts" / name, PY_STUB, executable=True)
+    write(tmp_path / "blocks" / "tracer" / "scripts" / "admit_sft_records.py", STUB_ADMIT, executable=True)
     shutil.copy2(REPO / "blocks" / "tracer" / "scripts" / "merge_sft_data.py", tmp_path / "blocks" / "tracer" / "scripts" / "merge_sft_data.py")
     shutil.copytree(REPO / "blocks" / "tracer" / "dashboard", tmp_path / "blocks" / "tracer" / "dashboard",
                     ignore=shutil.ignore_patterns("__pycache__", ".cache", "site"))
@@ -213,6 +223,35 @@ def test_sft_merges_every_scaffold_and_repair_pass(tree):
     (tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001").rename(tmp_path / "moved")
     run("sft", TRAJGEN_CONFIG=profile(tmp_path, "tracer", "noprefix", {}), RSI_TRACER_JOBS="tr-20260101000000")
     assert merged.is_file()
+
+
+def test_sft_judges_every_record_against_the_trainers_cutoff_before_merging(tree):
+    """By default the judgement is only recorded and the merge takes every converted record; `apply` lets
+    only the admitted ones through, with the Trainer's own template and cutoff read from its profile."""
+    tmp_path, run, record = tree
+    tracer_jobs(tmp_path)
+    tr = profile(tmp_path, "tracer", "tr", {"harbor_job": {"job_name_prefix": "tr"}})
+    trainer = profile(tmp_path, "trainer", "round001", {"training": {"cutoff_len": 4096, "template": "qwen3_5"}})
+    env = {"TRAJGEN_CONFIG": tr, "SFT_CONFIG": trainer}
+
+    assert run("sft", **env).returncode == 0
+    admit = next(line for line in calls(record) if "admit_sft_records.py" in line)
+    assert "--mode shadow" in admit and "--cutoff-len 4096 --template qwen3_5" in admit
+    assert "--jobs tr-20260101000000,tr-20260101000000-rpr1" in admit
+    merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001"
+    assert json.loads((merged / "merge_manifest.json").read_text())["admitted"] is False       # every converted record
+
+    merged.rename(tmp_path / "moved-shadow")
+    assert run("sft", RSI_RECORD_ADMISSION="apply", **env).returncode == 0
+    assert "--mode apply" in [line for line in calls(record) if "admit_sft_records.py" in line][-1]
+    assert json.loads((merged / "merge_manifest.json").read_text())["admitted"] is True        # only what passed
+
+    merged.rename(tmp_path / "moved-apply")
+    before = len(calls(record))
+    assert run("sft", RSI_RECORD_ADMISSION="off", **env).returncode == 0
+    assert not any("admit_sft_records.py" in line for line in calls(record)[before:])
+    bad = run("sft", RSI_RECORD_ADMISSION="enforce", **env)
+    assert bad.returncode != 0 and "RSI_RECORD_ADMISSION must be off, shadow or apply" in bad.stderr
 
 
 def test_train_takes_only_this_rounds_dataset(tree):
