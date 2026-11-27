@@ -114,9 +114,11 @@ def write_job(job_dir: Path, rewards: dict, receipt: dict | None = None) -> None
         if task == TASK_A:
             result["agent_result"] = {"n_input_tokens": 100, "n_output_tokens": 50}
         if task == TASK_B and receipt:
+            # spent its whole budget and was scored: a failure of the model, unlike a trial
+            # whose agent never worked on the task (see test_a_repair_pass_fills_in...)
             result["exception_info"] = {
-                "exception_type": "EnvironmentError",
-                "exception_message": "docker blew up",
+                "exception_type": "AgentTimeoutError",
+                "exception_message": "agent timed out",
             }
         (trial_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
     # Job-level aggregate must be ignored by the per-trial scan.
@@ -230,6 +232,61 @@ def round1(tmp_path):
 # ---------------------------------------------------------------------------
 # Rates / SD / Wilson
 # ---------------------------------------------------------------------------
+def _dead_trial(job_dir: Path, task: str) -> Path:
+    """A trial whose agent quit before it worked on the task: the verifier still scored 0."""
+    trial_dir = job_dir / f"{task[:32]}__dead0000"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "result.json").write_text(json.dumps({
+        "task_name": task, "verifier_result": {"rewards": {"reward": 0.0}},
+        "exception_info": {"exception_type": "NonZeroAgentExitCodeError"},
+        "agent_execution": {"started_at": "2026-11-27T22:04:13Z", "finished_at": "2026-11-27T22:04:39Z"},
+    }), encoding="utf-8")
+    return trial_dir
+
+
+def test_a_repair_pass_fills_in_what_the_job_could_not_measure(tmp_path):
+    """harbor_repair.sh re-runs dead trials as <job>-rpr<N>. That pass is not a second sample,
+    and a verifier score over a repository the agent never touched is not a failure of the
+    model: one quota that ran out produced 51 of them in a 60-task job."""
+    write_gold_dataset(tmp_path)
+    audit = write_audit_slice(tmp_path, [TASK_D])
+    job = tmp_path / "jobs" / "eval-1"
+    write_job(job, {TASK_A: 1, TASK_B: 0, TASK_C: 0, TASK_D: 0})
+    (job / f"{TASK_C[:32]}__{hashlib.md5(TASK_C.encode()).hexdigest()[:7]}" / "result.json").unlink()
+    _dead_trial(job, TASK_C)                             # C keeps only a dead trial in the job
+    repair = tmp_path / "jobs" / "eval-1-rpr1"
+    write_job(repair, {TASK_C: 1})                       # the pass re-ran C and nothing else
+
+    result = run_weakness(tmp_path, [job, repair], audit_slice=audit)
+    report = json.loads(result["out"].read_text())
+    tasks = report["tasks"]
+    assert report["k"] == 1 and report["eval_jobs"] == ["eval-1", "eval-1-rpr1"]
+    assert tasks[TASK_A]["per_repeat"] == [1.0]
+    assert tasks[TASK_B]["per_repeat"] == [0.0] and tasks[TASK_B]["exceptions"] == []      # the job's own trial stands
+    assert tasks[TASK_C]["per_repeat"] == [1.0] and "NonZeroAgentExitCodeError" in tasks[TASK_C]["exceptions"]
+    tags = {t["key"]: t for t in report["tags"]}
+    assert (tags["language:python"]["n"], tags["language:python"]["resolved"]) == (3, 2)
+
+
+def test_a_task_nothing_measured_is_listed_and_left_out_of_every_rate(tmp_path):
+    write_gold_dataset(tmp_path)
+    audit = write_audit_slice(tmp_path, [TASK_D])
+    job = tmp_path / "jobs" / "eval-1"
+    write_job(job, {TASK_A: 1, TASK_B: 0, TASK_C: 0, TASK_D: 0})
+    (job / f"{TASK_C[:32]}__{hashlib.md5(TASK_C.encode()).hexdigest()[:7]}" / "result.json").unlink()
+    repair = tmp_path / "jobs" / "eval-1-rpr1"
+    repair.mkdir(parents=True)                          # the pass ran and died the same way
+    _dead_trial(job, TASK_C)
+    _dead_trial(repair, TASK_C)
+
+    result = run_weakness(tmp_path, [job, repair], audit_slice=audit)
+    report = json.loads(result["out"].read_text())
+    assert report["k"] == 1
+    assert report["tasks"][TASK_C]["per_repeat"] == [None]
+    tags = {t["key"]: t for t in report["tags"]}
+    assert (tags["language:python"]["n"], tags["language:python"]["resolved"]) == (2, 1)
+
+
 def test_report_schema_and_identity(round1):
     report = round1["report"]
     assert report["schema"] == "legoflow.weakness.v1"
@@ -304,7 +361,7 @@ def test_tasks_block_and_exceptions(round1):
     assert tasks[TASK_A]["per_repeat"] == [1.0, 1.0]
     assert tasks[TASK_B]["reward_mean"] == 0.0
     assert tasks[TASK_A]["exceptions"] == []
-    assert tasks[TASK_B]["exceptions"] == ["EnvironmentError"]
+    assert tasks[TASK_B]["exceptions"] == ["AgentTimeoutError"]
 
 
 # ---------------------------------------------------------------------------

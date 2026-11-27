@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import random
 import re
@@ -85,6 +86,34 @@ WILSON_Z = 1.96
 TAG_DIMENSIONS = ("language", "area", "topic", "bug_class", "difficulty_tier")
 POLICY_PATH = BLOCK_DIR / "signal_policy.yaml"
 HISTORY_RE = re.compile(r"^weakness_report_(\d+)\.json$")
+REPAIR_PASS = re.compile(r"^(?P<main>.+)-rpr\d+$")
+MEASURED = ("valid", "keep", "turn_cap")     # trial states that say something about the model
+
+
+def load_trial_status():
+    """The loop's one rule for a trial that measured nothing, shared with the repair pass
+    (scripts/harbor_trial_status.py at the repository root), so the two cannot disagree."""
+    path = BLOCK_DIR.parent.parent / "scripts" / "harbor_trial_status.py"
+    spec = importlib.util.spec_from_file_location("harbor_trial_status", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def group_repeats(jobs: list[Path]) -> list[list[Path]]:
+    """One list per repeat: the job, then each repair pass of it that was named too.
+
+    scripts/harbor_repair.sh re-runs, as a job named <job>-rpr<N>, the tasks a job
+    could not measure. That pass is not a second sample of the model: it only fills
+    in, and a trial of it never replaces a trial of the job itself.
+    """
+    names = [job.name for job in jobs]
+    groups: dict[str, list[Path]] = {}
+    for job in jobs:
+        match = REPAIR_PASS.match(job.name)
+        key = match.group("main") if match and match.group("main") in names else job.name
+        groups.setdefault(key, []).append(job)
+    return [sorted(group, key=lambda job: job.name != key) for key, group in groups.items()]
 
 
 # ---------------------------------------------------------------------------
@@ -138,13 +167,19 @@ def load_audit_slice(path: Path) -> list[str]:
     return sorted(set(ids))
 
 
-def iter_trials(job_dir: Path):
+def iter_trials(job_dir: Path, status=None):
     """Yield per-trial records from <job>/<trial>/result.json.
+
+    `state` is the repair pass's verdict on the trial (harbor_trial_status.trial_state):
+    a trial whose agent never worked on the task is still scored by the verifier,
+    and that 0 is not a measurement of the model.
 
     Joined by result.json `task_name` — never by the 32-char trial-dir prefix,
     which is task_name[:32] plus a random suffix and is not unique per task.
     The job-level aggregate <job>/result.json is skipped.
     """
+    status = status or load_trial_status()
+    max_turns = status.job_max_turns(job_dir)
     for path in sorted(job_dir.glob("*/result.json")):
         if path.parent == job_dir:
             continue
@@ -155,6 +190,7 @@ def iter_trials(job_dir: Path):
             continue
         if not isinstance(data, dict) or "task_name" not in data:
             continue
+        state = status.trial_state(path.parent, 1, max_turns)
         verifier = data.get("verifier_result") or {}
         rewards = verifier.get("rewards") or {}
         raw_reward = rewards.get("reward")
@@ -176,6 +212,7 @@ def iter_trials(job_dir: Path):
             "reward": reward,
             "tokens": tokens,
             "exceptions": exceptions,
+            "state": state,
         }
 
 
@@ -545,7 +582,8 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
     for job_dir in jobs:
         if not job_dir.is_dir():
             raise SystemExit(f"ERROR: job dir not found: {job_dir}")
-    k = len(jobs)
+    repeats = group_repeats(jobs)       # each repeat: a job and the repair passes that filled in what it could not measure
+    k = len(repeats)
     if k == 0:
         raise SystemExit("ERROR: --jobs requires at least one job dir")
 
@@ -565,19 +603,26 @@ def build_report(args) -> tuple[dict, list[dict], dict]:
     rewards: list[dict] = []           # rewards[i][task] = reward | None
     tokens_by: list[dict] = []         # tokens_by[i][task] = int | None
     exceptions_by: dict = {}           # task -> set(exception kinds)
-    analyses = [load_analysis(job) for job in jobs]
-    scaffolds = [job_scaffold(job, an) for job, an in zip(jobs, analyses)]
-    for idx, job_dir in enumerate(jobs):
+    analyses = [load_analysis(group[0]) for group in repeats]
+    scaffolds = [job_scaffold(group[0], an) for group, an in zip(repeats, analyses)]
+    for group in repeats:
         per_task: dict = {}
         per_tokens: dict = {}
-        for trial in iter_trials(job_dir):
-            task = trial["task_name"]
-            if task in audit_excluded:
-                continue
-            per_task.setdefault(task, trial["reward"])
-            per_tokens.setdefault(task, trial["tokens"])
-            if trial["exceptions"]:
-                exceptions_by.setdefault(task, set()).update(trial["exceptions"])
+        seen: set[str] = set()
+        for job_dir in group:        # the job itself first: a repair trial only fills a gap
+            for trial in iter_trials(job_dir):
+                task = trial["task_name"]
+                if task in audit_excluded:
+                    continue
+                seen.add(task)
+                if trial["exceptions"]:
+                    exceptions_by.setdefault(task, set()).update(trial["exceptions"])
+                if trial["state"] not in MEASURED:
+                    continue          # listed, but its verifier score is left out of every rate
+                per_task.setdefault(task, trial["reward"])
+                per_tokens.setdefault(task, trial["tokens"])
+        for task in seen:             # listed without a rate when nothing measured it
+            per_task.setdefault(task, None)
         rewards.append(per_task)
         tokens_by.append(per_tokens)
 
@@ -856,7 +901,8 @@ def main(argv: list[str] | None = None) -> int:
                "checkpoint identity may degrade to 'unknown'.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", nargs="+", required=True, metavar="DIR",
-                        help="k repeat job dirs of one round, in repeat order")
+                        help="k repeat job dirs of one round, in repeat order; a repair pass (<job>-rpr<N>) "
+                             "named with its job fills in what that job could not measure")
     parser.add_argument("--dataset", required=True,
                         help="dataset base name (gold dir under artifacts/datasets/)")
     parser.add_argument("--audit-slice", required=True, metavar="PATH",

@@ -261,6 +261,7 @@ Evaluator is the loop's measurement point:
   fail-closed rather than losing the gold (covered by
   `test_prepare_dataset_wires_identity_index_rebuild` in
   `tests/test_evaluator_weakness.py`).
+- **Repair passes in a report**: `--jobs <job> <job>-rpr1 …` is one repeat. A repair pass (`scripts/harbor_repair.sh`) re-runs what its job could not measure and only fills in; it is never a second sample of the model. A trial whose agent never worked on the task (the environment failed, the agent process died or quit within minutes of starting) is still scored by the verifier, and that 0 is left out of every rate: the task is listed with its exception and counts in no denominator until something measures it. One quota that ran out left 51 such trials in a 60-task job. The rule is `scripts/harbor_trial_status.py`'s, the one the repair pass decides by.
 - **Audit slice**: `scripts/make_audit_slice.py` freezes a seeded stratified
   slice (`artifacts/reserve/audit_slice.txt` + `audit_slice.meta.json`;
   served through the frozen `legoflow-audit` Harbor registry).

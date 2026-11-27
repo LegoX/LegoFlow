@@ -141,6 +141,8 @@ def trial_state(trial: Path, max_one_turn: int, max_turns: int | None = None) ->
     exception = (result.get("exception_info") or {}).get("exception_type")
     if is_build_failure(result):
         return "build"           # the environment never came up; nothing of the agent ran
+    if reward == 1.0:
+        return "valid"           # the tests pass on what the agent left: how its process ended does not matter
     if exception in NOT_REPAIRED:
         return "keep"           # a full budget was spent and would only be spent again
     if exception and hit_turn_cap(trial, max_turns):
