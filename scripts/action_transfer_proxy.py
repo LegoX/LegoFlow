@@ -11,6 +11,13 @@ It tests transfer of coarse action order. It says nothing about code correctness
 language model would learn, or about the value of particular patch tokens; a mix that has never
 shown an edit cannot predict one, which is exactly the difference it is used for.
 
+Each repository is left out once, whatever its number of records, and every mix is also scored
+with a control that ignores order (how often each kind of action occurs in the mix): an advantage
+of action order has to show beyond that. The `tail` mix is the record the admission let through
+(lf.admitted.json beside an LF file, with the admission's own verdicts from admission.json); where
+no admission has run it is the tail window built here, and the records a table built here rejects
+are left out.
+
     python3 scripts/action_transfer_proxy.py --lf <lf.json> [<lf.json> ...] --cutoff-len 131072
 """
 
@@ -18,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import importlib.util
 import json
 import math
@@ -36,14 +44,16 @@ INSPECT = re.compile(
     r"env|export|which|sed|awk|git)\b")
 
 
-def view():
-    spec = importlib.util.spec_from_file_location("action_transfer_provenance", Path(__file__).resolve().parent / "sft_record_provenance.py")
+def load(name: str):
+    """A module beside this script: the Trainer's view of a record, or the checks on what a fix is made of."""
+    spec = importlib.util.spec_from_file_location(f"action_transfer_{name}", Path(__file__).resolve().parent / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-VIEW = view()
+VIEW = load("lf_supervised_view")                # what the Trainer keeps of a record
+PROVENANCE = load("sft_record_provenance")      # how a record's tool calls are read and told apart
 GUARD = Path(__file__).resolve().parent / "legoflow_proxy_guard.py"
 
 
@@ -69,8 +79,8 @@ def action_family(call: dict) -> str:
     if name in SEARCH_TOOLS:
         return "search"
     command = str((call.get("parameters") or {}).get("command") or "").strip()
-    if name in VIEW.SHELL_TOOL_NAMES:
-        if VIEW.call_writes_file(name, call.get("parameters") or {}):
+    if name in PROVENANCE.SHELL_TOOL_NAMES:
+        if PROVENANCE.call_writes_file(name, call.get("parameters") or {}):
             return "edit"
         if TEST_RUNNERS.search(command):
             return "test"
@@ -79,7 +89,7 @@ def action_family(call: dict) -> str:
         if INSPECT.search(command):
             return "inspect"
         return "other"
-    return "edit" if VIEW.call_writes_file(name, call.get("parameters") or {}) else "other"
+    return "edit" if PROVENANCE.call_writes_file(name, call.get("parameters") or {}) else "other"
 
 
 def action_sequence(messages: list[dict]) -> list[str]:
@@ -87,7 +97,7 @@ def action_sequence(messages: list[dict]) -> list[str]:
     sequence = ["start"]
     answers = [message for message in messages if message.get("role") == "assistant"]
     for index, message in enumerate(answers):
-        calls = VIEW.parse_tool_calls(message.get("content") or "")
+        calls = PROVENANCE.parse_tool_calls(message.get("content") or "")
         sequence += [action_family(call) for call in calls]
         last = index == len(answers) - 1
         if last and not calls and not is_preamble((message.get("content") or "").split("</think>")[-1].strip()):
@@ -119,11 +129,21 @@ def _held(held_out: list) -> list[dict]:
     return [{"repo": None, "sequence": item} for item in held_out] if held_out and not isinstance(held_out[0], dict) else held_out
 
 
-def mean_log_loss(model: dict, held_out: list) -> float | None:
+def fit_unigram(sequences: list[list[str]]) -> dict:
+    """How often each family occurs in a mix, whatever came before it: the control that ignores order."""
+    counts = collections.Counter(action for sequence in sequences for action in sequence)
+    return {"counts": counts, "total": sum(counts.values()), "families": list(FAMILIES)}
+
+
+def unigram_log_loss(model: dict, sequence: list[str]) -> float:
+    return -sum(math.log((model["counts"][following] + 1) / (model["total"] + len(model["families"]))) for following in sequence[1:]) / (len(sequence) - 1)
+
+
+def mean_log_loss(model: dict, held_out: list, loss=log_loss) -> float | None:
     """Per repository first, then across repositories: one repository cannot dominate by having more records."""
     by_repo: dict[str, list[float]] = collections.defaultdict(list)
     for item in _held(held_out):
-        by_repo[str(item.get("repo"))].append(log_loss(model, item["sequence"]))
+        by_repo[str(item.get("repo"))].append(loss(model, item["sequence"]))
     return sum(sum(values) / len(values) for values in by_repo.values()) / len(by_repo) if by_repo else None
 
 
@@ -132,6 +152,55 @@ def contrast(candidate: list, control: list, held_out: list) -> dict:
     items = _held(held_out)
     candidate_loss, control_loss = mean_log_loss(fit(candidate), items), mean_log_loss(fit(control), items)
     return {"candidate": candidate_loss, "control": control_loss, "difference": control_loss - candidate_loss, "sequences": len(items)}
+
+
+def leave_one_repository_out(rows: list[dict], mixes: tuple[str, ...] = ("full", "head", "tail")) -> dict:
+    """Each repository in turn is predicted from the other repositories' records, for every mix: with the model
+    over pairs of actions and with the control that ignores their order."""
+    by_repo: dict[str, list[dict]] = collections.defaultdict(list)
+    for row in rows:
+        by_repo[str(row["repo"])].append(row)
+    per_repository = {}
+    for repo, held in sorted(by_repo.items()):
+        rest = [row for other, group in by_repo.items() if other != repo for row in group]
+        if rest:
+            per_repository[repo] = {name: {
+                "bigram": mean_log_loss(fit([row[name] for row in rest]), [{"repo": repo, "sequence": row[name]} for row in held]),
+                "unigram": mean_log_loss(fit_unigram([row[name] for row in rest]), [{"repo": repo, "sequence": row[name]} for row in held], loss=unigram_log_loss)}
+                for name in mixes}
+    out = {"per_repository": per_repository, "mean": {}, "tail_mix_better_repositories": {}}
+    for name in mixes:
+        out["mean"][name] = {model: sum(repo[name][model] for repo in per_repository.values()) / len(per_repository) for model in ("bigram", "unigram")}
+    for model in ("bigram", "unigram"):
+        out["tail_mix_better_repositories"][model] = sum(1 for repo in per_repository.values() if repo["tail"][model] < repo["head"][model])
+    return out
+
+
+def admitted_records(path: Path) -> dict[tuple[str, str], dict]:
+    """The records the admission let through for an LF file (lf.admitted.json beside it), by task and scaffold."""
+    sidecar = path.parent / "lf.admitted.json"            # what admit_sft_records.py writes beside a job's lf.json
+    try:
+        records = json.loads(sidecar.read_text()) if sidecar.is_file() else []
+    except (OSError, ValueError):
+        return {}
+    return {(str(record.get("_instance_id")), str(record.get("_agent_type"))): record for record in records if isinstance(record, dict)}
+
+
+def admission_rows(path: Path) -> dict[tuple[str, str], dict]:
+    """What admit_sft_records.py decided for each record of an LF file (admission.json beside it), by task and scaffold."""
+    sidecar = path.parent / "admission.json"
+    try:
+        rows = (json.loads(sidecar.read_text()).get("records") or []) if sidecar.is_file() else []
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {(str(row.get("instance")), str(row.get("agent_type"))): row for row in rows if isinstance(row, dict)}
+
+
+def representations(record: dict, admitted: dict | None, tokenizer, cutoff_len: int) -> dict:
+    """full: the record as it is; head: what the Trainer keeps of it; tail: what the admission lets through."""
+    messages = record.get("messages") or []
+    tail = (admitted or {}).get("messages") or VIEW.tail_window(tokenizer, messages, cutoff_len)[0]
+    return {"full": action_sequence(messages), "head": action_sequence(VIEW.kept_messages(tokenizer, messages, cutoff_len)), "tail": action_sequence(tail)}
 
 
 def main() -> int:
@@ -143,36 +212,31 @@ def main() -> int:
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     tokenizer = VIEW.load_tokenizer(args.tokenizer)
-    rows, rejected = [], 0
+    rows, rejected, inputs = [], 0, []
     for path in args.lf:
         records = json.loads(path.read_text())
+        inputs.append({"lf": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()[:16]})
         sft_root = path.resolve().parent.parent
         job_dir = sft_root.parent / "jobs" / path.resolve().parent.name        # the job whose trials were converted
-        table = VIEW.admission_table(tokenizer, records, cutoff_len=args.cutoff_len,
-                                     job_dir=job_dir if sft_root.name == "sft_data" and job_dir.is_dir() else None, tasks_dir=args.tasks_dir)
+        decided, admitted = admission_rows(path), admitted_records(path)
+
+        def key(record: dict) -> tuple[str, str]:
+            return str(record.get("_instance_id")), str(record.get("_agent_type"))
+
+        if all(key(record) in decided for record in records):
+            table = [decided[key(record)] for record in records]        # the admission's own verdicts, as it wrote them
+        else:
+            table = VIEW.admission_table(tokenizer, records, cutoff_len=args.cutoff_len,
+                                         job_dir=job_dir if sft_root.name == "sft_data" and job_dir.is_dir() else None, tasks_dir=args.tasks_dir)
         for record, verdict in zip(records, table):
             messages = record.get("messages") or []
             rejected += verdict["action"] == "reject"
             if verdict["action"] == "reject" or not VIEW.split_sharegpt(messages):
                 continue
-            rows.append({"repo": repository_of(str(record.get("_instance_id"))), "task": record.get("_instance_id"),
-                         "scaffold": (record.get("_score") or {}).get("scaffold"),
-                         "full": action_sequence(messages),
-                         "head": action_sequence(VIEW.kept_messages(tokenizer, messages, args.cutoff_len)),
-                         "tail": action_sequence(VIEW.tail_window(tokenizer, messages, args.cutoff_len)[0])})
-    out = {"records": len(rows), "rejected": rejected, "cutoff_len": args.cutoff_len, "leave_one_repository_out": {}}
-    totals = collections.defaultdict(list)
-    for held in rows:
-        rest = [row for row in rows if row["repo"] != held["repo"]]
-        if not rest:
-            continue
-        target = [{"repo": held["repo"], "sequence": held["full"]}]       # the whole held-out trajectory is what must be predicted
-        scored = {name: mean_log_loss(fit([row[name] for row in rest]), target) for name in ("full", "head", "tail")}
-        out["leave_one_repository_out"][held["repo"]] = scored
-        for name, value in scored.items():
-            totals[name].append(value)
-    out["mean"] = {name: sum(values) / len(values) for name, values in totals.items()}
-    out["tail_mix_better_repositories"] = sum(1 for scored in out["leave_one_repository_out"].values() if scored["tail"] < scored["head"])
+            task, scaffold = key(record)
+            rows.append({"repo": repository_of(task), "task": task, "scaffold": (record.get("_score") or {}).get("scaffold"),
+                         **representations(record, admitted.get((task, scaffold)), tokenizer, args.cutoff_len)})
+    out = {"records": len(rows), "rejected": rejected, "cutoff_len": args.cutoff_len, "inputs": inputs, **leave_one_repository_out(rows)}
     print(json.dumps({key: out[key] for key in ("records", "rejected", "mean", "tail_mix_better_repositories")}, indent=1))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

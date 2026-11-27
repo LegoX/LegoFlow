@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import glob
 import importlib.util
 import json
 import sys
