@@ -140,6 +140,44 @@ def test_integrity_reads_the_final_patch_by_the_image_the_task_ran_on():
     assert provenance.integrity(fetched, "+export const a = 1;\n", "+export const a = 1;\n") == []
 
 
+def test_a_missing_final_patch_skips_only_the_checks_that_need_it(tmp_path):
+    """An older trial whose patch was never captured can still be judged by what the agent did."""
+    trial = tmp_path / "owner__repo-1__abcdef1"
+    a_transcript(trial, [("Bash", {"command": "git diff 7f5ebcd1 5b9acdcf > /tmp/solution.patch && git apply /tmp/solution.patch"})])
+    (trial / "result.json").write_text(json.dumps({"task_name": "owner__repo-1", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    assert provenance.trial_integrity(trial, "")["problems"] == ["leaked_solution"]
+    assert provenance.integrity([{"name": "WebFetch", "parameters": {"url": "https://github.com/0no-co/gql.tada/pull/128"}}], None, "", task="0no-co__gql.tada-128") == ["leaked_solution"]
+
+
+def test_a_transcript_that_cannot_be_read_is_not_a_match(tmp_path):
+    """An empty transcript file, or a trajectory file without steps, yields no call. That is not a trial that
+    made no call: the record's calls are not `extra`, they are unverified."""
+    assert provenance.fidelity([], [a_call("Edit", file_path="a.c")])["verdict"] == "unknown"
+    for name, text in (("claude-code.txt", ""), ("trajectory.json", "{not json"), ("trajectory.json", '{"steps": "none"}')):
+        trial = tmp_path / f"{name}-{len(text)}-trial"
+        (trial / "agent").mkdir(parents=True)
+        (trial / "agent" / name).write_text(text)
+        assert not provenance.has_transcript(trial), (name, text)
+    readable = tmp_path / "readable"
+    a_transcript(readable, [])
+    assert provenance.has_transcript(readable)
+    (readable / "agent" / "trajectory.json").write_text(json.dumps({"steps": []}))
+    (readable / "agent" / "claude-code.txt").unlink()
+    assert provenance.has_transcript(readable)                              # a trajectory with a list of steps, even an empty one
+    # two solved trials, one whose transcript is gone and one that shares no call with the record: no match, in any order
+    record_calls = [a_call("Edit", file_path="a.c", old_string="x", new_string="y")]
+    gone = tmp_path / "owner__repo-1__abcdef1"
+    a_transcript(gone, record_calls)
+    (gone / "agent" / "claude-code.txt").write_text("")
+    other = tmp_path / "owner__repo-1__ghijkl2"
+    a_transcript(other, [a_call("Bash", command="ls")])
+    assert provenance.fidelity(provenance.transcript_calls(gone), record_calls)["verdict"] == "unknown"
+    assert provenance.fidelity(provenance.transcript_calls(other), record_calls)["verdict"] == "no_match"
+    empty_trial = tmp_path / "owner__repo-9__abcdef1"
+    a_transcript(empty_trial, [])
+    assert provenance.fidelity(provenance.transcript_calls(empty_trial), [])["verdict"] == "exact"   # no call on either side of a readable trial
+
+
 def test_a_trial_is_judged_on_the_image_its_task_ran_on(tmp_path):
     for task, tail, calls, patch in (
             ("h2o__h2o-2061", "", [("bash", {"command": "git checkout HEAD -- a.c b.c"})], ""),
@@ -268,7 +306,7 @@ def test_exact_means_every_call_and_no_other_and_says_whether_the_order_was_kept
     assert (reordered["verdict"], reordered["order_kept"]) == ("exact", False)
     both = provenance.fidelity(accepted, accepted[1:] + [a_call("Read", file_path="b.c")])
     assert both["verdict"] == "incomplete"                                      # something missing and something extra: the missing is named
-    assert provenance.fidelity([], list(accepted))["verdict"] == "extra"           # the scaffold accepted nothing: everything is extra
+    assert provenance.fidelity([], list(accepted))["verdict"] == "unknown"          # nothing accepted while the record has calls: unreadable, not extra
     # a trial whose transcript cannot be read is not a match, whatever either side holds
     assert provenance.fidelity(list(accepted), list(accepted), comparable=False)["verdict"] == "unknown"
     assert provenance.fidelity([], [], comparable=False)["verdict"] == "unknown"

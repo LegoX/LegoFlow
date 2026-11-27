@@ -40,7 +40,7 @@ def test_the_table_is_written_for_every_job_and_in_apply_mode_so_are_the_admitte
         trial = jobs_root / "j1" / f"{record['_instance_id'][:30]}__abcdef1"
         (trial / "artifacts").mkdir(parents=True)
         (trial / "agent").mkdir()
-        (trial / "agent" / "claude-code.txt").write_text("")            # solved without a tool call, as the record says
+        (trial / "agent" / "claude-code.txt").write_text('{"type": "system", "text": "x"}\n')     # solved without a tool call, as the record says
         (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
         (trial / "result.json").write_text(json.dumps({"task_name": record["_instance_id"], "verifier_result": {"rewards": {"reward": 1.0}}}))
 

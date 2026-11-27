@@ -303,8 +303,9 @@ def integrity(calls: list[dict], final_patch: str, reference_patch: str, *, over
     problems = []
     written = any(call.get("writes") for call in calls)
     if final_patch is None:                                  # None: the trial's final patch was never captured
-        return ["patch_not_captured"] if require_patch else []
-    if layout != "fix-at-head" and empty_patch(final_patch):
+        if require_patch:
+            problems.append("patch_not_captured")
+    elif layout != "fix-at-head" and empty_patch(final_patch):
         problems.append("patch_missing" if written else "noop_solve")
     signals = set(leak_signals(calls, task=task, layout=layout))
     mined_and_applied = bool(signals & {"history_patch", "history_checkout"}) and "history_apply" in signals
@@ -388,9 +389,16 @@ def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
 
 
 def has_transcript(trial: Path) -> bool:
-    """Is there a record of the trial's tool calls to compare with: Claude Code's transcript, or Harbor's own."""
-    trial = Path(trial)
-    return (trial / "agent" / "claude-code.txt").is_file() or (trial / "agent" / "trajectory.json").is_file()
+    """Is there a record of the trial's tool calls that can be read: a non-empty Claude Code transcript, or
+    Harbor's trajectory with a list of steps. A file that is there but cannot be read yields no call, and a
+    trial that made no call yields no call: only the first is a trial the record can be compared with."""
+    claude, neutral = Path(trial) / "agent" / "claude-code.txt", Path(trial) / "agent" / "trajectory.json"
+    if claude.is_file():
+        return claude.stat().st_size > 0
+    try:
+        return isinstance((json.loads(neutral.read_text()) or {}).get("steps"), list)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def record_calls(record: dict) -> list[dict]:
@@ -425,9 +433,11 @@ def fidelity(accepted: list[dict], recorded: list[dict], *, comparable: bool = T
     missing from the record is the serious case, `lost_edits`: the record is then not what the agent
     did. Any other missing call is `incomplete`; a call the scaffold never accepted is `extra`.
     `order_kept` says whether the record also writes them in the order the scaffold accepted them:
-    a parallel batch may be written in another order and still be exact. `unknown` (the caller passes
-    `comparable=False`, for a trial whose transcript cannot be read) is not a match, whatever either
-    side holds.
+    a parallel batch may be written in another order and still be exact.
+
+    Not a match: `unknown`, a trial whose transcript cannot be read (the caller passes
+    `comparable=False`) or one that accepted no call while the record has some; `no_match`, a trial
+    that shares no call with the record, so the record did not come from it.
     """
     expected = [call for call in accepted if not call.get("failed")]     # a call that failed is not expected in a record
     left, right = collections.Counter(map(_canonical_call, expected)), collections.Counter(map(_canonical_call, recorded))
@@ -438,7 +448,8 @@ def fidelity(accepted: list[dict], recorded: list[dict], *, comparable: bool = T
     extra = sum((right - left).values())
     recall = round(common / total_left, 4) if total_left else None
     precision = round(common / total_right, 4) if total_right else None
-    verdict = ("unknown" if not comparable else "lost_edits" if missing_writes else "incomplete" if missing else "extra" if extra else "exact")
+    verdict = ("unknown" if not comparable or not expected and recorded else "no_match" if expected and recorded and not common
+               else "lost_edits" if missing_writes else "incomplete" if missing else "extra" if extra else "exact")
     return {"recall": recall, "precision": precision, "missing": len(missing), "extra": extra,
             "missing_writes": missing_writes, "failed_not_expected": len(accepted) - len(expected),
             "order_kept": list(map(_canonical_call, expected)) == list(map(_canonical_call, recorded)) if comparable else None,

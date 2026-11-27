@@ -364,8 +364,13 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
         if solved:                                  # with the trial it came from: is the record a repair at all?
             # A task solved by more than one trial was converted from one of them: the trial whose accepted calls
             # the record reproduces best. Its patch and its task's image judge the record.
-            row["fidelity"], trial = max(((fidelity(transcript_calls(trial), calls, comparable=has_transcript(trial)), trial) for trial in solved),
-                                         key=lambda pair: (pair[0]["recall"] or 0, pair[0]["precision"] or 0))
+            # Among the trials whose transcript can be read, the one whose accepted calls the record reproduces best.
+            readable = [trial for trial in solved if has_transcript(trial)]
+            if readable:
+                row["fidelity"], trial = max(((fidelity(transcript_calls(trial), calls), trial) for trial in readable),
+                                             key=lambda pair: (pair[0]["recall"] or 0, pair[0]["precision"] or 0))
+            else:                                   # none can be read: there is nothing to compare the record with
+                trial, row["fidelity"] = solved[0], fidelity([], calls, comparable=False)
             row["trial"] = str(trial)
             patch = trial / "artifacts" / "predict_patch.diff"
             final_patch = patch.read_text(errors="replace") if patch.is_file() else None
@@ -381,7 +386,7 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
         row.update({key: value for key, value in verdict.items() if key not in ("action", "reason")})
         if row.get("integrity"):
             row.update(action="reject", reason=row["integrity"][0])
-        elif (row.get("fidelity") or {}).get("verdict") in ("lost_edits", "unknown"):
+        elif (row.get("fidelity") or {}).get("verdict") in ("lost_edits", "unknown", "no_match"):
             row.update(action="reject", reason=row["fidelity"]["verdict"])
         else:
             row.update(action=verdict["action"], reason=verdict["reason"])

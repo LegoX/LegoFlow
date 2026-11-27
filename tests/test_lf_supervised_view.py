@@ -257,6 +257,25 @@ def test_a_record_whose_fix_cannot_be_traced_is_not_admitted_on_its_length_alone
     table = view.admission_table(CharTokenizer(), records, cutoff_len=10_000, job_dir=job, tasks_dir=tasks)
     assert [(row["action"], row["reason"]) for row in table] == [
         ("reject", "no_solved_trial"), ("reject", "patch_not_captured"), ("reject", "unknown")]
+    # a task solved twice: one trial's transcript is empty, the other shares no call with the record
+    empty = job / "owner__repo-4__abcdef1"
+    a_transcript(empty, [])
+    (empty / "agent" / "claude-code.txt").write_text("")
+    (empty / "result.json").write_text(json.dumps({"task_name": "owner__repo-4", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    unrelated = job / "owner__repo-4__ghijkl2"
+    a_transcript(unrelated, [("Bash", {"command": "ls"})])
+    (unrelated / "artifacts").mkdir()
+    (unrelated / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
+    (unrelated / "result.json").write_text(json.dumps({"task_name": "owner__repo-4", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    edited = {"messages": a_record(units=1), "_instance_id": "owner__repo-4", "_agent_type": "claudecode", "_score": {}}
+    edited["messages"][2]["content"] += "<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n</function>\n</tool_call>"
+    for order in ([empty, unrelated], [unrelated, empty]):
+        for folder in (empty, unrelated):
+            folder.rename(folder.with_name(folder.name + "~"))
+        for folder in order:
+            (folder.with_name(folder.name + "~")).rename(folder)
+        row = view.admission_table(CharTokenizer(), [edited], cutoff_len=10_000, job_dir=job, tasks_dir=tasks)[0]
+        assert (row["action"], row["reason"], row["trial"]) == ("reject", "no_match", str(unrelated)), order
 
 
 def test_admitting_a_table_keeps_what_can_be_used_swaps_in_the_repair_and_drops_the_rest():
