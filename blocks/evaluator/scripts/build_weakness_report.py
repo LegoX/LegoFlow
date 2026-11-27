@@ -15,6 +15,8 @@ Formulas (fixed, shared with curator's apply_targeting.py):
                          rule: environment failure, agent process died or quit, gave up after
                          one turn) is listed with its exception and left out of every rate; a
                          tag none of whose tasks was measured is listed with pass_rate null.
+                         `unmeasured` counts the tasks no trial measured, whatever the reason:
+                         whether a repair pass would run them again is the repair pass's decision.
   ci95_wilson           Wilson score interval, z = 1.96
   per-repeat rate r_i   mean reward within the tag at repeat i (present tasks only)
   between_repeat_sd     sd(r_1..r_k, ddof=1); 0.0 when k == 1
@@ -106,20 +108,31 @@ def load_trial_status():
     return module
 
 
-def group_repeats(jobs: list[Path]) -> list[list[Path]]:
-    """One list per repeat: the job, then each repair pass of it that was named too.
+def repeat_keys(names: list[str]) -> list[str]:
+    """What a set of jobs measures, with each repair pass counted under its job.
 
     scripts/harbor_repair.sh re-runs, as a job named <job>-rpr<N>, the tasks a job
-    could not measure. That pass is not a second sample of the model: it only fills
-    in, and a trial of it never replaces a trial of the job itself.
+    could not measure. That pass is not a second sample of the model, so the job
+    alone, and the job with any number of its repair passes, are one measurement.
     """
-    names = [job.name for job in jobs]
-    groups: dict[str, list[Path]] = {}
+    names = list(names)
+    keys: list[str] = []
+    for name in names:
+        match = REPAIR_PASS.match(name)
+        key = match.group("main") if match and match.group("main") in names else name
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def group_repeats(jobs: list[Path]) -> list[list[Path]]:
+    """One list per repeat: the job, then each repair pass of it that was named too."""
+    keys = repeat_keys([job.name for job in jobs])
+    groups: dict[str, list[Path]] = {key: [] for key in keys}
     for job in jobs:
         match = REPAIR_PASS.match(job.name)
-        key = match.group("main") if match and match.group("main") in names else job.name
-        groups.setdefault(key, []).append(job)
-    return [sorted(group, key=lambda job: job.name != key) for key, group in groups.items()]
+        groups[match.group("main") if match and match.group("main") in groups else job.name].append(job)
+    return [sorted(groups[key], key=lambda job: job.name != key) for key in keys]
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +171,8 @@ def now_iso() -> str:
 # ---------------------------------------------------------------------------
 # Inputs
 # ---------------------------------------------------------------------------
+
+
 def load_audit_slice(path: Path) -> list[str]:
     """Read audit_slice.txt; a missing file is a warn + no exclusion (contract)."""
     if not path.is_file():
@@ -428,7 +443,10 @@ def find_measured_round(history_dir: Path, checkpoint_sha: str,
                         eval_jobs: list[str], dataset: str) -> int | None:
     """Round whose history copy already measured this (checkpoint, jobs, dataset).
 
-    Scans EVERY history copy, oldest first — comparing only against the newest
+    Jobs are compared with their repair passes counted under the job they repaired:
+    a report written before a hand-run repair pass and one written after it
+    measured the same repeat, and the second would mint a round the curator
+    reads as progress. Scans EVERY history copy, oldest first — comparing only against the newest
     would let a re-measure of an older round mint a phantom round: a fresh
     history file, duplicate response-matrix rows under a new round number, and
     a third ledger row, all with exit 0. Unreadable copies warn and are skipped
@@ -444,7 +462,7 @@ def find_measured_round(history_dir: Path, checkpoint_sha: str,
             continue
         if (isinstance(report, dict)
                 and report.get("checkpoint_sha") == checkpoint_sha
-                and report.get("eval_jobs") == eval_jobs
+                and repeat_keys(report.get("eval_jobs") or []) == repeat_keys(eval_jobs)
                 and report.get("dataset") == dataset):
             return round_no
     return None
@@ -887,13 +905,15 @@ def apply_placebo(report: dict, seed: int, min_tag_n: int) -> dict:
     """
     tags = report["tags"]
     global_sd = report["noise"]["between_repeat_sd"]
-    deltas = [t["delta_vs_prev"] for t in tags]
-    order = list(range(len(tags)))
+    rated = [i for i, t in enumerate(tags) if t["n"] > 0]     # a tag nothing measured has no delta to move
+    deltas = [tags[i]["delta_vs_prev"] for i in rated]
+    order = list(range(len(rated)))
     random.Random(seed).shuffle(order)
     swap = {}
-    for idx, tag in enumerate(tags):
-        source = tags[order[idx]]
-        delta = deltas[order[idx]]
+    for pos, idx in enumerate(rated):
+        tag = tags[idx]
+        source = tags[rated[order[pos]]]
+        delta = deltas[order[pos]]
         tag["delta_vs_prev"] = delta
         # Same formula as build_report (tag_sd/global_sd are the stored 6-dp
         # values, so this is bit-identical to a real report's derivation).

@@ -327,6 +327,39 @@ def test_an_unscored_trial_does_not_hide_a_scored_one_of_the_same_task(tmp_path)
     assert "VerifierTimeoutError" in report["tasks"][TASK_C]["exceptions"]
 
 
+def test_a_placebo_report_survives_a_tag_nothing_measured(tmp_path):
+    """The permutation moves deltas between tags that have one; a tag with no rate keeps none."""
+    write_gold_dataset(tmp_path)
+    write_audit_slice(tmp_path, [TASK_D])
+    job = tmp_path / "jobs" / "eval-1"
+    write_job(job, {TASK_A: 1, TASK_B: 0, TASK_C: 0, TASK_D: 0})
+    (job / f"{TASK_C[:32]}__{hashlib.md5(TASK_C.encode()).hexdigest()[:7]}" / "result.json").unlink()
+    _dead_trial(job, TASK_C)
+
+    result = run_weakness(tmp_path, [job], placebo=7)
+    assert result["proc"].returncode == 0, result["proc"].stderr
+    tags = {t["key"]: t for t in json.loads(result["out"].read_text())["tags"]}
+    assert tags["difficulty_tier:hard"]["pass_rate"] is None and tags["difficulty_tier:hard"]["delta_vs_prev"] is None
+    assert tags["difficulty_tier:easy"]["pass_rate"] == 0.5               # A passed, B failed: both easy, both measured
+
+
+def test_a_report_after_a_repair_pass_is_the_same_measurement_as_before_it(tmp_path):
+    """Report, repair by hand, report again: the second would be round 2 for the same checkpoint,
+    and the curator would read the gap between the two as progress of the model."""
+    write_gold_dataset(tmp_path)
+    write_audit_slice(tmp_path, [TASK_D])
+    job = tmp_path / "jobs" / "eval-1"
+    write_job(job, {TASK_A: 1, TASK_B: 0, TASK_C: 0, TASK_D: 0})
+    (job / f"{TASK_C[:32]}__{hashlib.md5(TASK_C.encode()).hexdigest()[:7]}" / "result.json").unlink()
+    _dead_trial(job, TASK_C)
+    assert run_weakness(tmp_path, [job])["proc"].returncode == 0
+    repair = tmp_path / "jobs" / "eval-1-rpr1"
+    write_job(repair, {TASK_C: 1})
+
+    again = run_weakness(tmp_path, [job, repair], expect_ok=False)
+    assert again["proc"].returncode != 0 and "already measured as history round 001" in again["proc"].stderr
+
+
 def test_report_schema_and_identity(round1):
     report = round1["report"]
     assert report["schema"] == "legoflow.weakness.v1"
