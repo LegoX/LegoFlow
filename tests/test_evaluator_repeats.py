@@ -580,7 +580,8 @@ def make_stub_tree(tmp_path: Path, repeats: int, command_override: str, *,
     return block, state
 
 
-def run_start_sh(block: Path, state: Path, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+def run_start_sh(block: Path, state: Path, extra_env: dict | None = None, command: list[str] | None = None) -> subprocess.CompletedProcess:
+    """Run the stub block's start.sh, or `command` (e.g. the repair script that drives it) in the same harness."""
     fakebin = block.parent.parent.parent / "fakebin"
     env = {
         # Prefer the interpreter running this suite (has PyYAML for cfg reads),
@@ -599,7 +600,7 @@ def run_start_sh(block: Path, state: Path, extra_env: dict | None = None) -> sub
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(block / "scripts" / "start.sh")],
+        command or ["bash", str(block / "scripts" / "start.sh")],
         cwd=str(block), env=env, text=True, capture_output=True, timeout=180,
     )
 

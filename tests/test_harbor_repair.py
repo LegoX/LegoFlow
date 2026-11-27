@@ -127,6 +127,34 @@ def test_a_platform_pass_launches_under_that_platform_with_the_runtime_from_the_
     assert len(recorded) == 1 and recorded[0].startswith("runtime_host_path=[") and recorded[0].endswith("/artifacts/runtime/claude-code] platform=[]")
 
 
+def test_the_repair_script_drives_the_launcher_through_a_variable_it_reads(tmp_path):
+    """End to end: classifier, repair script, the real launcher. The script used to derive
+    EVALUATOR_REPAIR_OF from the block's directory name while the launcher reads EVAL_REPAIR_OF,
+    so every repair pass ran as a full job under a fresh name, with nothing excluded."""
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    main = block / "artifacts" / "jobs" / "harnessjob-00000000000000"
+    trial(main, "harness__crashed-1", None, "NonZeroAgentExitCodeError")
+    trial(main, "harness__passed-1", 1.0, turns=30)
+    proc = run_start_sh(block, state, command=["bash", str(REPO / "scripts" / "harbor_repair.sh"), str(block), "--job", str(main), "--passes", "1"])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    command = " ".join(state_lines(state, "uv_calls.txt"))
+    assert "--job-name harnessjob-00000000000000-rpr1" in command                 # a repair pass, not a new job
+    assert "--exclude-task-name harness__passed-1" in command                     # only what could not be measured
+    assert "--exclude-task-name harness__crashed-1" not in command
+    assert "REPAIR_JOB_DIR=" in proc.stdout and proc.stdout.rstrip().endswith("-rpr1")
+
+
+def test_every_block_the_script_knows_is_read_by_its_launcher():
+    script = (REPO / "scripts" / "harbor_repair.sh").read_text()
+    for block in ("evaluator", "tracer"):
+        hints = [line.split("HINT_VAR=")[1].strip(" ;") for line in script.splitlines() if line.strip().startswith(f"{block}) HINT_VAR=")]
+        assert len(hints) == 1, block
+        hint = hints[0]
+        launcher = (REPO / "blocks" / block / "scripts" / "start.sh").read_text()
+        assert "${" + hint + ":-}" in launcher
+        assert "${" + hint[: -len("_REPAIR_OF")] + "_REPAIR_PLATFORM:" in launcher
+
+
 @pytest.mark.parametrize("final_event", [True, False])
 def test_a_trial_that_ran_out_of_turns_is_not_repaired(tmp_path, final_event):
     job = tmp_path / "main"

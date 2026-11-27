@@ -47,7 +47,14 @@ done
 [[ "$PASSES" =~ ^[0-9]+$ && "$MAX_ONE_TURN" =~ ^[0-9]+$ ]] || { echo "harbor_repair.sh: --passes/--max-one-turn must be integers" >&2; exit 2; }
 [[ -f "$BLOCK_DIR/scripts/start.sh" ]] || { echo "harbor_repair.sh: $BLOCK_DIR has no scripts/start.sh" >&2; exit 2; }
 LATEST="$(cd "$JOB" && pwd)"
-HINT_VAR="$(printf '%s' "$BLOCK" | tr '[:lower:]-' '[:upper:]_')_REPAIR_OF"
+# The name each launcher reads, which is not derived from the block's directory
+# name: deriving it (EVALUATOR_REPAIR_OF) handed the launcher a variable it
+# never looked at, so the pass ran as a full job with nothing excluded.
+case "$BLOCK" in
+    evaluator) HINT_VAR=EVAL_REPAIR_OF ;;
+    tracer) HINT_VAR=TRAJGEN_REPAIR_OF ;;
+    *) echo "harbor_repair.sh: $BLOCK has no repair contract (evaluator, tracer)" >&2; exit 2 ;;
+esac
 PLATFORM_VAR="${HINT_VAR%_REPAIR_OF}_REPAIR_PLATFORM"      # tells start.sh to mount the runtime from the image
 
 for ((pass = 1; pass <= PASSES; pass++)); do
