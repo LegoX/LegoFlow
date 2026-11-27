@@ -234,6 +234,22 @@ def test_gate_trims_an_empty_final_turn_and_keeps_the_rest():
     assert len(cut["messages"]) == 9   # the input record is left alone
 
 
+def test_gate_trims_the_empty_final_turn_from_the_lf_record_as_well():
+    """The two files are index-aligned. A trailing empty turn cut from one and left in the other
+    is an answer of nothing that the Trainer would learn to give."""
+    cut = conversation({"role": "assistant", "content": "", "reasoning_content": ""})
+    lf = {"messages": [dict(m) for m in cut["messages"]], "_instance_id": "owner__repo-1"}
+    for message in lf["messages"]:
+        if message["role"] == "tool":
+            message["role"] = "user"                   # the LF record writes a tool result as a user turn
+
+    kept_im, kept_lf, report = gate.gate([cut], [lf], min_tool_calls=1, min_assistant_turns=2, is_preamble=IS_PREAMBLE)
+
+    assert report["trimmed_empty_final"] == 1
+    assert kept_lf[0]["messages"] == lf["messages"][:7]
+    assert kept_lf[0]["messages"][-1]["role"] == "assistant" and len(kept_im[0]["messages"]) == 7
+
+
 def test_gate_drops_records_that_cannot_teach():
     cases = {
         "no_tool_calls": conversation({"role": "assistant", "content": "I cannot access the repository."}, turns=0),

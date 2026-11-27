@@ -101,6 +101,17 @@ def gate(im_records: list[dict], lf_records: list[dict], *, min_tool_calls: int,
         if len(messages) != len(record.get("messages") or []):
             record = {**record, "messages": messages}
             trimmed += 1
+            # The LF record is aligned with this one by assistant turn: the same trailing
+            # turn(s) are cut from it, or the Trainer would be given an answer of nothing.
+            keep = sum(1 for message in messages if message.get("role") == "assistant")
+            lf_messages, seen, cut_after = list(lf_records[index].get("messages") or []), 0, 0
+            for position, message in enumerate(lf_messages):
+                if message.get("role") == "assistant":
+                    seen += 1
+                    if seen == keep:
+                        cut_after = position + 1
+                        break
+            lf_records[index] = {**lf_records[index], "messages": lf_messages[:cut_after]}
         im_record, lf_record = strip_attribution(record), strip_attribution(lf_records[index])
         stripped += (im_record is not record) or (lf_record is not lf_records[index])
         kept_im.append(im_record)
