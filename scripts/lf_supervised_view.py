@@ -362,32 +362,44 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
         if job_dir is not None and not solved:      # the record was converted from a trial that cannot be found
             row["integrity"] = ["no_solved_trial"]
         if solved:                                  # with the trial it came from: is the record a repair at all?
-            # A task solved by more than one trial was converted from one of them: the trial whose accepted calls
-            # the record reproduces best. Its patch and its task's image judge the record.
-            # Among the trials whose transcript can be read, the one whose accepted calls the record reproduces best.
+            # A task solved by more than one trial was converted from one of them: the trial whose accepted
+            # calls the record reproduces best, among those whose transcript can be read.
             readable = [trial for trial in solved if has_transcript(trial)]
+            accepted_of = {trial: transcript_calls(trial) for trial in readable or solved[:1]}
             if readable:
-                row["fidelity"], trial = max(((fidelity(transcript_calls(trial), calls), trial) for trial in readable),
-                                             key=lambda pair: (pair[0]["recall"] or 0, pair[0]["precision"] or 0))
+                ranked = sorted(((fidelity(accepted_of[trial], calls), trial) for trial in readable),
+                                key=lambda pair: (pair[0]["recall"] or 0, pair[0]["precision"] or 0), reverse=True)
+                row["fidelity"], trial = ranked[0]
+                tied = [str(other) for score, other in ranked[1:] if (score["recall"], score["precision"]) == (row["fidelity"]["recall"], row["fidelity"]["precision"])]
+                if tied:                            # nothing says which of them the record came from
+                    row["ambiguous_trial"] = tied
             else:                                   # none can be read: there is nothing to compare the record with
                 trial, row["fidelity"] = solved[0], fidelity([], calls, comparable=False)
             row["trial"] = str(trial)
             patch = trial / "artifacts" / "predict_patch.diff"
             final_patch = patch.read_text(errors="replace") if patch.is_file() else None
             reference = tasks_dir / instance / "solution" / "fix.patch" if tasks_dir else None
+            row["reference_missing"] = tasks_dir is not None and not (reference and reference.is_file())
             reference_patch = reference.read_text(errors="replace") if reference and reference.is_file() else ""
             layout = task_layout(tasks_dir / instance if tasks_dir else trial_task_dir(trial))
             overlap_with_reference = patch_overlap(final_patch, reference_patch)
-            row["integrity"] = integrity(calls, final_patch, reference_patch, overlap=overlap, task=instance, layout=layout, require_patch=True)
+            # Whether the fix was taken is judged by what the trial did, not by what the record kept: a
+            # conversion can leave a call out.
+            row["integrity"] = integrity(accepted_of[trial], final_patch, reference_patch, overlap=overlap, task=instance, layout=layout, require_patch=True)
             row["final_patch_bytes"] = None if final_patch is None else len(final_patch)
             row["reference_overlap"] = None if overlap_with_reference is None else round(overlap_with_reference, 4)
-            row["leak_signals"] = leak_signals(calls, task=instance, layout=layout)
+            row["leak_signals"] = leak_signals(accepted_of[trial], task=instance, layout=layout)
+            row["layout"] = layout
         verdict = decide(tokenizer, record.get("messages") or [], cutoff_len)
         row.update({key: value for key, value in verdict.items() if key not in ("action", "reason")})
         if row.get("integrity"):
             row.update(action="reject", reason=row["integrity"][0])
+        elif row.get("ambiguous_trial"):
+            row.update(action="reject", reason="ambiguous_trial")
         elif (row.get("fidelity") or {}).get("verdict") in ("lost_edits", "unknown", "no_match"):
             row.update(action="reject", reason=row["fidelity"]["verdict"])
+        elif not calls:                             # a record that makes no tool call demonstrates no action
+            row.update(action="reject", reason="no_calls")
         else:
             row.update(action=verdict["action"], reason=verdict["reason"])
         rows.append(row)
@@ -453,13 +465,20 @@ def main() -> int:
     cutoff_len, template = args.cutoff_len, "qwen3_5"
     if args.train_yaml:
         contract = contract_from_train_yaml(args.train_yaml)
+        problem = unsupported_settings(contract)
+        if problem:
+            print(f"ERROR: {problem}", file=sys.stderr)
+            return 2
         cutoff_len, template = contract["cutoff_len"] or cutoff_len, contract["template"] or template
     if template != "qwen3_5":
         print(f"ERROR: only the qwen3_5 template is ported, the Trainer YAML says {template!r}", file=sys.stderr)
         return 2
+    job_dir = args.job_dir or (args.lf.parent.parent.parent / "jobs" / args.lf.parent.name if args.lf.parent.parent.name == "sft_data" else None)
+    if args.job_dir and not job_dir.is_dir():        # asked to check against a job that is not there: say so, do not go on without it
+        print(f"ERROR: job directory not found: {args.job_dir}", file=sys.stderr)
+        return 2
     tokenizer = load_tokenizer(args.tokenizer)
     records = json.loads(args.lf.read_text())
-    job_dir = args.job_dir or (args.lf.parent.parent.parent / "jobs" / args.lf.parent.name if args.lf.parent.parent.name == "sft_data" else None)
     rows = admission_table(tokenizer, records, cutoff_len, job_dir=job_dir if job_dir and job_dir.is_dir() else None, tasks_dir=args.tasks_dir)
     for row in rows:
         brief = {key: row.get(key) for key in ("action", "reason", "integrity", "total_tokens", "kept_share", "edits", "edits_supervised", "dropped", "reference_overlap")}

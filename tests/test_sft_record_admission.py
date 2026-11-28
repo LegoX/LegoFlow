@@ -27,9 +27,19 @@ def load(path: Path):
 admission = load(REPO / "blocks/tracer/scripts/admit_sft_records.py")
 
 
+EDIT_CALL = "<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n</function>\n</tool_call>"
+
+
 def records() -> list[dict]:
-    return [{"messages": a_record(units=1), "_instance_id": "owner__repo-1", "_score": {"composite_score": 0.9}},
-            {"messages": a_record(units=6, answer="EDIT", size=200), "_instance_id": "owner__repo-2", "_score": {"composite_score": 0.8}}]
+    """Two solved records that each make an edit: one that fits the cutoff, one that does not."""
+    def edited(units: int) -> list[dict]:
+        messages = a_record(units=units, answer="EDIT" if units > 1 else "ANSWER")
+        for message in messages:
+            if message.get("role") == "assistant":
+                message["content"] += EDIT_CALL
+        return messages
+    return [{"messages": edited(1), "_instance_id": "owner__repo-1", "_score": {"composite_score": 0.9}},
+            {"messages": edited(6), "_instance_id": "owner__repo-2", "_score": {"composite_score": 0.8}}]
 
 
 def test_the_table_is_written_for_every_job_and_in_apply_mode_so_are_the_admitted_records(tmp_path):
@@ -40,7 +50,10 @@ def test_the_table_is_written_for_every_job_and_in_apply_mode_so_are_the_admitte
         trial = jobs_root / "j1" / f"{record['_instance_id'][:30]}__abcdef1"
         (trial / "artifacts").mkdir(parents=True)
         (trial / "agent").mkdir()
-        (trial / "agent" / "claude-code.txt").write_text('{"type": "system", "text": "x"}\n')     # solved without a tool call, as the record says
+        calls = [{"type": "tool_use", "id": "c0", "name": "Edit", "input": {"file_path": "a.c"}}]
+        (trial / "agent" / "claude-code.txt").write_text("\n".join(json.dumps(event) for event in [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "an edit"}] + calls}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "c0", "content": "ok"}]}}]) + "\n")
         (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
         (trial / "result.json").write_text(json.dumps({"task_name": record["_instance_id"], "verifier_result": {"rewards": {"reward": 1.0}}}))
 
@@ -205,3 +218,18 @@ def test_the_admission_refuses_a_trainer_configuration_it_cannot_stand_in_for(tm
         proc = subprocess.run([sys.executable, str(REPO / "blocks/tracer/scripts/admit_sft_records.py"), "--jobs", "none", "--train-yaml", str(config)],
                               capture_output=True, text=True)
         assert proc.returncode == 2 and key in proc.stderr, proc.stderr
+
+
+def test_the_standalone_view_refuses_a_job_directory_that_is_not_there_and_a_trainer_it_does_not_model(tmp_path):
+    """Given a job directory to check against, it must not quietly go on without one."""
+    lf = tmp_path / "lf.json"
+    lf.write_text(json.dumps(records()))
+    missing = subprocess.run([sys.executable, str(REPO / "scripts/lf_supervised_view.py"), "--lf", str(lf), "--job-dir", str(tmp_path / "nowhere")],
+                             capture_output=True, text=True)
+    assert missing.returncode == 2 and "nowhere" in missing.stderr
+    config = tmp_path / "train.yaml"
+    config.write_text("template: qwen3_5\ncutoff_len: 131072\nmask_history: true\n")
+    masked = subprocess.run([sys.executable, str(REPO / "scripts/lf_supervised_view.py"), "--lf", str(lf), "--train-yaml", str(config)],
+                            capture_output=True, text=True)
+    assert masked.returncode == 2 and "mask_history" in masked.stderr, masked.stderr
+

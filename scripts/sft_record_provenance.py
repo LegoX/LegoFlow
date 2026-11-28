@@ -615,8 +615,20 @@ def has_transcript(trial: Path) -> bool:
     Harbor's trajectory with a list of steps. A file that is there but cannot be read yields no call, and a
     trial that made no call yields no call: only the first is a trial the record can be compared with."""
     claude, neutral = Path(trial) / "agent" / "claude-code.txt", Path(trial) / "agent" / "trajectory.json"
-    if claude.is_file():
-        return claude.stat().st_size > 0
+    if claude.is_file():                            # a non-empty file that holds at least one message
+        try:
+            with claude.open(errors="replace") as handle:
+                for line in handle:
+                    if line.startswith("{"):
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(event, dict) and isinstance(event.get("message"), dict):
+                            return True
+        except OSError:
+            return False
+        return False
     try:
         return isinstance((json.loads(neutral.read_text()) or {}).get("steps"), list)
     except (OSError, ValueError, AttributeError):

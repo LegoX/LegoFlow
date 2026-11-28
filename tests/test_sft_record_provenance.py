@@ -289,6 +289,10 @@ def test_a_transcript_that_cannot_be_read_is_not_a_match(tmp_path):
     a_transcript(other, [a_call("Bash", command="ls")])
     assert provenance.fidelity(provenance.transcript_calls(gone), record_calls)["verdict"] == "unknown"
     assert provenance.fidelity(provenance.transcript_calls(other), record_calls)["verdict"] == "no_match"
+    malformed = tmp_path / "owner__repo-8__abcdef1"
+    a_transcript(malformed, [("Read", {"file_path": "a.c"})])
+    (malformed / "agent" / "claude-code.txt").write_text("{not json at all\ntruncated line")
+    assert not provenance.has_transcript(malformed)                             # a non-empty file that is not a transcript
     empty_trial = tmp_path / "owner__repo-9__abcdef1"
     a_transcript(empty_trial, [])
     assert provenance.fidelity(provenance.transcript_calls(empty_trial), [])["verdict"] == "exact"   # no call on either side of a readable trial

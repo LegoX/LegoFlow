@@ -249,12 +249,14 @@ def test_sft_judges_every_record_against_the_trainers_cutoff_before_merging(tree
     tmp_path, run, record = tree
     tracer_jobs(tmp_path)
     tr = profile(tmp_path, "tracer", "tr", {"harbor_job": {"job_name_prefix": "tr"}})
-    trainer = profile(tmp_path, "trainer", "round001", {"training": {"cutoff_len": 4096, "template": "qwen3_5"}})
+    trainer = profile(tmp_path, "trainer", "round001", {"training": {"cutoff_len": 4096, "template": "qwen3_5"},
+                                                       "model": {"model_name_or_path": "qwen/tiny-base"}})
     env = {"TRAJGEN_CONFIG": tr, "SFT_CONFIG": trainer}
 
     assert run("sft", **env).returncode == 0
     admit = next(line for line in calls(record) if "admit_sft_records.py" in line)
     assert "--mode shadow" in admit and "--cutoff-len 4096 --template qwen3_5" in admit
+    assert "--tokenizer qwen/tiny-base" in admit                         # the records are measured with the student's own tokenizer
     assert "--jobs tr-20260101000000,tr-20260101000000-rpr1" in admit
     merged = tmp_path / "blocks" / "tracer" / "artifacts" / "sft_data" / "round_001"
     assert json.loads((merged / "merge_manifest.json").read_text())["admitted"] is False       # every converted record

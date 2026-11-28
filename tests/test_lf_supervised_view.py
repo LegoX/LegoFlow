@@ -210,15 +210,17 @@ def test_the_admission_table_joins_each_record_with_its_trial_and_its_task(tmp_p
     job, tasks = tmp_path / "jobs" / "j1", tmp_path / "tasks"
     for name, patch in (("owner__repo-1", ""), ("owner__repo-2", "+int b;\n"), ("owner__repo-3", "+int b;\n")):
         trial = job / f"{name}__abcdef1"
-        a_transcript(trial, [])                                              # solved without a tool call: so was the record
+        a_transcript(trial, [("Edit", {"file_path": "a.c"})] if name.endswith("3") else [])    # the third record edits a file: so did its trial
         (trial / "artifacts").mkdir()
         (trial / "artifacts" / "predict_patch.diff").write_text(patch)
         (trial / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
         solution = tasks / name / "solution"
         solution.mkdir(parents=True)
         (solution / "fix.patch").write_text("+int z;\n" if name.endswith("3") else "+int b;\n")
+    edit = "<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n</function>\n</tool_call>"
     records = [{"messages": a_record(units=1), "_instance_id": name, "_agent_type": "claudecode", "_score": {"composite_score": 0.5}}
-               for name in ("owner__repo-1", "owner__repo-2", "owner__repo-3")]
+               for name in ("owner__repo-1", "owner__repo-2")]
+    records.append({"messages": an_edit_record(1, edit), "_instance_id": "owner__repo-3", "_agent_type": "claudecode", "_score": {"composite_score": 0.5}})
     table = view.admission_table(CharTokenizer(), records, cutoff_len=10_000, job_dir=job, tasks_dir=tasks)
     assert [(row["instance"], row["action"], row["reason"]) for row in table] == [
         ("owner__repo-1", "reject", "noop_solve"),
@@ -234,11 +236,12 @@ def test_records_are_joined_to_trials_by_task_name_harbor_truncates_the_director
     name = "oneapi-src__unified-memory-framework-429"
     trial = job / f"{name[:30]}__Vp9n3kg"
     (trial / "agent").mkdir(parents=True)
-    (trial / "agent" / "trajectory.json").write_text(json.dumps({"steps": []}))   # OpenCode: Harbor's own record of the steps
+    (trial / "agent" / "trajectory.json").write_text(json.dumps({"steps": [          # OpenCode: Harbor's own record of the steps
+        {"tool_calls": [{"function_name": "Edit", "arguments": {"file_path": "a.c"}}]}]}))
     (trial / "artifacts").mkdir()
     (trial / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
     (trial / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
-    record = {"messages": a_record(units=1), "_instance_id": name, "_agent_type": "opencode", "_score": {}}
+    record = {**a_record_with("<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n</function>\n</tool_call>", name), "_agent_type": "opencode"}
     row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job)[0]
     assert row["final_patch_bytes"] == len("+int b;\n") and row["action"] == "use"
 
@@ -278,10 +281,54 @@ def test_a_record_whose_fix_cannot_be_traced_is_not_admitted_on_its_length_alone
         assert (row["action"], row["reason"], row["trial"]) == ("reject", "no_match", str(unrelated)), order
 
 
+def a_solved_trial(job: Path, name: str, calls: list[tuple[str, dict]], patch: str = "+int b;\n", task: str = "owner__repo-1") -> Path:
+    trial = job / f"{task[:30]}__{name}"
+    a_transcript(trial, calls)
+    (trial / "artifacts").mkdir()
+    (trial / "artifacts" / "predict_patch.diff").write_text(patch)
+    (trial / "result.json").write_text(json.dumps({"task_name": task, "verifier_result": {"rewards": {"reward": 1.0}}}))
+    return trial
+
+
+def a_record_with(calls: str, task: str = "owner__repo-1") -> dict:
+    record = {"messages": a_record(units=1), "_instance_id": task, "_agent_type": "claudecode", "_score": {}}
+    record["messages"][2]["content"] += calls
+    return record
+
+
+def test_whether_the_fix_was_taken_is_judged_by_what_the_trial_did_not_by_what_the_record_kept(tmp_path):
+    """A conversion can leave a call out. That the agent fetched the fix is in the trial's own calls."""
+    job, tasks = tmp_path / "jobs" / "j1", tmp_path / "tasks"
+    a_solved_trial(job, "abcdef1", [("Edit", {"file_path": "a.c", "old_string": "x", "new_string": "y"}),
+                                   ("WebFetch", {"url": "https://github.com/owner/repo/pull/1"})])         # the fetch the conversion dropped
+    record = a_record_with("<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n<parameter=new_string>y\n</parameter>"
+                           "\n<parameter=old_string>x\n</parameter>\n</function>\n</tool_call>")
+    row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job, tasks_dir=tasks)[0]
+    assert (row["action"], row["reason"], row["leak_signals"]) == ("reject", "leaked_solution", ["upstream"])
+    assert row["fidelity"]["verdict"] == "incomplete" and row["reference_missing"] is True     # the record kept the edit and lost the fetch; the pool has no reference for the task
+
+
+def test_nothing_decides_between_two_trials_that_match_a_record_equally_well(tmp_path):
+    job = tmp_path / "jobs" / "j1"
+    a_solved_trial(job, "abcdef1", [("Read", {"file_path": "a.c"})])
+    a_solved_trial(job, "ghijkl2", [("Read", {"file_path": "b.c"})])
+    row = view.admission_table(CharTokenizer(), [a_record_with("<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n</function>\n</tool_call>")],
+                               cutoff_len=10_000, job_dir=job)[0]
+    assert (row["action"], row["reason"]) == ("reject", "ambiguous_trial")
+
+
+def test_a_record_that_makes_no_tool_call_is_not_a_demonstration(tmp_path):
+    job = tmp_path / "jobs" / "j1"
+    a_solved_trial(job, "abcdef1", [])
+    row = view.admission_table(CharTokenizer(), [a_record_with("")], cutoff_len=10_000, job_dir=job)[0]
+    assert (row["action"], row["reason"]) == ("reject", "no_calls")
+
+
 def test_admitting_a_table_keeps_what_can_be_used_swaps_in_the_repair_and_drops_the_rest():
-    good = {"messages": a_record(units=1), "_instance_id": "owner__repo-1", "_score": {"composite_score": 0.9}, "_agent_type": "claudecode"}
-    long = {"messages": a_record(units=6, answer="EDIT", size=200), "_instance_id": "owner__repo-2", "_score": {"composite_score": 0.8}, "_agent_type": "claudecode"}
-    bad = {"messages": a_record(units=1), "_instance_id": "owner__repo-3", "_score": {"composite_score": 0.7}, "_agent_type": "opencode"}
+    edit = "<tool_call>\n<function=Edit>\n<parameter=file_path>a.c\n</parameter>\n</function>\n</tool_call>"
+    good = {"messages": an_edit_record(1, edit), "_instance_id": "owner__repo-1", "_score": {"composite_score": 0.9}, "_agent_type": "claudecode"}
+    long = {"messages": an_edit_record(6, edit, answer="EDIT", size=200), "_instance_id": "owner__repo-2", "_score": {"composite_score": 0.8}, "_agent_type": "claudecode"}
+    bad = {"messages": an_edit_record(1, edit), "_instance_id": "owner__repo-3", "_score": {"composite_score": 0.7}, "_agent_type": "opencode"}
     records = [good, long, bad]
     table = view.admission_table(CharTokenizer(), records, cutoff_len=900)
     table[2].update(action="reject", reason="noop_solve")
@@ -354,6 +401,12 @@ def test_each_tool_call_says_at_which_token_it_begins():
     call = "<tool_call>\n<function=Edit>\n<parameter=new_string>y</parameter>\n</function>\n</tool_call>"
     first = answer["start_token"] + len("<think>t</think>")              # after the thought
     assert [c["token"] for c in answer["calls"]] == [first, first + len(call)]
+
+
+def an_edit_record(units: int, edit: str, answer: str = "ANSWER", size: int = 20) -> dict:
+    messages = a_record(units=units, answer=answer, size=size)
+    messages[2]["content"] += edit
+    return messages
 
 
 def a_record_with_edits(pairs: int, edits_at: tuple[int, ...]) -> list[dict]:

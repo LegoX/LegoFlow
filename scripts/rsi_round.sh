@@ -201,6 +201,7 @@ case "$STAGE" in
             template="$(cfg "$sft_profile" "$trainer" runtime_info.input.training.template)"
             cutoff="$(cfg "$sft_profile" "$trainer" runtime_info.input.training.cutoff_len)"
             template="${template:-qwen3_5}" cutoff="${cutoff:-131072}"
+            tokenizer="$(cfg "$sft_profile" "$trainer" runtime_info.input.model.model_name_or_path)"   # the student's own
             for knob in mask_history train_on_prompt; do      # what the admission does not model, it must not judge
                 setting="$(cfg "$sft_profile" "$trainer" "runtime_info.input.training.$knob")"
                 [[ "$setting" != true && "$setting" != True ]] || die "the Trainer profile sets training.$knob; the record admission models it only switched off"
@@ -210,7 +211,8 @@ case "$STAGE" in
         fi
         task_args=()
         [[ -d "${RSI_TASKS_DIR:-$curator/artifacts/merged_swe_tasks}" ]] && task_args=(--tasks-dir "${RSI_TASKS_DIR:-$curator/artifacts/merged_swe_tasks}")
-        run "$tracer" "" python3 scripts/admit_sft_records.py --jobs "$jobs" --mode "$admission" --cutoff-len "$cutoff" --template "$template" ${task_args[@]+"${task_args[@]}"}
+        run "$tracer" "" python3 scripts/admit_sft_records.py --jobs "$jobs" --mode "$admission" --cutoff-len "$cutoff" --template "$template" \
+            ${tokenizer:+--tokenizer "$tokenizer"} ${task_args[@]+"${task_args[@]}"}
         [[ "$admission" != apply ]] || admitted=(--admitted)
     fi
     run "$tracer" "" python3 scripts/merge_sft_data.py --jobs "$jobs" --per-task-cap "${RSI_SFT_PER_TASK_CAP:-2}" ${admitted[@]+"${admitted[@]}"} --out-dir "$merged"

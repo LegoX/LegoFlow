@@ -116,15 +116,28 @@ def test_the_tail_of_a_record_is_what_the_admission_let_through(tmp_path):
     record = {"_instance_id": "owner__repo-1", "_agent_type": "claudecode", "messages": a_record(units=6, answer="EDIT", size=200)}
     messages = record["messages"]
     tokenizer = CharTokenizer()
-    admitted = {"_instance_id": "owner__repo-1", "_agent_type": "claudecode", "messages": messages[:6] + [{"role": "assistant", "content": "kept"}]}
+    admitted = {"_instance_id": "owner__repo-1", "_agent_type": "claudecode", "messages": messages[:6] + [{"role": "assistant", "content": "kept"}],
+                "_admission": {"repair": "tail_window", "parent_sha256": proxy.digest(json.dumps(messages, sort_keys=True))}}
     (tmp_path / "lf.json").write_text(json.dumps([record]))
     (tmp_path / "lf.admitted.json").write_text(json.dumps([admitted]))
     assert proxy.admitted_records(tmp_path / "lf.json") == {("owner__repo-1", "claudecode"): admitted}
     got = proxy.representations(record, admitted, tokenizer, cutoff_len=900)
     assert got["tail"] == proxy.action_sequence(admitted["messages"]) and got["head"] == proxy.action_sequence(VIEW.kept_messages(tokenizer, messages, 900))
     assert got["full"] == proxy.action_sequence(messages)
-    alone = proxy.representations(record, None, tokenizer, cutoff_len=900)
-    assert alone["tail"] == proxy.action_sequence(VIEW.tail_window(tokenizer, messages, 900)[0])       # no admitted file: the window, built here
+    # a sidecar is used only when it derives from the record beside it: a repaired one carries its parent's hash
+    other = {**record, "messages": [dict(message) for message in messages]}
+    other["messages"][2]["content"] += " but another record was converted"
+    (tmp_path / "lf.json").write_text(json.dumps([other]))
+    assert proxy.admitted_records(tmp_path / "lf.json") == {}
+    (tmp_path / "lf.json").write_text(json.dumps([record]))
+    (tmp_path / "lf.admitted.json").write_text(json.dumps([{**admitted, "_admission": {}, "messages": messages[:6] + [{"role": "assistant", "content": "another record"}]}]))
+    assert proxy.admitted_records(tmp_path / "lf.json") == {}                              # said to be used as it is, and is not the same record
+    (tmp_path / "lf.admitted.json").write_text(json.dumps([{**record, "_instance_id": "owner__repo-1"}]))
+    assert list(proxy.admitted_records(tmp_path / "lf.json")) == [("owner__repo-1", "claudecode")]    # used as it is: the same messages
+    again = {**admitted, "_admission": {"repair": "tail_window", "reconverted": True, "parent_sha256": "0" * 12,
+                                        "original_sha256": proxy.digest(json.dumps(messages, sort_keys=True))}}
+    (tmp_path / "lf.admitted.json").write_text(json.dumps([again]))
+    assert list(proxy.admitted_records(tmp_path / "lf.json")) == [("owner__repo-1", "claudecode")]    # converted again from this record, then repaired
     assert proxy.admitted_records(tmp_path / "elsewhere" / "lf.json") == {}                  # no admission ran for that file
 
 

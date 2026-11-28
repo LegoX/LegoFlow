@@ -15,9 +15,9 @@ Each repository is left out once, whatever its number of records, every mix is j
 whole trajectory of the held-out repository, and each is also scored
 with a control that ignores order (how often each kind of action occurs in the mix): an advantage
 of action order has to show beyond that. The `tail` mix is the record the admission let through
-(lf.admitted.json beside an LF file, with the admission's own verdicts from admission.json); where
-no admission has run it is the tail window built here, and the records a table built here rejects
-are left out.
+(lf.admitted.json beside an LF file, with the admission's own verdicts from admission.json), and
+only when that file derives from the record beside it. Where no admission has run there is no tail
+mix to score; such records, and the ones a table built here rejects, are counted and left out.
 
     python3 scripts/action_transfer_proxy.py --lf <lf.json> [<lf.json> ...] --cutoff-len 131072
 """
@@ -68,6 +68,11 @@ def is_preamble(text: str) -> bool:
 
 def repository_of(task: str) -> str:
     return task.rsplit("-", 1)[0]
+
+
+def digest(text: str) -> str:
+    """The admission's own hash of a record's messages (scripts/lf_supervised_view.py)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 INSPECT_TOOLS = {"read", "view", "open", "cat", "notebookread", "list", "ls"}
 SEARCH_TOOLS = {"grep", "glob", "find", "search", "websearch", "webfetch", "listcodeusages", "listcodenodes"}
 
@@ -180,13 +185,33 @@ def leave_one_repository_out(rows: list[dict], mixes: tuple[str, ...] = ("full",
 
 
 def admitted_records(path: Path) -> dict[tuple[str, str], dict]:
-    """The records the admission let through for an LF file (lf.admitted.json beside it), by task and scaffold."""
+    """The records the admission let through for an LF file (lf.admitted.json beside it), by task and scaffold.
+
+    Each is checked against the record it was made from: one repaired by the tail window carries the hash of
+    its parent's messages (for one converted again, the hash of the record that was converted again), one
+    used as it is has the same messages. A sidecar that matches neither is not used.
+    """
     sidecar = path.parent / "lf.admitted.json"            # what admit_sft_records.py writes beside a job's lf.json
     try:
-        records = json.loads(sidecar.read_text()) if sidecar.is_file() else []
-    except (OSError, ValueError):
+        originals = {(str(record.get("_instance_id")), str(record.get("_agent_type"))): record for record in json.loads(path.read_text())}
+        admitted = json.loads(sidecar.read_text()) if sidecar.is_file() else []
+    except (OSError, ValueError, AttributeError):
         return {}
-    return {(str(record.get("_instance_id")), str(record.get("_agent_type"))): record for record in records if isinstance(record, dict)}
+    matched = {}
+    for record in admitted:
+        if not isinstance(record, dict):
+            continue
+        key = (str(record.get("_instance_id")), str(record.get("_agent_type")))
+        original, repair = originals.get(key), record.get("_admission") or {}
+        if original is None:
+            continue
+        parent = digest(json.dumps(original.get("messages"), sort_keys=True))
+        if repair and repair.get("parent_sha256") != parent and not (repair.get("reconverted") and repair.get("original_sha256") == parent):
+            continue                                    # repaired from this record, or converted again from this record and then repaired
+        if not repair and record.get("messages") != original.get("messages"):
+            continue
+        matched[key] = record
+    return matched
 
 
 def admission_rows(path: Path) -> dict[tuple[str, str], dict]:
@@ -200,10 +225,10 @@ def admission_rows(path: Path) -> dict[tuple[str, str], dict]:
 
 
 def representations(record: dict, admitted: dict | None, tokenizer, cutoff_len: int) -> dict:
-    """full: the record as it is; head: what the Trainer keeps of it; tail: what the admission lets through."""
+    """full: the record as it is; head: what the Trainer keeps of it; tail: the record the admission let through."""
     messages = record.get("messages") or []
-    tail = (admitted or {}).get("messages") or VIEW.tail_window(tokenizer, messages, cutoff_len)[0]
-    return {"full": action_sequence(messages), "head": action_sequence(VIEW.kept_messages(tokenizer, messages, cutoff_len)), "tail": action_sequence(tail)}
+    return {"full": action_sequence(messages), "head": action_sequence(VIEW.kept_messages(tokenizer, messages, cutoff_len)),
+            "tail": action_sequence(admitted["messages"])}
 
 
 def main() -> int:
@@ -215,7 +240,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     tokenizer = VIEW.load_tokenizer(args.tokenizer)
-    rows, rejected, inputs = [], 0, []
+    rows, rejected, unadmitted, inputs = [], 0, 0, []
     for path in args.lf:
         records = json.loads(path.read_text())
         inputs.append({"lf": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()[:16]})
@@ -237,10 +262,14 @@ def main() -> int:
             if verdict["action"] == "reject" or not VIEW.split_sharegpt(messages):
                 continue
             task, scaffold = key(record)
+            if (task, scaffold) not in admitted:         # no record the admission let through that derives from this one
+                unadmitted += 1
+                continue
             rows.append({"repo": repository_of(task), "task": task, "scaffold": (record.get("_score") or {}).get("scaffold"),
-                         **representations(record, admitted.get((task, scaffold)), tokenizer, args.cutoff_len)})
-    out = {"records": len(rows), "rejected": rejected, "cutoff_len": args.cutoff_len, "inputs": inputs, **leave_one_repository_out(rows)}
-    print(json.dumps({key: out[key] for key in ("records", "rejected", "mean", "tail_mix_better_repositories")}, indent=1))
+                         **representations(record, admitted[(task, scaffold)], tokenizer, args.cutoff_len)})
+    out = {"records": len(rows), "rejected": rejected, "without_admitted_record": unadmitted, "cutoff_len": args.cutoff_len, "inputs": inputs,
+           **leave_one_repository_out(rows)}
+    print(json.dumps({key: out[key] for key in ("records", "rejected", "without_admitted_record", "mean", "tail_mix_better_repositories")}, indent=1))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(out, indent=1) + "\n")
