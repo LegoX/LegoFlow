@@ -383,10 +383,13 @@ the repair is validated:
    reward 0, as in Step 3).
 3. `apply --stage <copies> --pool <pool> [--pool <merged pool>] --oracle-jobs
    <dir> --nop-jobs <dir> --ledger <file>` copies a staged Dockerfile into each
-   pool only for a task that got both rewards and whose pool still holds the
-   bytes that were staged. Everything else is refused with its reason, and the
-   ledger records both. Pass each platform's job directories to a run of its
-   own: an image that builds under `linux/amd64` only is validated there.
+   pool only for a task that got both rewards, whose staged copy still holds the
+   bytes that were validated and whose pool still holds the bytes that were
+   staged. Everything else is refused with its reason, and the ledger records
+   both. `--dry-run` shows the decisions and writes nothing. Pass each
+   platform's job directories to a run of its own: an image that builds under
+   `linux/amd64` only is validated there. A job directory may hold several runs
+   of one agent, which is what a stopped and resumed pass leaves.
 
 A task whose repaired image fails either check stays as it was. The Tracer's
 record admission still refuses a pass that took the fix from it. What an image

@@ -105,9 +105,12 @@ def stage(pool: Path, out: Path, tasks: Iterable[str] | None = None, *, recipe: 
         The report's entries, one per task looked at.
 
     Raises:
-        FileExistsError: when `out` already holds a copy of one of the tasks; nothing is written then.
+        FileExistsError: when `out` already holds a copy of one of the tasks or an earlier report; nothing is
+            written then.
     """
     names = list(tasks) if tasks is not None else sorted(path.name for path in pool.iterdir() if path.is_dir())
+    if (out / "repairs.json").exists():
+        raise FileExistsError(f"{out / 'repairs.json'} already exists: it describes the copies beside it, so another set goes to another --out")
     taken = [name for name in names if (out / name).exists()]
     if taken:
         raise FileExistsError(f"{out / taken[0]} already exists: give an empty --out, or move the earlier copies away")
@@ -116,6 +119,10 @@ def stage(pool: Path, out: Path, tasks: Iterable[str] | None = None, *, recipe: 
         dockerfile = pool / name / "environment" / "Dockerfile"
         if not dockerfile.is_file():
             entries.append({"task": name, "repaired": False, "reason": "not in the pool"})
+            continue
+        if not dockerfile.resolve().is_relative_to((pool / name).resolve()):
+            # the copy keeps its links: the repair would be written through this one, into whatever it points at
+            entries.append({"task": name, "repaired": False, "reason": "Dockerfile is reached through a symbolic link"})
             continue
         raw = dockerfile.read_bytes()
         before = raw.decode("utf-8", errors="replace")
@@ -138,22 +145,29 @@ def stage(pool: Path, out: Path, tasks: Iterable[str] | None = None, *, recipe: 
 
 
 def trial(jobs: Path, task: str) -> dict:
-    """What Harbor's trials under `jobs` say about one task: its reward, and why that cannot be trusted when it cannot."""
+    """What Harbor's trials under `jobs` say about one task: its reward, and why that cannot be trusted when it cannot.
+
+    Every `result.json` below `jobs` is read, so a directory may hold several runs of one agent: Harbor refuses
+    to reuse a job directory with another configuration, and a pass that was stopped and resumed has more than one.
+    """
     rewards = []
-    for path in sorted(jobs.glob("*/result.json")):
+    for path in sorted(jobs.rglob("result.json")):
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue                                   # a result that could not be read establishes nothing
-        if isinstance(row, dict) and row.get("task_name") == task:
-            rewards.append((row.get("exception_info"), (row.get("verifier_result") or {}).get("rewards", {}).get("reward")))
+        if not isinstance(row, dict) or row.get("task_name") != task:
+            continue
+        verifier = row.get("verifier_result")
+        verifier = verifier if isinstance(verifier, dict) else {}
+        verifier = verifier.get("rewards")
+        reward = verifier.get("reward") if isinstance(verifier, dict) else None
+        rewards.append((row.get("exception_info"), None if isinstance(reward, bool) or not isinstance(reward, (int, float)) else reward))
     if not rewards:
         return {"reward": None, "problem": ""}
     if len(rewards) > 1:
         return {"reward": None, "problem": "duplicate trial results"}
     exception, reward = rewards[0]
-    if isinstance(reward, bool) or not isinstance(reward, (int, float)):
-        reward = None
     return {"reward": reward, "problem": "Harbor trial exception" if exception else ""}
 
 
@@ -166,7 +180,8 @@ def verdict(result: dict, agent: str, expected: float) -> str:
     return "" if result["reward"] == expected else f"{agent} reward {result['reward']}"
 
 
-def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path, ledger: Path | None = None) -> dict[str, dict]:
+def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path, ledger: Path | None = None, *,
+          dry_run: bool = False) -> dict[str, dict]:
     """Copy each staged Dockerfile into every pool where the task's repaired image passed both checks.
 
     Args:
@@ -176,44 +191,73 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
         oracle_jobs: Harbor's job directory of the Oracle trials of the staged copies.
         nop_jobs: the same for the NOP trials.
         ledger: a JSON list that this run's decisions are appended to.
+        dry_run: decide and return without writing anything, the ledger included; a task that would be
+            changed is then `to apply`.
 
     Returns:
-        Task id -> decision (`applied`, `already applied` or `refused`), the reason of a refusal, and the rewards.
+        Task id -> decision (`applied`, `already applied` or `refused`; `to apply` under `dry_run`), the
+        reason of a refusal, and the rewards.
+
+    Raises:
+        ValueError: when no pool is given.
+        OSError: when a pool cannot be written; the ledger then records what was written and what was not.
     """
+    if not pools:
+        raise ValueError("no pool given: a repair would be recorded that nobody holds")
     entries = [entry for entry in json.loads((stage_dir / "repairs.json").read_text(encoding="utf-8"))["entries"] if entry.get("repaired")]
     decided: dict[str, dict] = {}
-    for entry in entries:
-        oracle, nop = trial(oracle_jobs, entry["task"]), trial(nop_jobs, entry["task"])
-        reason = verdict(oracle, "Oracle", 1.0) or verdict(nop, "NOP", 0.0)
+    for entry in entries:                              # everything is read and decided before anything is written
+        task = entry["task"]
+        oracle, nop = trial(oracle_jobs, task), trial(nop_jobs, task)
+        staged = stage_dir / task / "environment" / "Dockerfile"
+        staged_now = hashlib.sha256(staged.read_bytes()).hexdigest() if staged.is_file() else None
+        if staged_now != entry["sha256_after"]:        # the trials ran on other bytes than these
+            reason = "staged copy differs from what was validated"
+        else:
+            reason = verdict(oracle, "Oracle", 1.0) or verdict(nop, "NOP", 0.0)
         states = {}
         for pool in pools:
-            current = pool / entry["task"] / "environment" / "Dockerfile"
+            current = pool / task / "environment" / "Dockerfile"
             now = hashlib.sha256(current.read_bytes()).hexdigest() if current.is_file() else None
             if now == entry["sha256_after"]:
                 states[str(pool)] = "already applied"
+            elif now is None:
+                states[str(pool)] = "not in the pool"
             elif now != entry["sha256_before"]:
-                states[str(pool)] = "not in the pool" if now is None else "pool differs from what was staged"
-            elif not reason:
-                shutil.copyfile(stage_dir / entry["task"] / "environment" / "Dockerfile", current)
-                states[str(pool)] = "applied"
+                states[str(pool)] = "pool differs from what was staged"
             else:
-                states[str(pool)] = "left alone"
-        changed = [state for state in states.values() if state in ("applied", "already applied")]
-        if not reason and len(changed) == len(states):
-            decision = "applied" if not states or "applied" in changed else "already applied"
-        else:
-            decision = "refused"
-            reason = reason or next(state for state in states.values() if state not in ("applied", "already applied", "left alone"))
-        decided[entry["task"]] = {"decision": decision, "reason": reason, "oracle_reward": oracle["reward"], "nop_reward": nop["reward"],
-                                  "layout": entry["layout"], "layout_after": entry["layout_after"], "added": entry["added"],
-                                  "sha256_before": entry["sha256_before"], "sha256_after": entry["sha256_after"], "pools": states}
-    if ledger is not None:
-        runs = json.loads(ledger.read_text(encoding="utf-8")) if ledger.is_file() else []
-        runs.append({"schema": SCHEMA, "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "stage": str(stage_dir.resolve()),
-                     "oracle_jobs": str(oracle_jobs.resolve()), "nop_jobs": str(nop_jobs.resolve()),
-                     "entries": [{"task": task, **row} for task, row in decided.items()]})
-        ledger.parent.mkdir(parents=True, exist_ok=True)
-        ledger.write_text(json.dumps(runs, indent=2) + "\n", encoding="utf-8")
+                states[str(pool)] = "left alone" if reason else "to apply"
+        refused = [state for state in states.values() if state in ("not in the pool", "pool differs from what was staged")]
+        reason = reason or (refused[0] if refused else "")
+        decided[task] = {"decision": "refused" if reason else "to apply", "reason": reason, "oracle_reward": oracle["reward"], "nop_reward": nop["reward"],
+                         "layout": entry["layout"], "layout_after": entry["layout_after"], "added": entry["added"],
+                         "sha256_before": entry["sha256_before"], "sha256_after": entry["sha256_after"], "pools": states}
+    if dry_run:
+        return decided
+    try:
+        for task, row in decided.items():
+            if row["decision"] == "refused":
+                continue
+            for pool, state in list(row["pools"].items()):
+                if state != "to apply":
+                    continue
+                try:
+                    shutil.copyfile(stage_dir / task / "environment" / "Dockerfile", Path(pool) / task / "environment" / "Dockerfile")
+                except OSError as error:
+                    row["pools"][pool] = "could not be written"
+                    row["decision"], row["reason"] = "refused", "could not be written"
+                    raise error
+                row["pools"][pool] = "applied"
+            if row["decision"] != "refused":
+                row["decision"] = "applied" if "applied" in row["pools"].values() else "already applied"
+    finally:
+        if ledger is not None:
+            runs = json.loads(ledger.read_text(encoding="utf-8")) if ledger.is_file() else []
+            runs.append({"schema": SCHEMA, "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "stage": str(stage_dir.resolve()),
+                         "oracle_jobs": str(oracle_jobs.resolve()), "nop_jobs": str(nop_jobs.resolve()),
+                         "entries": [{"task": task, **row} for task, row in decided.items()]})
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            ledger.write_text(json.dumps(runs, indent=2) + "\n", encoding="utf-8")
     return decided
 
 
@@ -232,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     applier.add_argument("--oracle-jobs", type=Path, required=True)
     applier.add_argument("--nop-jobs", type=Path, required=True)
     applier.add_argument("--ledger", type=Path, help="a JSON list this run's decisions are appended to")
+    applier.add_argument("--dry-run", action="store_true", help="show the decisions without writing anything")
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
@@ -242,13 +287,13 @@ def main(argv: list[str] | None = None) -> int:
                 if not entry["repaired"] and entry["reason"] not in [f"layout {layout}" for layout in SETTLED + ("other",)]:
                     print(f"  {entry['task']}: {entry['reason']}")
         else:
-            decided = apply(args.stage, args.pool, args.oracle_jobs, args.nop_jobs, args.ledger)
+            decided = apply(args.stage, args.pool, args.oracle_jobs, args.nop_jobs, args.ledger, dry_run=args.dry_run)
             for task, row in decided.items():
                 print(f"  {task}: {row['decision']}" + (f" ({row['reason']})" if row["reason"] else ""))
             print(f"{sum(1 for row in decided.values() if row['decision'] == 'applied')} applied, "
                   f"{sum(1 for row in decided.values() if row['decision'] == 'already applied')} already applied, "
                   f"{sum(1 for row in decided.values() if row['decision'] == 'refused')} refused")
-    except (FileNotFoundError, FileExistsError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
     return 0
