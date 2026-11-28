@@ -13,7 +13,8 @@ outside the repository that hold two or more of its lines. The listing is writte
 
 Harbor makes its own repository in the task's directory when a trial starts (the baseline it measures a
 trial's patch against), so a `.git` there is expected: what tells it from the clone's is what it holds, one
-commit by Harbor and no remote. Harbor hands an agent brought in by its import path neither the task directory
+commit by Harbor and no remote. A repository that `repair_leaky_images.py --recipe re-init` made again holds
+as little: one commit, by legoflow, and no remote. Either counts here as the baseline. Harbor hands an agent brought in by its import path neither the task directory
 nor the trial's paths; the task directory is read from the trial's own `config.json`, which lies beside the
 logs directory Harbor gives.
 
@@ -123,8 +124,9 @@ def read_listing(text: str) -> dict:
                 while text.endswith("|"):                   # no remote leaves the line on its separator
                     text = text.rstrip("|").rstrip()
                 store, commits, head, remotes = (text.split(" | ") + [""] * 4)[:4]
+                made_anew = head.startswith("harbor:") or head == "legoflow: baseline"    # Harbor's own, or the repair's
                 found["stores"].append({"store": store, "commits": commits, "head": head, "remotes": remotes.split(),
-                                        "baseline": commits == "1" and head.startswith("harbor:") and not remotes.split()})
+                                        "baseline": commits == "1" and made_anew and not remotes.split()})
             elif section == "outside":
                 path, _, count = line.rpartition(" | ")
                 found["outside"].append({"path": path, "lines": int(count) if count.isdigit() else 0})

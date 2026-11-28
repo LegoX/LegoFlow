@@ -93,4 +93,10 @@ tests/y.c
     assert agent.git_findings(found) == {"other_stores": ["/opt/vendor/.git"], "remnants": ["/tmp/bug.patch"]}
     empty = agent.read_listing("== 10 line(s) of the reference change looked for, in 2 touched and 0 added file(s)\n== end\n== exit 0\n")
     assert agent.git_findings(empty) == {} and empty["stores"] == []
+    # a repository the Curator's repair made again holds one commit by legoflow and no remote: as little to read as Harbor's own
+    made = agent.read_listing("== git stores: store | commits | HEAD (author: subject) | remotes\n/app/src/.git | 1 | legoflow: baseline | \n== end\n== exit 0\n")
+    assert made["stores"][0]["baseline"] is True and agent.git_findings(made) == {}
+    clone = agent.read_listing("== git stores: store | commits | HEAD | remotes\n/app/src/.git | 1 | legoflow: baseline | https://github.com/o/r.git\n"
+                               "/app/src/.git | 1 | Someone: the fixed commit | \n== end\n== exit 0\n")
+    assert [store["baseline"] for store in clone["stores"]] == [False, False]      # a remote, or another commit, is history
     assert agent.read_listing("== git stores: store | commits | HEAD (author: subject) | remotes\n/app/src/.git |  |  | \n== end\n")["stores"][0]["baseline"] is False

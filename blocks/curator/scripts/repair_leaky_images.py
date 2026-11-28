@@ -52,8 +52,12 @@ SETTLED = ("harbor-base", "re-init")
 RECIPES = ("delete", "re-init")
 REMOVES = {
     "delete": "RUN rm -rf {repository}/.git\n",
-    "re-init": "RUN cd {repository} && rm -rf .git && git init -q && git add -A && git -c user.name=legoflow "
-               "-c user.email=legoflow@localhost commit -q -m baseline\n",
+    # the repository made again belongs to whoever owns its directory, as the clone did: it is made while the
+    # directory is root's, because git refuses a repository in a directory owned by another user, and both are
+    # then given back (pgbackrest-1735's harness lists the tree with `git ls-files`, as `testuser`)
+    "re-init": "RUN cd {repository} && owner=$(stat -c %u:%g .) && chown 0:0 . && rm -rf .git && git init -q && git add -A "
+               "&& git -c user.name=legoflow -c user.email=legoflow@localhost commit -q -m baseline && chown \"$owner\" . "
+               "&& chown -R \"$owner\" .git\n",
 }
 SCHEMA = "legoflow.image_repairs.v1"
 
@@ -175,7 +179,8 @@ trial, trial_checksum, verdict, harbor_checksum, inventory = (getattr(trials(), 
 
 
 def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path, ledger: Path | None = None, *,
-          dry_run: bool = False, harbor: Path | None = None, inventory_jobs: Path | None = None) -> dict[str, dict]:
+          dry_run: bool = False, harbor: Path | None = None, inventory_jobs: Path | None = None,
+          tasks: Iterable[str] | None = None) -> dict[str, dict]:
     """Copy each staged Dockerfile into every pool where the task's repaired image passed both checks.
 
     Args:
@@ -194,6 +199,8 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
             this file), which lists what an image holds. Given it, a task is changed only when a listing of
             the repaired image finished and found no git store but Harbor's own and no patch remnant. What
             else a listing found is recorded under `inventory`. It needs `harbor`.
+        tasks: the tasks to look at; every task of the report when None. A pool holds one language beside the
+            merged pool, so one run names the tasks of one language and the ledger says nothing of the others.
 
     Returns:
         Task id -> decision (`applied`, `already applied` or `refused`; `to apply` under `dry_run`), the
@@ -208,7 +215,9 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
         raise ValueError("no pool given: a repair would be recorded that nobody holds")
     if inventory_jobs is not None and harbor is None:
         raise ValueError("a listing is bound to the staged task by Harbor's checksum: give --harbor with --inventory-jobs")
-    entries = [entry for entry in json.loads((stage_dir / "repairs.json").read_text(encoding="utf-8"))["entries"] if entry.get("repaired")]
+    wanted = None if tasks is None else set(tasks)
+    entries = [entry for entry in json.loads((stage_dir / "repairs.json").read_text(encoding="utf-8"))["entries"]
+               if entry.get("repaired") and (wanted is None or entry["task"] in wanted)]
     named = [entry["task"] for entry in entries]
     if len(set(named)) != len(named):
         raise ValueError(f"repairs.json names task {next(task for task in named if named.count(task) > 1)} twice")
@@ -307,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     applier.add_argument("--nop-jobs", type=Path, required=True)
     applier.add_argument("--ledger", type=Path, help="a JSON list this run's decisions are appended to")
     applier.add_argument("--dry-run", action="store_true", help="show the decisions without writing anything")
+    applier.add_argument("--task", action="append", help="look at this task only (repeatable); default: every task of the report")
     applier.add_argument("--harbor", type=Path, help="Harbor's executable: with it, every trial must have recorded, as the task's checksum, "
                                                     "Harbor's checksum of the staged task that is about to be applied")
     applier.add_argument("--inventory-jobs", type=Path, help="the job directory of the inventory agent's trials: with it, a task is changed only "
@@ -322,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {entry['task']}: {entry['reason']}")
         else:
             decided = apply(args.stage, args.pool, args.oracle_jobs, args.nop_jobs, args.ledger, dry_run=args.dry_run,
-                            harbor=args.harbor, inventory_jobs=args.inventory_jobs)
+                            harbor=args.harbor, inventory_jobs=args.inventory_jobs, tasks=args.task)
             for task, row in decided.items():
                 print(f"  {task}: {row['decision']}" + (f" ({row['reason']})" if row["reason"] else ""))
             print(f"{sum(1 for row in decided.values() if row['decision'] == 'applied')} applied, "

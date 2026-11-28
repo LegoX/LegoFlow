@@ -175,10 +175,16 @@ def test_a_reverse_patch_left_in_the_image_is_removed():
 
 
 def test_a_repository_that_the_tests_may_need_can_be_made_again():
+    """`pgbackrest__pgbackrest-1735` hands its directory to `testuser`, and its harness, run as that user, lists the tree with
+    `git ls-files`. A repository made by root in that directory is one that user may not use: git refuses it as "dubious
+    ownership". So the directory is root's while the repository is made, and both are given back to their owner."""
     after, layout = repair.repaired(KEEPS_HISTORY, "o__r-1", recipe="re-init")
     assert layout == "re-init"
-    assert after == KEEPS_HISTORY + 'RUN cd /app/src && rm -rf .git && git init -q && git add -A && git -c user.name=legoflow ' \
-        '-c user.email=legoflow@localhost commit -q -m baseline\n'
+    made = 'RUN cd /app/src && owner=$(stat -c %u:%g .) && chown 0:0 . && rm -rf .git && git init -q && git add -A ' \
+           '&& git -c user.name=legoflow -c user.email=legoflow@localhost commit -q -m baseline && chown "$owner" . && ' \
+           'chown -R "$owner" .git\n'
+    assert after == KEEPS_HISTORY + made
+    assert repair.provenance().image_layout(after, task="o__r-1") == "re-init"   # the reading the import and the bands rely on
 
 
 def test_an_image_that_keeps_nothing_or_that_the_repair_cannot_settle_is_left_alone():
@@ -349,6 +355,23 @@ def test_apply_can_show_what_it_would_do_without_writing(tmp_path: Path):
     assert all((pool / task_id / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY for task_id in ("o__r-1", "o__r-2"))
     assert not (tmp_path / "ledger.json").exists()
 
+
+def test_apply_can_be_told_which_tasks_to_look_at(tmp_path: Path):
+    """The Curator holds a pool per language beside the merged one, so one run names the tasks of one language. The ledger then says nothing of the others."""
+    pool, stage, jobs, ledger = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs", tmp_path / "ledger.json"
+    for task_id in ("o__r-1", "o__r-2"):
+        write_task(pool, task_id, KEEPS_HISTORY)
+        write_trial(jobs / "oracle", task_id, 1.0)
+        write_trial(jobs / "nop", task_id, 0.0)
+    repair.stage(pool, stage)
+    shown = repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, dry_run=True, tasks=["o__r-1"])
+    assert list(shown) == ["o__r-1"] and shown["o__r-1"]["decision"] == "to apply"
+    done = subprocess.run([sys.executable, str(SCRIPT), "apply", "--stage", str(stage), "--pool", str(pool), "--oracle-jobs", str(jobs / "oracle"),
+                           "--nop-jobs", str(jobs / "nop"), "--ledger", str(ledger), "--task", "o__r-2"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert [entry["task"] for entry in json.loads(ledger.read_text())[0]["entries"]] == ["o__r-2"]
+    assert (pool / "o__r-1" / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY and \
+        (pool / "o__r-2" / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY + "RUN rm -rf /app/src/.git\n"
 
 def test_the_ledger_is_written_even_when_a_pool_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pool, stage, jobs, ledger = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs", tmp_path / "ledger.json"

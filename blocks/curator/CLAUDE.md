@@ -378,7 +378,9 @@ the repair is validated:
    task, with `RUN rm -rf <repository>/.git` appended after the last step, the
    line most images already have, and any leftover copy of `bug.patch` removed.
    `--recipe re-init` commits the buggy tree instead, for a task whose tests
-   need a repository. The report `repairs.json` lists every task looked at.
+   need a repository, and gives the new repository to whoever owns its
+   directory, as the clone was. The report `repairs.json` lists every task
+   looked at.
 2. Validate the copies with Harbor's `oracle` and `nop` agents (reward 1 and
    reward 0, as in Step 3). Those two rewards show that the task is still
    valid, not that the fix can no longer be read.
