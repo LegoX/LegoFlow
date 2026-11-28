@@ -233,11 +233,13 @@ class Environment:                                     # what the agent needs of
 
 def a_task_with_a_large_reference_change(tmp_path: Path) -> tuple[Path, Path, str]:
     """A trial directory as Harbor lays it out (the logs, and the config naming the task) for a task whose reference
-    change adds 1,500 distinct lines: more than one command can carry. Returns the trial, the task and the patch."""
-    lines = [f"assertThat(response.field{index}(requestBuilder)).isEqualTo(expectedValue{index})" for index in range(1500)]
-    patch = ("diff --git a/src/X.java b/src/X.java\nnew file mode 100644\n--- /dev/null\n+++ b/src/X.java\n@@ -0,0 +1,1500 @@\n"
+    change adds 3,500 distinct lines: four pieces, as many as the real task's. Returns the trial, the task and the
+    patch."""
+    lines = [f"assertThat(response.field{index}(requestBuilder)).isEqualTo(expectedValue{index})" for index in range(3500)]
+    patch = ("diff --git a/src/X.java b/src/X.java\nnew file mode 100644\n--- /dev/null\n+++ b/src/X.java\n@@ -0,0 +1,3500 @@\n"
              + "".join(f"+{line}\n" for line in lines))
-    assert len(base64.b64encode(chr(10).join(agent.reference_lines(patch)).encode())) > 131072     # one command could not carry it
+    encoded = len(base64.b64encode(chr(10).join(agent.reference_lines(patch)).encode()))
+    assert 131072 < encoded and encoded > 3 * agent.PIECE           # one command could not carry it, and its second piece is not its last
     task, trial = tmp_path / "task", tmp_path / "trial"
     for directory in ("solution", "environment"):
         (task / directory).mkdir(parents=True)
@@ -285,7 +287,7 @@ def test_a_file_that_did_not_arrive_whole_stops_before_the_listing(tmp_path: Pat
     """A list of lines cut short would make the listing say too little, and a repaired image pass for want of
     looking. When a piece is not accepted, the trial records that exit and nothing is listed."""
     trial, _, _ = a_task_with_a_large_reference_change(tmp_path)
-    environment = Environment(refused=2)                                     # the second piece of the first file
+    environment = Environment(refused=2)                                     # a middle piece of the first file, not its last
     text = list_with(environment, trial)
 
     assert not any(command.startswith("sh -c ") for command, _ in environment.commands)
