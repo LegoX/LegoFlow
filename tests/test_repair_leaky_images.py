@@ -43,15 +43,92 @@ def write_task(pool: Path, task_id: str, dockerfile: str) -> None:
 
 
 def write_trial(jobs: Path, task_id: str, reward: float | bool | str | None, *, exception: bool = False, trial_id: str = "a1b2c3",
-                verifier: dict | list | None = None) -> None:
-    """One finished Harbor trial, as `harbor run --jobs-dir` leaves it."""
+                verifier: dict | list | None = None, agent: str | None = None, checksum: str = "c0ffee",
+                exit_code: str | None = None) -> None:
+    """One finished Harbor trial, as `harbor run --jobs-dir` leaves it. The agent is the job directory's name unless given."""
     trial = jobs / f"{task_id}__{trial_id}"
     trial.mkdir(parents=True)
-    row: dict = {"task_name": task_id, "verifier_result": verifier if verifier is not None else
+    row: dict = {"task_name": task_id, "agent_info": {"name": agent or jobs.name}, "task_checksum": checksum,
+                 "verifier_result": verifier if verifier is not None else
                  ({"rewards": {}} if reward is None else {"rewards": {"reward": reward}})}
     if exception:
         row["exception_info"] = {"exception_type": "BuildError"}
     (trial / "result.json").write_text(json.dumps(row), encoding="utf-8")
+    if exit_code is not None:
+        (trial / "agent").mkdir()
+        (trial / "agent" / "exit-code.txt").write_text(exit_code, encoding="utf-8")
+
+
+@pytest.fixture
+def harbor_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A stand-in for the Python beside Harbor. Its `Task.checksum` hashes a task directory's files by name and content."""
+    package = tmp_path / "site" / "harbor" / "models" / "task"
+    for directory in (package, *list(package.parents)[:3]):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "__init__.py").write_text("", encoding="utf-8")
+    (package / "task.py").write_text(
+        "import hashlib, os\n"
+        "class Task:\n"
+        "    def __init__(self, task_dir):\n        self.dir = task_dir\n"
+        "    @property\n"
+        "    def checksum(self):\n"
+        "        digest = hashlib.sha256()\n"
+        "        for root, _, files in os.walk(self.dir):\n"
+        "            for name in sorted(files):\n"
+        "                path = os.path.join(root, name)\n"
+        "                digest.update(os.path.relpath(path, self.dir).encode() + b'\\0' + open(path, 'rb').read())\n"
+        "        return digest.hexdigest()\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "site"))
+    env = tmp_path / "harbor-uv" / "bin"
+    env.mkdir(parents=True)
+    (env / "python").symlink_to(sys.executable)
+    (env / "harbor").write_text("", encoding="utf-8")
+    return env / "harbor"
+
+
+def test_only_the_trials_of_the_agent_asked_about_are_read_and_the_oracle_must_have_exited_cleanly(tmp_path: Path):
+    """Harbor files each trial with its agent. A NOP result cannot stand for an Oracle one, and a reward of 1 after a
+    reference solution that exited nonzero is not the solution passing."""
+    oracle = tmp_path / "oracle"
+    write_trial(oracle, "o__r-1", 1.0, agent="nop")
+    assert repair.trial(oracle, "o__r-1", "oracle") == {"reward": None, "problem": ""}
+    assert repair.trial(oracle, "o__r-1", "nop") == {"reward": 1.0, "problem": ""}
+    write_trial(oracle, "o__r-2", 1.0, agent="oracle", exit_code="1")
+    write_trial(oracle, "o__r-3", 1.0, agent="oracle", exit_code="0")
+    write_trial(oracle, "o__r-4", 0.0, agent="nop", exit_code="1")
+    assert repair.trial(oracle, "o__r-2", "oracle") == {"reward": 1.0, "problem": "reference solution exited nonzero"}
+    assert repair.trial(oracle, "o__r-3", "oracle") == {"reward": 1.0, "problem": ""}
+    assert repair.trial(oracle, "o__r-4", "nop") == {"reward": 0.0, "problem": ""}                # a NOP agent's exit code is of no account
+
+
+def test_the_trials_are_bound_to_the_staged_task_by_harbors_own_checksum(tmp_path: Path, harbor_python: Path):
+    """The Dockerfile's hash says what would be written. Harbor's checksum of the whole task, as each trial recorded it,
+    says the trials ran on the very bytes that are about to be applied."""
+    pool, stage, jobs = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs"
+    for task_id in ("o__r-1", "o__r-2", "o__r-3"):
+        write_task(pool, task_id, KEEPS_HISTORY)
+    repair.stage(pool, stage)
+    for task_id in ("o__r-1", "o__r-2", "o__r-3"):
+        checksum = repair.harbor_checksum(harbor_python, stage / task_id)
+        write_trial(jobs / "oracle", task_id, 1.0, checksum=checksum)
+        write_trial(jobs / "nop", task_id, 0.0, checksum=checksum)
+    (stage / "o__r-2" / "solution" / "solve.sh").write_text("#!/bin/bash\necho changed\n", encoding="utf-8")   # after its trials; not the Dockerfile
+    for agent in ("oracle", "nop"):                                                                             # the trials of another state of the task
+        for trial in (jobs / agent).glob("o__r-3__*"):
+            row = json.loads((trial / "result.json").read_text())
+            row["task_checksum"] = "0" * 64
+            (trial / "result.json").write_text(json.dumps(row), encoding="utf-8")
+    result = repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, harbor=harbor_python)
+    assert {task: (row["decision"], row["reason"]) for task, row in result.items()} == {
+        "o__r-1": ("applied", ""), "o__r-2": ("refused", "staged task differs from the one the trials ran on"),
+        "o__r-3": ("refused", "staged task differs from the one the trials ran on")}
+    fixed = KEEPS_HISTORY + "RUN rm -rf /app/src/.git\n"
+    assert [(pool / task_id / "environment" / "Dockerfile").read_text() for task_id in ("o__r-1", "o__r-2", "o__r-3")] == [fixed, KEEPS_HISTORY, KEEPS_HISTORY]
+    other = tmp_path / "other-pool"
+    for task_id in ("o__r-2",):
+        write_task(other, task_id, KEEPS_HISTORY)
+    weaker = repair.apply(stage, [other], jobs / "oracle", jobs / "nop", None)                    # without Harbor's checksum only the Dockerfile is checked
+    assert (weaker["o__r-2"]["decision"], (other / "o__r-2" / "environment" / "Dockerfile").read_text()) == ("applied", fixed)
 
 
 def test_a_trial_that_cannot_be_trusted_is_read_as_no_reward(tmp_path: Path):
@@ -157,6 +234,55 @@ def test_the_trials_of_every_run_under_a_directory_are_read(tmp_path: Path):
         [{"reward": 1.0, "problem": ""}, {"reward": 0.0, "problem": ""}, {"reward": None, "problem": "Harbor trial exception"}, {"reward": None, "problem": ""}]
 
 
+def write_inventory(jobs: Path, task_id: str, *, checksum: str, stores=(("/app/src/.git", "1", "harbor: harbor predict_patch baseline", ""),),
+                    remnants: tuple = (), outside: tuple = (), exit_code: int = 0) -> None:
+    """One finished trial of the inventory agent, as `image_inventory_agent.py` leaves it."""
+    write_trial(jobs, task_id, None, agent="inventory", checksum=checksum)
+    lines = ["== 400 line(s) of the reference change looked for, in 12 touched and 8 added file(s)",
+             "== git stores: store | commits | HEAD (author: subject) | remotes",
+             *(f"{store} | {commits} | {head} | {remotes} " for store, commits, head, remotes in stores),
+             "== patch remnants", *remnants, "== files the reference change touches that hold a line it adds",
+             "== files the reference change adds that are already in the directory",
+             "== files outside the directory holding two or more lines the reference change adds: path | lines", *outside, "== end",
+             f"== exit {exit_code}"]
+    (jobs / f"{task_id}__a1b2c3" / "agent").mkdir()
+    (jobs / f"{task_id}__a1b2c3" / "agent" / "inventory.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_apply_requires_a_listing_of_the_repaired_image_when_one_is_asked_for(tmp_path: Path, harbor_python: Path):
+    """The rewards show that the task is still valid, not that the fix can no longer be read. A listing made inside the
+    repaired image, of the very task that was validated, shows what the image still holds."""
+    pool, stage, jobs = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs"
+    tasks = ("o__r-1", "o__r-2", "o__r-3", "o__r-4", "o__r-5")
+    for task_id in tasks:
+        write_task(pool, task_id, KEEPS_HISTORY)
+    repair.stage(pool, stage)
+    checksums = {task_id: repair.harbor_checksum(harbor_python, stage / task_id) for task_id in tasks}
+    for task_id in tasks:
+        write_trial(jobs / "oracle", task_id, 1.0, checksum=checksums[task_id])
+        write_trial(jobs / "nop", task_id, 0.0, checksum=checksums[task_id])
+    write_inventory(jobs / "inventory", "o__r-1", checksum=checksums["o__r-1"])                          # only Harbor's own repository
+    write_inventory(jobs / "inventory", "o__r-2", checksum=checksums["o__r-2"],
+                    stores=(("/app/src/.git", "1664", "Albert L. Chu: etc: Add redfishpower cray device files", "https://github.com/chaos/powerman.git"),))
+    write_inventory(jobs / "inventory", "o__r-3", checksum="0" * 64)                                   # listed before its last change
+    write_inventory(jobs / "inventory", "o__r-5", checksum=checksums["o__r-5"], outside=("/app/head_tests/X.java | 12",))
+    write_inventory(jobs / "inventory", "o__r-4", checksum=checksums["o__r-4"], exit_code=1)           # its scan did not finish
+    result = repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, harbor=harbor_python, inventory_jobs=jobs / "inventory")
+    assert {task: (row["decision"], row["reason"]) for task, row in result.items()} == {
+        "o__r-1": ("applied", ""), "o__r-2": ("refused", "the repaired image still holds git history or a patch remnant"),
+        "o__r-3": ("refused", "no listing of the repaired image"), "o__r-4": ("refused", "no listing of the repaired image"),
+        "o__r-5": ("applied", "")}                                                # a copy of fixed tests elsewhere is recorded, not refused
+    assert {task: row["inventory"] for task, row in result.items()} == {
+        "o__r-1": {}, "o__r-2": {"other_stores": 1}, "o__r-3": None, "o__r-4": None, "o__r-5": {"outside": 1}}
+    assert [(pool / task_id / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY for task_id in tasks] == [False, True, True, True, False]
+    try:
+        repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, inventory_jobs=jobs / "inventory")
+    except ValueError as error:
+        assert "Harbor" in str(error)                                             # a listing is bound to the staged task by Harbor's checksum
+    else:
+        raise AssertionError("an inventory was accepted without Harbor's checksum")
+
+
 def test_a_dockerfile_reached_through_a_symbolic_link_is_not_staged(tmp_path: Path):
     """A staged copy keeps its links. Writing the repair through one would change the pool before anything was validated."""
     pool, held = tmp_path / "pool", tmp_path / "held"
@@ -169,6 +295,34 @@ def test_a_dockerfile_reached_through_a_symbolic_link_is_not_staged(tmp_path: Pa
     assert done.returncode == 0, done.stderr
     assert (held / "Dockerfile").read_text() == KEEPS_HISTORY and not (out / "o__r-1").exists()
     assert json.loads((out / "repairs.json").read_text())["entries"] == [{"task": "o__r-1", "repaired": False, "reason": "Dockerfile is reached through a symbolic link"}]
+    # a link whose target lies inside the task itself passes the check above, and would still lead the copy back into the pool
+    (pool / "o__r-1" / "environment" / "Dockerfile").unlink()
+    (pool / "o__r-1" / "environment" / "Dockerfile.real").write_text(KEEPS_HISTORY, encoding="utf-8")
+    (pool / "o__r-1" / "environment" / "Dockerfile").symlink_to(pool / "o__r-1" / "environment" / "Dockerfile.real")
+    inside = subprocess.run([sys.executable, str(SCRIPT), "stage", "--pool", str(pool), "--out", str(tmp_path / "inside")], capture_output=True, text=True)
+    assert inside.returncode == 0, inside.stderr
+    assert (pool / "o__r-1" / "environment" / "Dockerfile.real").read_text() == KEEPS_HISTORY and not (tmp_path / "inside" / "o__r-1").exists()
+    assert json.loads((tmp_path / "inside" / "repairs.json").read_text())["entries"][0]["reason"] == "Dockerfile is reached through a symbolic link"
+
+
+def test_apply_never_writes_through_a_link_in_the_pool_and_refuses_a_report_that_names_a_task_twice(tmp_path: Path):
+    pool, stage, jobs = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs"
+    for task_id in ("o__r-1", "o__r-2"):
+        write_task(pool, task_id, KEEPS_HISTORY)
+        write_trial(jobs / "oracle", task_id, 1.0)
+        write_trial(jobs / "nop", task_id, 0.0)
+    repair.stage(pool, stage)
+    environment = pool / "o__r-2" / "environment"
+    (environment / "Dockerfile").rename(environment / "Dockerfile.held")
+    (environment / "Dockerfile").symlink_to(environment / "Dockerfile.held")        # writing through it would change the held file
+    result = repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None)
+    assert {task: (row["decision"], row["reason"]) for task, row in result.items()} == {"o__r-1": ("applied", ""), "o__r-2": ("refused", "pool's Dockerfile is a symbolic link")}
+    assert (environment / "Dockerfile.held").read_text() == KEEPS_HISTORY and (environment / "Dockerfile").is_symlink()
+    report = json.loads((stage / "repairs.json").read_text())
+    report["entries"].append(dict(report["entries"][0]))
+    (stage / "repairs.json").write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="twice"):
+        repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None)
 
 
 def test_apply_refuses_a_staged_copy_that_changed_after_it_was_validated(tmp_path: Path):
@@ -203,8 +357,8 @@ def test_the_ledger_is_written_even_when_a_pool_cannot_be_written(tmp_path: Path
         write_trial(jobs / "oracle", task_id, 1.0)
         write_trial(jobs / "nop", task_id, 0.0)
     repair.stage(pool, stage)
-    real_copy = repair.shutil.copyfile
-    monkeypatch.setattr(repair.shutil, "copyfile", lambda source, target: (_ for _ in ()).throw(PermissionError(target.name)) if "o__r-2" in str(target) else real_copy(source, target))
+    real_replace = repair.os.replace
+    monkeypatch.setattr(repair.os, "replace", lambda source, target: (_ for _ in ()).throw(PermissionError(target.name)) if "o__r-2" in str(target) else real_replace(source, target))
     with pytest.raises(PermissionError):
         repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", ledger)
     saved = json.loads(ledger.read_text())
@@ -212,6 +366,7 @@ def test_the_ledger_is_written_even_when_a_pool_cannot_be_written(tmp_path: Path
         [("o__r-1", "applied", {str(pool): "applied"}, ""), ("o__r-2", "refused", {str(pool): "could not be written"}, "could not be written")]
     assert (pool / "o__r-1" / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY + "RUN rm -rf /app/src/.git\n"
     assert (pool / "o__r-2" / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY
+    assert sorted(p.name for p in (pool / "o__r-2" / "environment").iterdir()) == ["Dockerfile", "bug.patch"]   # no half-written file is left beside it
     try:
         repair.apply(stage, [], jobs / "oracle", jobs / "nop", None)
     except ValueError as error:

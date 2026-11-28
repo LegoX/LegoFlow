@@ -7,10 +7,13 @@ revision back, and `git diff` prints the fix reversed. import_legoflow_swe.py re
 repairs the ones already in a pool, in steps that leave the pool alone until the repair is validated:
 
     python3 repair_leaky_images.py stage --pool <pool> --out <copies> [--task ID ...] [--recipe re-init]
-    harbor run --path <copies> --agent oracle --jobs-dir <jobs> --job-name oracle --max-retries 0 --delete
-    harbor run --path <copies> --agent nop     --jobs-dir <jobs> --job-name nop     --max-retries 0 --delete
+    harbor run --path <copies> --agent oracle --jobs-dir <jobs>/oracle --job-name run1 --max-retries 0 --delete
+    harbor run --path <copies> --agent nop     --jobs-dir <jobs>/nop     --job-name run1 --max-retries 0 --delete
+    PYTHONPATH=<this directory> harbor run --path <copies> --agent-import-path image_inventory_agent:InventoryAgent \\
+        --disable-verification --jobs-dir <jobs>/inventory --job-name run1
     python3 repair_leaky_images.py apply --stage <copies> --pool <pool> [--pool <merged pool> ...] \\
-        --oracle-jobs <jobs>/oracle --nop-jobs <jobs>/nop --ledger <ledger.json>
+        --oracle-jobs <jobs>/oracle --nop-jobs <jobs>/nop --harbor <harbor> [--inventory-jobs <jobs>/inventory] \\
+        --ledger <ledger.json>
 
 `stage` appends what the other images already do, `RUN rm -rf <repository>/.git`, and removes any copy of
 bug.patch left among the files. Where a task's tests need a repository, `--recipe re-init` deletes the
@@ -18,16 +21,24 @@ history and commits the buggy tree instead. `apply` copies a staged Dockerfile i
 task whose repaired image gave the Oracle agent reward 1 and the NOP agent reward 0, and records every
 decision, the refusals included, in the ledger.
 
+Those two rewards show that the task is still valid, not that the fix can no longer be read. `--harbor`
+binds the trials to the staged task by Harbor's own checksum of it. The inventory agent (image_inventory_agent.py
+beside this file) lists what the built image holds; `--inventory-jobs` changes a pool only for a task whose
+listing found no git store but the one Harbor makes at the start of a trial and no patch remnant, and records
+what else it found.
+
 What the image compiled from the fixed source before bug.patch was applied is not removed here; the
 Tracer's record admission looks for an agent reading it.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import functools
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import sys
 from collections.abc import Iterable
@@ -120,8 +131,8 @@ def stage(pool: Path, out: Path, tasks: Iterable[str] | None = None, *, recipe: 
         if not dockerfile.is_file():
             entries.append({"task": name, "repaired": False, "reason": "not in the pool"})
             continue
-        if not dockerfile.resolve().is_relative_to((pool / name).resolve()):
-            # the copy keeps its links: the repair would be written through this one, into whatever it points at
+        if dockerfile.is_symlink() or not dockerfile.resolve().is_relative_to((pool / name).resolve()):
+            # the copy keeps its links: the repair would be written through this one, wherever it points
             entries.append({"task": name, "repaired": False, "reason": "Dockerfile is reached through a symbolic link"})
             continue
         raw = dockerfile.read_bytes()
@@ -133,7 +144,13 @@ def stage(pool: Path, out: Path, tasks: Iterable[str] | None = None, *, recipe: 
         added = after[len(before.rstrip("\n")) + 1:]                    # the lines the repair put at the end
         repaired_bytes = raw.rstrip(b"\n") + b"\n" + added.encode("utf-8")   # the file's own bytes are kept
         shutil.copytree(pool / name, out / name, symlinks=True)
-        (out / name / "environment" / "Dockerfile").write_bytes(repaired_bytes)
+        staged = out / name / "environment" / "Dockerfile"
+        if not staged.resolve().is_relative_to(out.resolve() / name):  # a directory on the way is a link out of the copy
+            shutil.rmtree(out / name)
+            entries.append({"task": name, "repaired": False, "reason": "Dockerfile is reached through a symbolic link"})
+            continue
+        staged.unlink(missing_ok=True)                                   # the copy's Dockerfile is a file of its own
+        staged.write_bytes(repaired_bytes)
         entries.append({"task": name, "repaired": True, "layout": provenance().image_details(before, name)["layout"],
                         "layout_after": layout, "added": added.splitlines(),
                         "sha256_before": hashlib.sha256(raw).hexdigest(), "sha256_after": hashlib.sha256(repaired_bytes).hexdigest()})
@@ -144,44 +161,21 @@ def stage(pool: Path, out: Path, tasks: Iterable[str] | None = None, *, recipe: 
     return entries
 
 
-def trial(jobs: Path, task: str) -> dict:
-    """What Harbor's trials under `jobs` say about one task: its reward, and why that cannot be trusted when it cannot.
-
-    Every `result.json` below `jobs` is read, so a directory may hold several runs of one agent: Harbor refuses
-    to reuse a job directory with another configuration, and a pass that was stopped and resumed has more than one.
-    """
-    rewards = []
-    for path in sorted(jobs.rglob("result.json")):
-        try:
-            row = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue                                   # a result that could not be read establishes nothing
-        if not isinstance(row, dict) or row.get("task_name") != task:
-            continue
-        verifier = row.get("verifier_result")
-        verifier = verifier if isinstance(verifier, dict) else {}
-        verifier = verifier.get("rewards")
-        reward = verifier.get("reward") if isinstance(verifier, dict) else None
-        rewards.append((row.get("exception_info"), None if isinstance(reward, bool) or not isinstance(reward, (int, float)) else reward))
-    if not rewards:
-        return {"reward": None, "problem": ""}
-    if len(rewards) > 1:
-        return {"reward": None, "problem": "duplicate trial results"}
-    exception, reward = rewards[0]
-    return {"reward": reward, "problem": "Harbor trial exception" if exception else ""}
+@functools.cache
+def trials() -> ModuleType:
+    """harbor_trials.py beside this file: what Harbor's trial records establish, and Harbor's own checksum of a task."""
+    spec = importlib.util.spec_from_file_location("curator_harbor_trials", Path(__file__).with_name("harbor_trials.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def verdict(result: dict, agent: str, expected: float) -> str:
-    """Why a trial does not show `expected`; empty when it does."""
-    if result["problem"]:
-        return result["problem"]
-    if result["reward"] is None:
-        return f"{agent} trial missing"
-    return "" if result["reward"] == expected else f"{agent} reward {result['reward']}"
+trial, trial_checksum, verdict, harbor_checksum, inventory = (getattr(trials(), name) for name in (
+    "trial", "trial_checksum", "verdict", "harbor_checksum", "inventory"))
 
 
 def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path, ledger: Path | None = None, *,
-          dry_run: bool = False) -> dict[str, dict]:
+          dry_run: bool = False, harbor: Path | None = None, inventory_jobs: Path | None = None) -> dict[str, dict]:
     """Copy each staged Dockerfile into every pool where the task's repaired image passed both checks.
 
     Args:
@@ -193,43 +187,65 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
         ledger: a JSON list that this run's decisions are appended to.
         dry_run: decide and return without writing anything, the ledger included; a task that would be
             changed is then `to apply`.
+        harbor: Harbor's executable. Given it, the trials of a task must have recorded, as Harbor's checksum,
+            the very task directory that is about to be applied, every file of it; without it only the
+            Dockerfile's own hash is compared with the report.
+        inventory_jobs: Harbor's job directory of the inventory agent's trials (image_inventory_agent.py beside
+            this file), which lists what an image holds. Given it, a task is changed only when a listing of
+            the repaired image finished and found no git store but Harbor's own and no patch remnant. What
+            else a listing found is recorded under `inventory`. It needs `harbor`.
 
     Returns:
         Task id -> decision (`applied`, `already applied` or `refused`; `to apply` under `dry_run`), the
-        reason of a refusal, and the rewards.
+        reason of a refusal, the rewards, and what the listing found besides Harbor's own repository.
 
     Raises:
-        ValueError: when no pool is given.
+        ValueError: when no pool is given, when the report names a task twice, when Harbor's checksum cannot
+            be computed, or when an inventory is asked for without Harbor.
         OSError: when a pool cannot be written; the ledger then records what was written and what was not.
     """
     if not pools:
         raise ValueError("no pool given: a repair would be recorded that nobody holds")
+    if inventory_jobs is not None and harbor is None:
+        raise ValueError("a listing is bound to the staged task by Harbor's checksum: give --harbor with --inventory-jobs")
     entries = [entry for entry in json.loads((stage_dir / "repairs.json").read_text(encoding="utf-8"))["entries"] if entry.get("repaired")]
+    named = [entry["task"] for entry in entries]
+    if len(set(named)) != len(named):
+        raise ValueError(f"repairs.json names task {next(task for task in named if named.count(task) > 1)} twice")
     decided: dict[str, dict] = {}
+    payload: dict[str, bytes] = {}
     for entry in entries:                              # everything is read and decided before anything is written
         task = entry["task"]
-        oracle, nop = trial(oracle_jobs, task), trial(nop_jobs, task)
+        oracle, nop = trial(oracle_jobs, task, "oracle"), trial(nop_jobs, task, "nop")
         staged = stage_dir / task / "environment" / "Dockerfile"
-        staged_now = hashlib.sha256(staged.read_bytes()).hexdigest() if staged.is_file() else None
-        if staged_now != entry["sha256_after"]:        # the trials ran on other bytes than these
+        payload[task] = staged.read_bytes() if staged.is_file() else b""
+        listed = None
+        if hashlib.sha256(payload[task]).hexdigest() != entry["sha256_after"]:   # the trials ran on other bytes than these
             reason = "staged copy differs from what was validated"
         else:
             reason = verdict(oracle, "Oracle", 1.0) or verdict(nop, "NOP", 0.0)
+            checksum = harbor_checksum(harbor, stage_dir / task) if harbor is not None else None
+            if not reason and harbor is not None and {trial_checksum(oracle_jobs, task, "oracle"), trial_checksum(nop_jobs, task, "nop")} != {checksum}:
+                reason = "staged task differs from the one the trials ran on"
+            elif not reason and inventory_jobs is not None:
+                listed = inventory(inventory_jobs, task, checksum)
+                if listed is None:
+                    reason = "no listing of the repaired image"
+                elif listed.get("other_stores") or listed.get("remnants"):
+                    reason = "the repaired image still holds git history or a patch remnant"
         states = {}
         for pool in pools:
             current = pool / task / "environment" / "Dockerfile"
             now = hashlib.sha256(current.read_bytes()).hexdigest() if current.is_file() else None
-            if now == entry["sha256_after"]:
-                states[str(pool)] = "already applied"
-            elif now is None:
-                states[str(pool)] = "not in the pool"
-            elif now != entry["sha256_before"]:
-                states[str(pool)] = "pool differs from what was staged"
-            else:
-                states[str(pool)] = "left alone" if reason else "to apply"
-        refused = [state for state in states.values() if state in ("not in the pool", "pool differs from what was staged")]
+            states[str(pool)] = ("already applied" if now == entry["sha256_after"] else
+                                 "not in the pool" if now is None else
+                                 "pool's Dockerfile is a symbolic link" if current.is_symlink() else
+                                 "pool differs from what was staged" if now != entry["sha256_before"] else
+                                 "left alone" if reason else "to apply")
+        refused = [state for state in states.values() if state in ("not in the pool", "pool differs from what was staged", "pool's Dockerfile is a symbolic link")]
         reason = reason or (refused[0] if refused else "")
         decided[task] = {"decision": "refused" if reason else "to apply", "reason": reason, "oracle_reward": oracle["reward"], "nop_reward": nop["reward"],
+                         "inventory": listed,
                          "layout": entry["layout"], "layout_after": entry["layout_after"], "added": entry["added"],
                          "sha256_before": entry["sha256_before"], "sha256_after": entry["sha256_after"], "pools": states}
     if dry_run:
@@ -241,9 +257,15 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
             for pool, state in list(row["pools"].items()):
                 if state != "to apply":
                     continue
+                current = Path(pool) / task / "environment" / "Dockerfile"
+                temporary = current.with_name(current.name + ".repair-tmp")
                 try:
-                    shutil.copyfile(stage_dir / task / "environment" / "Dockerfile", Path(pool) / task / "environment" / "Dockerfile")
+                    if hashlib.sha256(current.read_bytes()).hexdigest() != row["sha256_before"]:
+                        raise OSError("the pool's Dockerfile changed while it was being applied")
+                    temporary.write_bytes(payload[task])              # the bytes that were checked, and no others
+                    os.replace(temporary, current)                    # the pool never holds a half-written Dockerfile
                 except OSError as error:
+                    temporary.unlink(missing_ok=True)
                     row["pools"][pool] = "could not be written"
                     row["decision"], row["reason"] = "refused", "could not be written"
                     raise error
@@ -252,12 +274,20 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
                 row["decision"] = "applied" if "applied" in row["pools"].values() else "already applied"
     finally:
         if ledger is not None:
-            runs = json.loads(ledger.read_text(encoding="utf-8")) if ledger.is_file() else []
-            runs.append({"schema": SCHEMA, "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "stage": str(stage_dir.resolve()),
-                         "oracle_jobs": str(oracle_jobs.resolve()), "nop_jobs": str(nop_jobs.resolve()),
-                         "entries": [{"task": task, **row} for task, row in decided.items()]})
             ledger.parent.mkdir(parents=True, exist_ok=True)
-            ledger.write_text(json.dumps(runs, indent=2) + "\n", encoding="utf-8")
+            with open(ledger, "a+", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)                    # two runs at once would lose one's record
+                try:
+                    handle.seek(0)
+                    runs = json.loads(handle.read() or "[]")
+                    handle.seek(0)
+                    handle.truncate()
+                    handle.write(json.dumps(runs + [{"schema": SCHEMA, "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                                     "stage": str(stage_dir.resolve()), "oracle_jobs": str(oracle_jobs.resolve()),
+                                                     "nop_jobs": str(nop_jobs.resolve()), "entries": [{"task": task, **row} for task, row in decided.items()]}],
+                                            indent=2) + "\n")
+                finally:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
     return decided
 
 
@@ -277,6 +307,10 @@ def main(argv: list[str] | None = None) -> int:
     applier.add_argument("--nop-jobs", type=Path, required=True)
     applier.add_argument("--ledger", type=Path, help="a JSON list this run's decisions are appended to")
     applier.add_argument("--dry-run", action="store_true", help="show the decisions without writing anything")
+    applier.add_argument("--harbor", type=Path, help="Harbor's executable: with it, every trial must have recorded, as the task's checksum, "
+                                                    "Harbor's checksum of the staged task that is about to be applied")
+    applier.add_argument("--inventory-jobs", type=Path, help="the job directory of the inventory agent's trials: with it, a task is changed only "
+                                                           "when a listing of its repaired image found no git store but Harbor's own")
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
@@ -287,7 +321,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not entry["repaired"] and entry["reason"] not in [f"layout {layout}" for layout in SETTLED + ("other",)]:
                     print(f"  {entry['task']}: {entry['reason']}")
         else:
-            decided = apply(args.stage, args.pool, args.oracle_jobs, args.nop_jobs, args.ledger, dry_run=args.dry_run)
+            decided = apply(args.stage, args.pool, args.oracle_jobs, args.nop_jobs, args.ledger, dry_run=args.dry_run,
+                            harbor=args.harbor, inventory_jobs=args.inventory_jobs)
             for task, row in decided.items():
                 print(f"  {task}: {row['decision']}" + (f" ({row['reason']})" if row["reason"] else ""))
             print(f"{sum(1 for row in decided.values() if row['decision'] == 'applied')} applied, "

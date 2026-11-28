@@ -380,21 +380,36 @@ the repair is validated:
    `--recipe re-init` commits the buggy tree instead, for a task whose tests
    need a repository. The report `repairs.json` lists every task looked at.
 2. Validate the copies with Harbor's `oracle` and `nop` agents (reward 1 and
-   reward 0, as in Step 3).
-3. `apply --stage <copies> --pool <pool> [--pool <merged pool>] --oracle-jobs
-   <dir> --nop-jobs <dir> --ledger <file>` copies a staged Dockerfile into each
-   pool only for a task that got both rewards, whose staged copy still holds the
-   bytes that were validated and whose pool still holds the bytes that were
+   reward 0, as in Step 3). Those two rewards show that the task is still
+   valid, not that the fix can no longer be read.
+3. List what each repaired image holds with the inventory agent,
+   `scripts/image_inventory_agent.py`:
+   `PYTHONPATH=scripts harbor run --path <copies> --agent-import-path image_inventory_agent:InventoryAgent --disable-verification --jobs-dir <dir>`.
+   Run in a container built from the image, it changes nothing: it lists every
+   git store with what is in it, the patch remnants, the touched files that
+   hold a line the reference change adds, the added files that are already
+   there, and the files outside the repository that hold two or more of its
+   lines. The listing is the trial's `agent/inventory.txt`.
+4. `apply --stage <copies> --pool <pool> [--pool <merged pool>] --oracle-jobs
+   <dir> --nop-jobs <dir> --harbor <harbor> --inventory-jobs <dir> --ledger
+   <file>` copies a staged Dockerfile into each pool only for a task that got
+   both rewards; whose trials recorded, as Harbor's checksum of the task, the
+   very task directory about to be applied (`--harbor`); whose listing found no
+   git store but the one Harbor makes at the start of a trial and no patch
+   remnant (`--inventory-jobs`); and whose pool still holds the bytes that were
    staged. Everything else is refused with its reason, and the ledger records
-   both. `--dry-run` shows the decisions and writes nothing. Pass each
-   platform's job directories to a run of its own: an image that builds under
-   `linux/amd64` only is validated there. A job directory may hold several runs
-   of one agent, which is what a stopped and resumed pass leaves.
+   both, with what else the listing found. `--dry-run` shows the decisions and
+   writes nothing. Without `--harbor` only the Dockerfile's own hash is
+   compared with the report. Pass each platform's job directories to a run of
+   its own: an image that builds under `linux/amd64` only is validated there.
+   A job directory may hold several runs of one agent, which is what a stopped
+   and resumed pass leaves (`scripts/harbor_trials.py` reads them).
 
-A task whose repaired image fails either check stays as it was. The Tracer's
+A task whose repaired image fails a check stays as it was. The Tracer's
 record admission still refuses a pass that took the fix from it. What an image
-compiled from the fixed source before `bug.patch` was applied is not removed
-by this tool.
+compiled from the fixed source before `bug.patch` was applied, and any copy of
+the fixed tests or sources it keeps, is not removed by this tool; a listing
+shows the second, as a sign and not as a proof.
 
 ## Downstream Agent Interface
 
@@ -442,6 +457,8 @@ artifacts/
 | `scripts/extract_verified_tasks.py` | Optional: merges all verified tasks into a flat `artifacts/merged_swe_tasks/` directory. |
 | `scripts/select_stratified_tasks.py` | Optional: writes a deterministic stratified sub-pool `artifacts/stratified_swe_tasks/` (difficulty bin × language strata, per-repo floor, √ quotas; knob `runtime_info.input.selection.count`). |
 | `scripts/repair_leaky_images.py` | Repairs task images that keep the reference fix in reach: `stage` repaired copies, validate with Oracle/NOP, `apply` the ones that passed (see *Images that keep the reference fix*). |
+| `scripts/image_inventory_agent.py` | A Harbor agent that lists what a task image holds of the task's history and of the reference change; `read_listing` reads a listing back. |
+| `scripts/harbor_trials.py` | Reads Harbor's trial records strictly (reward, agent, exception, exit code, task checksum) and computes Harbor's checksum of a task. |
 | `artifacts/attach/image_repairs.json` | Ledger of every `apply` run: per task the rewards, the decision and the Dockerfile hashes before and after. |
 
 ## Coding Standards
