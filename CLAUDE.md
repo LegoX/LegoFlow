@@ -135,6 +135,13 @@ where the Trainer's encoder supervises it, and a run trained on a candidate mix
 is compared with one trained on a control mix, per task then per repository
 (`U = L_control − L_candidate`). Given the same model twice, as in an identity
 round, it returns exactly 0; the first other value needs a trained checkpoint.
+`scripts/prepare_quality_contrast.py` builds what the two runs train on: from a
+round's original records and the records its admission let through, two arms over
+the same trials (the record as the Trainer keeps it, and the record the admission
+let through), each with the same number of supervised positions per trial and with
+whole repositories held out as a frozen development set; `contrast.json` carries
+the hash of every file, and the scorer refuses a run whose receipt names another
+mix.
 Until then two analysis tools stand beside it: `scripts/task_yield.py` estimates,
 per language, scaffold and platform, how often a task gives a usable record
 (backing off to wider cells when fewer than five repositories support one), and

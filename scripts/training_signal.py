@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import collections
 import functools
+import hashlib
 import importlib.util
 import json
 import random
@@ -53,6 +54,11 @@ def load_view():
 def repository_of(task: str) -> str:
     """owner__repo-123 -> owner__repo"""
     return task.rsplit("-", 1)[0]
+
+
+def digest(text: str) -> str:
+    """The hash the record admission writes for a record's messages (scripts/lf_supervised_view.py)."""
+    return load_view().digest(text)
 
 
 def split_development(records: list[dict], *, holdout: list[str] | None = None, share: float = 0.25, seed: int = 1) -> dict:
@@ -129,6 +135,51 @@ def evaluate(model, tokenizer, records: list[dict], cutoff_len: int) -> list[dic
     return [loss for loss in (record_loss(model, tokenizer, record, cutoff_len) for record in records) if loss]
 
 
+def load_development(path: Path, manifest: dict) -> list[dict]:
+    """The frozen development rows of a prepared contrast (scripts/prepare_quality_contrast.py), by task.
+
+    Refuses a file that is not the one the manifest froze: a row removed or added changes what is measured.
+    """
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != manifest["development"]["sha256"]:
+        raise ValueError(f"{path} is not the development rows the manifest froze: its sha256 differs")
+    return sorted((json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()), key=lambda row: str(row.get("task")))
+
+
+def arm_of(receipt: dict, manifest: dict, expected: str | None = None) -> str:
+    """Which arm of a prepared contrast a run trained on, read from its receipt (`mix_manifest_sha256`).
+
+    Refuses a receipt that names neither arm, or one of another arm than the one expected.
+    """
+    arms = [arm for arm, info in manifest["arms"].items() if info["sha256"] == receipt.get("mix_manifest_sha256")]
+    if not arms:
+        raise ValueError("the receipt names neither arm of this contrast")
+    if expected and arms[0] != expected:
+        raise ValueError(f"the receipt is of the {arms[0]} arm, another mix than {expected}")
+    return arms[0]
+
+
+def score_rows(model, rows: list[dict]) -> list[dict]:
+    """Each tokenized row's loss under a model, where its labels are set."""
+    scored = []
+    for row in rows:
+        nll = mean_nll(model_log_probs(model, row["input_ids"]), row["labels"])
+        if nll is not None:
+            task = str(row.get("task") or "")
+            scored.append({"task": task, "repo": repository_of(task), "nll": nll, "tokens": sum(label != -100 for label in row["labels"])})
+    return scored
+
+
+def contrast_of(candidate_receipt: dict, control_receipt: dict, manifest: dict, candidate: list[dict] | None = None,
+               control: list[dict] | None = None) -> dict:
+    """U between the runs two receipts name, scored on the same development rows. Two runs of one arm say nothing."""
+    arms = {"candidate": arm_of(candidate_receipt, manifest), "control": arm_of(control_receipt, manifest)}
+    if arms["candidate"] == arms["control"]:
+        raise ValueError(f"both receipts are of the same arm ({arms['candidate']}): there is no contrast to read")
+    return {"candidate_arm": arms["candidate"], "control_arm": arms["control"],
+            **(contrast(candidate, control) if candidate is not None and control is not None else {})}
+
+
 def load_model(name: str):
     from transformers import AutoModelForCausalLM  # noqa: PLC0415
 
@@ -139,7 +190,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="U between two training runs, on demonstrations neither trained on.")
     parser.add_argument("--candidate", required=True, help="model name or checkpoint directory of the run trained on the candidate mix")
     parser.add_argument("--control", required=True, help="the same for the control mix")
-    parser.add_argument("--lf", required=True, nargs="+", type=Path, help="admitted LF files (the round's records)")
+    parser.add_argument("--manifest", type=Path, help="contrast.json written by scripts/prepare_quality_contrast.py: score the runs on its frozen rows")
+    parser.add_argument("--candidate-receipt", type=Path, help="with --manifest: the receipt of the run trained on the candidate arm")
+    parser.add_argument("--control-receipt", type=Path, help="with --manifest: the receipt of the run trained on the control arm")
+    parser.add_argument("--lf", nargs="+", type=Path, help="admitted LF files (the round's records)")
     parser.add_argument("--holdout", default="", help="comma-separated repositories to score on: whole ones, held out of both runs")
     parser.add_argument("--share", type=float, default=0.25, help="share of the repositories to draw when --holdout is not given")
     parser.add_argument("--seed", type=int, default=1)
@@ -147,6 +201,12 @@ def main() -> int:
     parser.add_argument("--cutoff-len", type=int, default=131072)
     parser.add_argument("--out", type=Path, help="also write the split and the per-record losses here")
     args = parser.parse_args()
+    if args.manifest:
+        if not (args.candidate_receipt and args.control_receipt):
+            parser.error("--manifest needs --candidate-receipt and --control-receipt")
+        return score_manifest(args)
+    if not args.lf:
+        parser.error("--lf is required unless --manifest is given")
     view = load_view()
     tokenizer = view.load_tokenizer(args.tokenizer)
     records = [record for path in args.lf for record in json.loads(path.read_text())]
@@ -161,6 +221,34 @@ def main() -> int:
     result = {**{key: getattr(args, key) for key in ("candidate", "control", "cutoff_len", "tokenizer")},
               "lf": [str(path) for path in args.lf], "development_repositories": split["repositories"],
               "training_tasks": sorted(str(record.get("_instance_id")) for record in split["training"]),
+              "records": losses, "contrast": contrast(losses["candidate"], losses["control"])}
+    print(json.dumps(result["contrast"], sort_keys=True))
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(result, indent=1) + "\n")
+    return 0
+
+
+def score_manifest(args) -> int:
+    """U for a prepared contrast: both runs are scored on the frozen development rows, never on a tokenizer's output made here."""
+    manifest = json.loads(args.manifest.read_text())
+    try:
+        development = load_development(args.manifest.parent / manifest["development"]["file"], manifest)
+        receipts = {"candidate": json.loads(args.candidate_receipt.read_text()), "control": json.loads(args.control_receipt.read_text())}
+        arms = {"candidate": arm_of(receipts["candidate"], manifest), "control": arm_of(receipts["control"], manifest)}
+        if arms["candidate"] == arms["control"]:
+            raise ValueError(f"both receipts are of the same arm ({arms['candidate']}): there is no contrast to read")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    model = load_model(args.candidate)
+    losses = {"candidate": score_rows(model, development)}
+    if args.control != args.candidate:
+        model = load_model(args.control)
+    losses["control"] = score_rows(model, development)
+    result = {**{key: getattr(args, key) for key in ("candidate", "control")},
+              "manifest": str(args.manifest), "development": manifest["development"], "arms": arms,
+              "checkpoints": {name: receipt.get("checkpoint_sha256") for name, receipt in receipts.items()},
               "records": losses, "contrast": contrast(losses["candidate"], losses["control"])}
     print(json.dumps(result["contrast"], sort_keys=True))
     if args.out:

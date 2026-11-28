@@ -128,6 +128,12 @@ supervises it, so that a run trained on a candidate mix can be compared with one
 trained on a control mix (`U = L_control − L_candidate`, per task, then per
 repository). Given the same model twice, as an identity round's two arms are, it
 returns exactly 0; nothing more can be shown until a checkpoint has weights.
+`scripts/prepare_quality_contrast.py` (repository root) prepares the two runs it
+compares: `head.jsonl` and `tail.jsonl` in `--out`, token rows in the form this
+block's `tokenized_path` loads (load them with `datasets.load_dataset("json", …)`
+and `save_to_disk`). Passing that path through this block's generated YAML, and
+binding the arm file's hash into the round receipt, is not built yet: the receipt
+pins the LF file a run was given, not a tokenized one.
 
 ## Dashboard
 
