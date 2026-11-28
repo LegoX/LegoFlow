@@ -23,7 +23,13 @@ each task (legoflow.frontier_bands.v1):
 A pass whose fix was taken from somewhere - the reference solution left in the task image's git
 history, or the task's own repository fetched from the internet - is counted as a `tainted_pass`
 with its reason and left out of everything else: the task is sound, but that pass says neither
-that the agent can solve it nor that there is a record to train on.
+that the agent can solve it nor that there is a record to train on. A pass on a task image
+whose Dockerfile does not settle whether the fix was within reach (`unverified`) is likewise kept
+apart, as an `unresolved_pass`, until that image has been looked at.
+
+A band describes the harness that produced the trials. --add-jobs pools a round's jobs with
+those already recorded only when they ran under the same harness (scaffold, model and agent time
+budget); a job that ran under another is left out with a warning unless --mix-harnesses is given.
 
 Only a trial in which the agent ran to completion is evidence that a task
 cannot be solved. A trial that hit the time limit, crashed or lost its
@@ -81,7 +87,7 @@ def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, di
     references = {path.parent.parent.name: path for path in tasks_dir.glob("*/solution/fix.patch")} if tasks_dir else {}
     tasks: dict[str, dict] = collections.defaultdict(
         lambda: {"trials": 0, "solved": 0, "timeouts": 0, "environment_failures": 0, "agent_errors": 0,
-                 "bad_passes": 0, "bad_pass_reasons": {}, "tainted_passes": 0, "tainted_pass_reasons": {}})
+                 "bad_passes": 0, "bad_pass_reasons": {}, "tainted_passes": 0, "tainted_pass_reasons": {}, "unresolved_passes": 0})
     for job in jobs:
         for result_path in sorted(job.glob("*/result.json")):
             try:
@@ -101,12 +107,18 @@ def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, di
             entry["solved"] += reward == 1.0
             if reward == 1.0:
                 reference = references.get(task)
-                problems = view.trial_integrity(result_path.parent, reference.read_text(errors="replace") if reference else None)["problems"]
-                if problems == ["leaked_solution"]:    # the task is sound; this trial is no evidence about it
+                judged = view.trial_integrity(result_path.parent, reference.read_text(errors="replace") if reference else None)
+                problems = judged["problems"]
+                if "leaked_solution" in problems:      # the task is sound; this trial is no evidence about it, whatever else is wrong
                     entry["trials"] -= 1
                     entry["solved"] -= 1
                     entry["tainted_passes"] += 1
                     entry["tainted_pass_reasons"]["leaked_solution"] = entry["tainted_pass_reasons"].get("leaked_solution", 0) + 1
+                    continue
+                if judged["layout"] == "unverified":  # was the fix within the agent's reach? the image does not say
+                    entry["trials"] -= 1
+                    entry["solved"] -= 1
+                    entry["unresolved_passes"] += 1
                     continue
                 if problems:
                     entry["bad_passes"] += 1
@@ -117,6 +129,18 @@ def read_trials(jobs: list[Path], tasks_dir: Path | None = None) -> dict[str, di
             elif exception:
                 entry["agent_errors"] += 1
     return dict(tasks)
+
+
+def harness_of(job: Path) -> tuple | None:
+    """What a job ran under: scaffold, model and the agent's time budget, read from its first trial."""
+    for result_path in sorted(job.glob("*/result.json")):
+        try:
+            config = (json.loads(result_path.read_text(encoding="utf-8")).get("config") or {})
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return None
+        agent = config.get("agent") or {}
+        return (agent.get("import_path"), agent.get("model_name"), config.get("agent_timeout_multiplier") or config.get("timeout_multiplier"))
+    return None
 
 
 def band(entry: dict, min_trials: int) -> str:
@@ -156,6 +180,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jobs-dir", default=None, type=Path, help="override runtime_info.input.harbor_job.jobs_dir")
     parser.add_argument("--config", default=None, type=Path, help="tracer config naming the jobs directory")
     parser.add_argument("--min-trials", type=int, default=2, help="scored trials a task needs before it leaves `unknown`")
+    parser.add_argument("--mix-harnesses", action="store_true", help="with --add-jobs: pool jobs that ran under another scaffold, model or time budget")
     parser.add_argument("--tasks-dir", type=Path, help="the task pool, for each task's reference solution (the leaked-solution check)")
     parser.add_argument("--out", required=True, type=Path, help="output JSON path")
     return parser.parse_args()
@@ -181,6 +206,13 @@ def main() -> int:
                 print(f"WARNING: cannot read the jobs already recorded in {args.out} ({exc})", file=sys.stderr)
         names = sorted(set(earlier) | set(args.add_jobs))
         jobs = [root / name for name in names if (root / name).is_dir()]      # a job directory that is gone is dropped
+        if not args.mix_harnesses:
+            reference = harness_of(root / args.add_jobs[0])
+            other = [job for job in jobs if job.name not in args.add_jobs and harness_of(job) not in (None, reference)]
+            for job in other:
+                print(f"WARNING: {job.name} ran under another harness {harness_of(job)} than {args.add_jobs[0]} {reference}; "
+                      "not pooled (pass --mix-harnesses to pool it)", file=sys.stderr)
+            jobs = [job for job in jobs if job not in other]
     report = build(jobs, args.min_trials, args.tasks_dir)
     if not report["bands"]:
         print(f"ERROR: no trial results under {', '.join(str(job) for job in jobs) or root}", file=sys.stderr)

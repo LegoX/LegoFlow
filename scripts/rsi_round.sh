@@ -189,8 +189,10 @@ case "$STAGE" in
     # earlier one. Without a trial to read there is nothing to band.
     band_args=(--tasks-dir "${RSI_TASKS_DIR:-$curator/artifacts/merged_swe_tasks}")
     [[ -d "$curator/artifacts/merged_swe_tasks" || -n "${RSI_TASKS_DIR:-}" ]] || band_args=()
+    bands="${RSI_FRONTIER_BANDS:-artifacts/pool_feedback/frontier_bands.json}"   # the file the pool stage reads
+    [[ "$bands" == /* ]] || bands="$tracer/$bands"
     run "$tracer" "" python3 scripts/build_pool_feedback.py --add-jobs ${jobs//,/ } ${band_args[@]+"${band_args[@]}"} \
-        --out artifacts/pool_feedback/frontier_bands.json || say "no task bands written (nothing to band yet)"
+        --out "$bands" || say "no task bands written (nothing to band yet)"
     admitted=()
     if [[ "$admission" != off ]]; then
         template="qwen3_5" cutoff="131072"

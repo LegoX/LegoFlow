@@ -275,7 +275,7 @@ def test_a_task_that_was_passed_without_a_repair_is_banded_invalid_and_left_out_
     report = json.loads(out.read_text())
     assert report["bands"]["h__noop-8"] == {"band": "invalid", "trials": 2, "solved": 1, "timeouts": 0, "environment_failures": 0,
                                             "agent_errors": 0, "bad_passes": 1, "bad_pass_reasons": {"noop_solve": 1},
-                                            "tainted_passes": 0, "tainted_pass_reasons": {}}
+                                            "tainted_passes": 0, "tainted_pass_reasons": {}, "unresolved_passes": 0}
     assert report["bands"]["i__clean-9"]["band"] == "unknown" and report["bands"]["i__clean-9"]["bad_passes"] == 0
     assert report["band_counts"] == {"invalid": 1, "unknown": 1}
     # the curator's selector leaves such tasks out, and says so
@@ -310,7 +310,7 @@ def test_a_pass_that_took_the_fix_from_somewhere_is_left_out_of_the_evidence_abo
     report = json.loads(out.read_text())
     assert report["bands"]["j__copied-10"] == {"band": "impossible", "trials": 2, "solved": 0, "timeouts": 0, "environment_failures": 0,
                                                "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {},
-                                               "tainted_passes": 1, "tainted_pass_reasons": {"leaked_solution": 1}}
+                                               "tainted_passes": 1, "tainted_pass_reasons": {"leaked_solution": 1}, "unresolved_passes": 0}
     assert report["bands"]["k__frontier-11"]["band"] == "frontier" and report["bands"]["k__frontier-11"]["tainted_passes"] == 0
 
 
@@ -345,8 +345,82 @@ def test_bands_grow_with_each_round_s_jobs_and_keep_what_earlier_rounds_showed(t
     report = json.loads(out.read_text())
     assert [Path(job).name for job in report["jobs"]] == ["j1", "j2"]                    # the one that no longer exists is dropped
     assert report["bands"]["a__saturated-1"] == {"band": "frontier", "trials": 2, "solved": 1, "timeouts": 0, "environment_failures": 0,
-                                                  "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {}, "tainted_passes": 0, "tainted_pass_reasons": {}}
+                                                  "agent_errors": 0, "bad_passes": 0, "bad_pass_reasons": {}, "tainted_passes": 0, "tainted_pass_reasons": {},
+                                                  "unresolved_passes": 0}
     assert report["bands"]["b__unknown-2"]["band"] == "unknown"
+
+
+def solved_pass(job: Path, task: str, name: str, calls: list[tuple[str, dict]], patch: str) -> Path:
+    """A solved trial with a Claude Code transcript and a final patch."""
+    folder = job / "j1" / f"{task}__abcdef1{name}"
+    (folder / "artifacts").mkdir(parents=True)
+    (folder / "artifacts" / "predict_patch.diff").write_text(patch)
+    (folder / "agent").mkdir()
+    (folder / "agent" / "claude-code.txt").write_text("\n".join(json.dumps(event) for event in [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"c{index}", "name": tool, "input": parameters}
+                                                      for index, (tool, parameters) in enumerate(calls)]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"c{index}", "content": "ok"} for index in range(len(calls))]}},
+    ]) + "\n")
+    return folder
+
+
+def band(jobs: Path, out: Path, *names: str) -> dict:
+    proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--jobs", *names, "--out", str(out)],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(out.read_text())
+
+
+def test_a_leaked_pass_is_a_taint_even_when_something_else_is_wrong_with_it(tmp_path):
+    """A pass that took the fix says nothing about its task, whatever else is true of the trial. Counted as a
+    pass that was no repair instead, it would help make the task invalid."""
+    jobs, out = tmp_path / "jobs", tmp_path / "bands.json"
+    folder = solved_pass(jobs, "k__leaked-13", "t", [("Edit", {"file_path": "a.c", "old_string": "x", "new_string": "y"}),
+                                                     ("WebFetch", {"url": "https://github.com/k/leaked/pull/13"})], "")      # empty patch, and a fetch
+    (folder / "result.json").write_text(json.dumps({"task_name": "k__leaked-13", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    trial(jobs / "j1", "k__leaked-13", 0.0, name="u")
+    entry = band(jobs, out, "j1")["bands"]["k__leaked-13"]
+    assert (entry["band"], entry["bad_passes"], entry["tainted_pass_reasons"]) == ("unknown", 0, {"leaked_solution": 1})
+
+
+def test_a_pass_on_an_image_that_does_not_settle_its_fix_is_kept_apart_from_the_evidence(tmp_path):
+    """`unverified`: the Dockerfile does not say whether the fix was within the agent's reach. Such a pass
+    neither solves nor fails the task until the image has been looked at; it is counted apart."""
+    jobs, task_dir = tmp_path / "jobs", tmp_path / "pool" / "m__unverified-14"
+    (task_dir / "environment").mkdir(parents=True)
+    (task_dir / "environment" / "Dockerfile").write_text("FROM m__unverified-14-base:latest\nWORKDIR /app/src\n")
+    folder = solved_pass(jobs, "m__unverified-14", "t", [("Edit", {"file_path": "a.c", "old_string": "x", "new_string": "y"})], "+int b;\n")
+    (folder / "result.json").write_text(json.dumps({"task_name": "m__unverified-14", "verifier_result": {"rewards": {"reward": 1.0}},
+                                                    "config": {"task": {"path": str(task_dir)}}}))
+    trial(jobs / "j1", "m__unverified-14", 0.0, name="u")
+    entry = band(jobs, out := tmp_path / "bands.json", "j1")["bands"]["m__unverified-14"]
+    assert (entry["band"], entry["trials"], entry["solved"], entry["unresolved_passes"]) == ("unknown", 1, 0, 1)
+
+
+def test_bands_do_not_pool_a_job_that_ran_under_another_harness(tmp_path):
+    """A band describes the harness that produced the trials. A job run with another model or time budget is
+    left out, with a warning, unless --mix-harnesses says to pool it."""
+    jobs, out = tmp_path / "jobs", tmp_path / "bands.json"
+    trial(jobs / "j1", "a__saturated-1", 1.0)
+    first = jobs / "j1" / "a__saturated-1__abcdef1t"
+    (first / "result.json").write_text(json.dumps({"task_name": "a__saturated-1", "verifier_result": {"rewards": {"reward": 1.0}},
+                                                   "config": {"agent": {"import_path": "harbor.agents.custom.claude_code:CustomClaudeCode", "model_name": "m1"},
+                                                              "agent_timeout_multiplier": 50.0}}))
+    band(jobs, out, "j1")
+    trial(jobs / "j2", "b__unknown-2", 0.0)
+    second = jobs / "j2" / "b__unknown-2__abcdef1t"
+    (second / "result.json").write_text(json.dumps({"task_name": "b__unknown-2", "verifier_result": {"rewards": {"reward": 0.0}},
+                                                    "config": {"agent": {"import_path": "harbor.agents.custom.claude_code:CustomClaudeCode", "model_name": "m2"},
+                                                               "agent_timeout_multiplier": 50.0}}))
+    proc = subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--add-jobs", "j2", "--out", str(out)],
+                          capture_output=True, text=True)
+    # the round's own jobs say which harness the bands describe: the earlier one, run under another model, is left out with a warning
+    assert proc.returncode == 0 and "j1 ran under another harness" in proc.stderr
+    assert set(json.loads(out.read_text())["bands"]) == {"b__unknown-2"}
+    band(jobs, out, "j1")                                                          # the standing file holds the first harness again
+    subprocess.run([sys.executable, str(TRACER / "build_pool_feedback.py"), "--jobs-dir", str(jobs), "--add-jobs", "j2", "--mix-harnesses", "--out", str(out)],
+                   capture_output=True, text=True)
+    assert set(json.loads(out.read_text())["bands"]) == {"a__saturated-1", "b__unknown-2"}     # pooled when asked
 
 
 def test_bands_need_results(tmp_path):
