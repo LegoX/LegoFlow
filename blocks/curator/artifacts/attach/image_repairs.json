@@ -1,0 +1,30 @@
+[
+  {
+    "schema": "legoflow.image_repairs.v1",
+    "applied_at": "2026-11-28T10:01:24+00:00",
+    "stage": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/stage-reinit2-light",
+    "oracle_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/reinit2-light/native/oracle",
+    "nop_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/reinit2-light/native/nop",
+    "entries": [
+      {
+        "task": "pgbackrest__pgbackrest-1735",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {},
+        "layout": "fix-at-head",
+        "layout_after": "re-init",
+        "added": [
+          "RUN cd /app/src && owner=$(stat -c %u:%g .) && chown 0:0 . && rm -rf .git && git init -q && git add -A && git -c user.name=legoflow -c user.email=legoflow@localhost commit -q -m baseline && chown \"$owner\" . && chown -R \"$owner\" .git"
+        ],
+        "sha256_before": "7235dff05016b1eb9983d07cca6567287c529d7766b4755390082d9ac99e6e6a",
+        "sha256_after": "cd9c4e9ab954bc9087c8971ba65cb86872411855833599d976271c0e34bca4ec",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/c-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      }
+    ]
+  }
+]
