@@ -241,12 +241,19 @@ def test_the_trials_of_every_run_under_a_directory_are_read(tmp_path: Path):
 
 
 def write_inventory(jobs: Path, task_id: str, *, checksum: str, stores=(("/app/src/.git", "1", "harbor: harbor predict_patch baseline", ""),),
-                    remnants: tuple = (), outside: tuple = (), exit_code: int = 0) -> None:
-    """One finished trial of the inventory agent, as `image_inventory_agent.py` leaves it."""
+                    remnants: tuple = (), outside: tuple = (), exit_code: int = 0, legacy: bool = False) -> None:
+    """One finished trial of the inventory agent, as `image_inventory_agent.py` leaves it.
+
+    A store is (path, commits, HEAD, remotes[, fixed commits held, own]). `legacy` writes the listing as the
+    agent did before it said what each store holds.
+    """
     write_trial(jobs, task_id, None, agent="inventory", checksum=checksum)
-    lines = ["== 400 line(s) of the reference change looked for, in 12 touched and 8 added file(s)",
-             "== git stores: store | commits | HEAD (author: subject) | remotes",
-             *(f"{store} | {commits} | {head} | {remotes} " for store, commits, head, remotes in stores),
+    header = "== git stores: store | commits | HEAD (author: subject) | remotes" + ("" if legacy else " | fixed commits held | own")
+    rows = []
+    for store in stores:
+        path, commits, head, remotes, *held = store
+        rows.append(f"{path} | {commits} | {head} | {remotes} " + ("" if legacy else f"| {held[0] if held else '-'} | {held[1] if held else '-'}"))
+    lines = ["== 400 line(s) of the reference change looked for, in 12 touched and 8 added file(s)", header, *rows,
              "== patch remnants", *remnants, "== files the reference change touches that hold a line it adds",
              "== files the reference change adds that are already in the directory",
              "== files outside the directory holding two or more lines the reference change adds: path | lines", *outside, "== end",
@@ -259,7 +266,7 @@ def test_apply_requires_a_listing_of_the_repaired_image_when_one_is_asked_for(tm
     """The rewards show that the task is still valid, not that the fix can no longer be read. A listing made inside the
     repaired image, of the very task that was validated, shows what the image still holds."""
     pool, stage, jobs = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs"
-    tasks = ("o__r-1", "o__r-2", "o__r-3", "o__r-4", "o__r-5")
+    tasks = tuple(f"o__r-{n}" for n in range(1, 9))
     for task_id in tasks:
         write_task(pool, task_id, KEEPS_HISTORY)
     repair.stage(pool, stage)
@@ -267,20 +274,30 @@ def test_apply_requires_a_listing_of_the_repaired_image_when_one_is_asked_for(tm
     for task_id in tasks:
         write_trial(jobs / "oracle", task_id, 1.0, checksum=checksums[task_id])
         write_trial(jobs / "nop", task_id, 0.0, checksum=checksums[task_id])
-    write_inventory(jobs / "inventory", "o__r-1", checksum=checksums["o__r-1"])                          # only Harbor's own repository
-    write_inventory(jobs / "inventory", "o__r-2", checksum=checksums["o__r-2"],
-                    stores=(("/app/src/.git", "1664", "Albert L. Chu: etc: Add redfishpower cray device files", "https://github.com/chaos/powerman.git"),))
-    write_inventory(jobs / "inventory", "o__r-3", checksum="0" * 64)                                   # listed before its last change
+    baseline = ("/app/src/.git", "1", "harbor: harbor predict_patch baseline", "")
+    fixed = "85bbe61a6921e412e32ddb86bf1a4d642d501642"
+    write_inventory(jobs / "inventory", "o__r-1", checksum=checksums["o__r-1"])                              # only Harbor's own repository
+    write_inventory(jobs / "inventory", "o__r-2", checksum=checksums["o__r-2"], stores=(baseline, (      # the task's repository, cloned elsewhere
+        "/opt/mirror/.git", "1664", "Albert L. Chu: etc: Add redfishpower cray device files", "https://github.com/chaos/powerman.git", "-", "own")))
+    write_inventory(jobs / "inventory", "o__r-3", checksum="0" * 64)                                           # listed before its last change
+    write_inventory(jobs / "inventory", "o__r-4", checksum=checksums["o__r-4"], exit_code=1)                 # its scan did not finish
     write_inventory(jobs / "inventory", "o__r-5", checksum=checksums["o__r-5"], outside=("/app/head_tests/X.java | 12",))
-    write_inventory(jobs / "inventory", "o__r-4", checksum=checksums["o__r-4"], exit_code=1)           # its scan did not finish
+    dependency = ("/app/src/subprojects/capstone/.git", "40", "Someone: a commit", "https://github.com/capstone/capstone", "-", "-")
+    write_inventory(jobs / "inventory", "o__r-6", checksum=checksums["o__r-6"], stores=(baseline, dependency))   # a dependency's own history
+    write_inventory(jobs / "inventory", "o__r-7", checksum=checksums["o__r-7"], stores=(baseline, (
+        "/app/vendor/mirror/.git", "1664", "Albert L. Chu: etc: Add redfishpower cray device files", "", fixed, "-")))
+    write_inventory(jobs / "inventory", "o__r-8", checksum=checksums["o__r-8"], legacy=True)                 # a listing from before the check
     result = repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, harbor=harbor_python, inventory_jobs=jobs / "inventory")
     assert {task: (row["decision"], row["reason"]) for task, row in result.items()} == {
-        "o__r-1": ("applied", ""), "o__r-2": ("refused", "the repaired image still holds git history or a patch remnant"),
+        "o__r-1": ("applied", ""), "o__r-2": ("refused", "the repaired image still holds its repository's history"),
         "o__r-3": ("refused", "no listing of the repaired image"), "o__r-4": ("refused", "no listing of the repaired image"),
-        "o__r-5": ("applied", "")}                                                # a copy of fixed tests elsewhere is recorded, not refused
+        "o__r-5": ("applied", ""), "o__r-6": ("applied", ""),                                       # a dependency's history is not the task's
+        "o__r-7": ("refused", "the repaired image still holds the fixed commit"),
+        "o__r-8": ("refused", "a listing that does not say what its stores hold")}
     assert {task: row["inventory"] for task, row in result.items()} == {
-        "o__r-1": {}, "o__r-2": {"other_stores": 1}, "o__r-3": None, "o__r-4": None, "o__r-5": {"outside": 1}}
-    assert [(pool / task_id / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY for task_id in tasks] == [False, True, True, True, False]
+        "o__r-1": {}, "o__r-2": {"own_history": 1}, "o__r-3": None, "o__r-4": None, "o__r-5": {"outside": 1},
+        "o__r-6": {"other_stores": 1}, "o__r-7": {"holds_fixed_commit": 1}, "o__r-8": {"unchecked": 1}}
+    assert [(pool / task_id / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY for task_id in tasks] == [False, True, True, True, False, False, True, True]
     try:
         repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, inventory_jobs=jobs / "inventory")
     except ValueError as error:

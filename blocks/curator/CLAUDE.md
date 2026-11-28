@@ -391,15 +391,21 @@ the repair is validated:
    git store with what is in it, the patch remnants, the touched files that
    hold a line the reference change adds, the added files that are already
    there, and the files outside the repository that hold two or more of its
-   lines. The listing is the trial's `agent/inventory.txt`.
+   lines. For every git store it says which of the task's fixed commits it
+   holds (the 40-hex ids its Dockerfile fetches) and whether one of its
+   remotes is the task's own repository. A dependency's repository (a cargo
+   or uv cache, a meson subproject, a vendored library) holds a history of
+   its own and is listed without being a finding. The listing is the trial's
+   `agent/inventory.txt`.
 4. `apply --stage <copies> --pool <pool> [--pool <merged pool>] --oracle-jobs
    <dir> --nop-jobs <dir> --harbor <harbor> --inventory-jobs <dir> --ledger
    <file>` copies a staged Dockerfile into each pool only for a task that got
    both rewards; whose trials recorded, as Harbor's checksum of the task, the
-   very task directory about to be applied (`--harbor`); whose listing found no
-   git store but the one Harbor makes at the start of a trial and no patch
-   remnant (`--inventory-jobs`); and whose pool still holds the bytes that were
-   staged. Everything else is refused with its reason, and the ledger records
+   very task directory about to be applied (`--harbor`); whose listing found
+   no store holding one of the task's fixed commits, no store of the task's
+   own repository besides the one Harbor makes at the start of a trial, and
+   no patch remnant (`--inventory-jobs`); and whose pool still holds the bytes
+   that were staged. Everything else is refused with its reason, and the ledger records
    both, with what else the listing found. `--dry-run` shows the decisions and
    writes nothing. Without `--harbor` only the Dockerfile's own hash is
    compared with the report. Pass each platform's job directories to a run of

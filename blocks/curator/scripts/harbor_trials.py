@@ -112,9 +112,10 @@ def inventory(jobs: Path, task: str, checksum: str | None = None) -> dict | None
         checksum: Harbor's checksum of the task as it stands; only listings of that task are read.
 
     Returns:
-        None when no listing of the task finished (its scan exited with 0); otherwise what the image holds
-        beyond Harbor's own baseline repository, counted by kind. `other_stores` and `remnants` are what a
-        repair of the image's git state was meant to remove; the rest are signs of other channels.
+        None when no listing of the task finished (its scan exited with 0); otherwise what the image holds,
+        counted by kind: `holds_fixed_commit`, `own_history`, `remnants` and `unchecked` are what a repair of
+        the image's git state was meant to remove, or could not be shown removed; the rest are signs of other
+        channels or of repositories that are not the task's (`other_stores`).
     """
     found = None
     for trial_dir, row in _results(jobs, task, "inventory"):
@@ -128,5 +129,8 @@ def inventory(jobs: Path, task: str, checksum: str | None = None) -> dict | None
         if listing["exit"] != 0:
             continue                                   # a scan that did not finish establishes nothing
         found = {key: len(listing[key]) for key in ("remnants", "touched_with_lines", "added_present", "outside") if listing[key]}
-        found.update({key: len(value) for key, value in _listing_reader().git_findings(listing).items()})
+        found.update({key: len(value) for key, value in _listing_reader().git_findings(listing).items() if key != "remnants"})
+        others = sum(1 for store in listing["stores"] if not store["baseline"] and not store["fixed"] and not store["own"])
+        if others:
+            found["other_stores"] = others            # repositories that are neither the baseline nor the task's own
     return found

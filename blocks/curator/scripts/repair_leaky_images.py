@@ -60,6 +60,11 @@ REMOVES = {
                "&& chown -R \"$owner\" .git\n",
 }
 SCHEMA = "legoflow.image_repairs.v1"
+# what a listing may still hold after the repair, and why each stops the pool from being changed
+REFUSED_BY_LISTING = (("unchecked", "a listing that does not say what its stores hold"),
+                      ("holds_fixed_commit", "the repaired image still holds the fixed commit"),
+                      ("own_history", "the repaired image still holds its repository's history"),
+                      ("remnants", "the repaired image still holds a patch remnant"))
 
 
 @functools.cache
@@ -197,8 +202,9 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
             Dockerfile's own hash is compared with the report.
         inventory_jobs: Harbor's job directory of the inventory agent's trials (image_inventory_agent.py beside
             this file), which lists what an image holds. Given it, a task is changed only when a listing of
-            the repaired image finished and found no git store but Harbor's own and no patch remnant. What
-            else a listing found is recorded under `inventory`. It needs `harbor`.
+            the repaired image finished and found no git store holding the fixed commit, no store of the
+            task's own repository besides the baseline, and no patch remnant. What else a listing found is
+            recorded under `inventory`. It needs `harbor`.
         tasks: the tasks to look at; every task of the report when None. A pool holds one language beside the
             merged pool, so one run names the tasks of one language and the ledger says nothing of the others.
 
@@ -238,10 +244,9 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
                 reason = "staged task differs from the one the trials ran on"
             elif not reason and inventory_jobs is not None:
                 listed = inventory(inventory_jobs, task, checksum)
-                if listed is None:
-                    reason = "no listing of the repaired image"
-                elif listed.get("other_stores") or listed.get("remnants"):
-                    reason = "the repaired image still holds git history or a patch remnant"
+                reason = "no listing of the repaired image"
+                if listed is not None:
+                    reason = next((text for key, text in REFUSED_BY_LISTING if listed.get(key)), "")
         states = {}
         for pool in pools:
             current = pool / task / "environment" / "Dockerfile"
@@ -320,7 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     applier.add_argument("--harbor", type=Path, help="Harbor's executable: with it, every trial must have recorded, as the task's checksum, "
                                                     "Harbor's checksum of the staged task that is about to be applied")
     applier.add_argument("--inventory-jobs", type=Path, help="the job directory of the inventory agent's trials: with it, a task is changed only "
-                                                           "when a listing of its repaired image found no git store but Harbor's own")
+                                                           "when a listing of its repaired image found no store holding the fixed commit, "
+                                                           "none of the task's own repository, and no patch remnant")
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
