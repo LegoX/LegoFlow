@@ -7,7 +7,7 @@ removes. It writes a listing to the trial's `agent/inventory.txt`, and `read_lis
 
 - every git store the image holds, with its number of commits, its HEAD, its remotes, which of the task's
   fixed commits it holds (`fixed_commits`, the 40-hex ids its Dockerfile fetches), and whether one of its
-  remotes is the task's own repository (`own_repositories`, the repositories its Dockerfile clones);
+  remotes is the task's own repository (`own_repositories`: the repository cloned into the task's directory);
 - the patch remnants: `*.orig`, `*.rej`, `bug.patch` and `repo.tar.gz` under the task's directory, and
   `bug.patch` and `repo.tar.gz` anywhere;
 - the files the reference change touches that hold a line it adds, the files it adds that are already there,
@@ -46,12 +46,13 @@ except ImportError:                                  # a host that only reads li
 
 WORD = re.compile(r"[A-Za-z_]{4,}")
 COMMIT = re.compile(r"\b[0-9a-f]{40}\b")
-CLONED = re.compile(r"(?:github\.com[:/]|gitlab\.com[:/]|bitbucket\.org[:/])([\w.-]+/[\w.-]+?)(?:\.git)?(?=[\s\"'])")
+CLONED = re.compile(r"(?:github\.com[:/]|gitlab\.com[:/]|bitbucket\.org[:/])([\w.-]+/[\w.-]+?)(?:\.git)?(?=[\s\"']|$)")
 UBIQUITOUS = re.compile(r"^(?:[#*]|//|import\b|from\b|package\b|using\b|require\b|include\b|endif\b|ifdef\b|ifndef\b)")
 SECTIONS = {"git stores:": "stores", "patch remnants": "remnants", "files the reference change touches": "touched_with_lines",
             "files the reference change adds that are already": "added_present", "files outside the directory": "outside"}
 
 INVENTORY = r"""REPO="$1"; ROOT="$2"; SCRATCH="$3"
+echo "== repository $REPO"
 echo "== git stores: store | commits | HEAD (author: subject) | remotes | fixed commits held | own"
 { find "$ROOT" -xdev -name .git -not -path '/proc/*' 2>/dev/null
   find "$ROOT" -xdev -type d -name objects -not -path '/proc/*' 2>/dev/null | while read -r dir; do parent=$(dirname "$dir"); [ -e "$parent/HEAD" ] && echo "$parent"; done
@@ -91,9 +92,35 @@ def fixed_commits(dockerfile: str) -> list[str]:
     return sorted(set(COMMIT.findall(dockerfile)))
 
 
+CLONE = re.compile(r"\bgit\s+clone\s+(.+)")
+OPTIONS_WITH_A_VALUE = {"--depth", "--branch", "-b", "--revision", "--jobs", "-j", "--shallow-since", "--shallow-exclude", "--template",
+                        "--reference", "--filter", "--server-option", "-o", "--upload-pack", "-u", "--config", "-c", "--separate-git-dir"}
+
+
 def own_repositories(dockerfile: str) -> set[str]:
-    """The repositories a task's Dockerfile clones, as `owner/repository`."""
-    return {match.lower() for match in CLONED.findall(dockerfile)}
+    """The task's own repository, as `owner/repository`: the one cloned into the directory the image ends in.
+    A second clone in the same Dockerfile (test binaries, a tool) is another repository, with another history."""
+    directory = Path(repository(dockerfile)).name
+    own = set()
+    for line in dockerfile.splitlines():
+        found = CLONE.search(line)
+        if not found:
+            continue
+        operands, skip = [], False
+        for word in found.group(1).split():
+            if skip:
+                skip = False
+            elif word in OPTIONS_WITH_A_VALUE:
+                skip = True
+            elif not word.startswith("-"):
+                operands.append(word)
+        if not operands:
+            continue
+        url = operands[0]
+        destination = operands[1] if len(operands) > 1 else url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        if Path(destination).name == directory:
+            own |= {match.lower() for match in CLONED.findall(url)}
+    return own
 
 
 def reference_lines(patch: str) -> list[str]:
@@ -140,11 +167,13 @@ def repository(dockerfile: str) -> str:
 def read_listing(text: str) -> dict:
     """What an inventory listing found: its git stores (the baseline marked as such, the fixed commits each holds,
     whether it is the task's own repository), the rest, and its exit code."""
-    found: dict = {"lines": None, "touched": None, "added": None, "exit": None, "stores": [], "remnants": [],
+    found: dict = {"repository": None, "lines": None, "touched": None, "added": None, "exit": None, "stores": [], "remnants": [],
                    "touched_with_lines": [], "added_present": [], "outside": []}
     section = None
     for line in text.splitlines():
-        if line.startswith("== exit "):
+        if line.startswith("== repository "):
+            found["repository"] = line[len("== repository "):].strip()
+        elif line.startswith("== exit "):
             found["exit"] = int(line.split()[-1])
         elif "line(s) of the reference change" in line:
             found.update(zip(("lines", "touched", "added"), [int(word) for word in line.replace(",", "").split() if word.isdigit()][:3] + [None] * 3))
@@ -180,8 +209,9 @@ def git_findings(found: dict) -> dict:
     kept = {}
     if holds := [store["store"] for store in stores if store.get("fixed")]:
         kept["holds_fixed_commit"] = holds
-    if own := [store["store"] for store in stores if not store["baseline"] and store.get("own")]:
-        kept["own_history"] = own
+    here = found["repository"]
+    if own := [store["store"] for store in stores if not store["baseline"] and (store.get("own") or here and store["store"] == f"{here}/.git")]:
+        kept["own_history"] = own                # a clone of the task's repository elsewhere, or its own .git not made anew
     if found["remnants"]:
         kept["remnants"] = found["remnants"]
     if unchecked := [store["store"] for store in stores if store.get("fixed") is None or store.get("own") is None]:
@@ -198,7 +228,7 @@ class InventoryAgent(BaseAgent):                     # type: ignore[misc,valid-t
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
 
     def version(self) -> str:
-        return "1.1.0"
+        return "1.1.1"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         return

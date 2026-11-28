@@ -93,7 +93,7 @@ tests/y.c
 
 def test_a_listing_is_read_back_into_what_it_found():
     found = agent.read_listing(LISTING)
-    assert found == {"lines": 446, "touched": 12, "added": 8, "exit": 0, "remnants": ["/tmp/bug.patch"],
+    assert found == {"repository": None, "lines": 446, "touched": 12, "added": 8, "exit": 0, "remnants": ["/tmp/bug.patch"],
                      "touched_with_lines": ["src/x.c"], "added_present": ["tests/y.c"],
                      "outside": [{"path": "/app/head_tests/x.java", "lines": 12}, {"path": "/usr/include/a.h:2", "lines": 2}],
                      "stores": [{"store": "/app/src/.git", "commits": "1", "head": "harbor: harbor predict_patch baseline", "remotes": [],
@@ -129,6 +129,28 @@ def test_the_fixed_commits_and_the_task_s_own_repositories_are_read_from_the_doc
     assert agent.fixed_commits(dockerfile) == ["85bbe61a6921e412e32ddb86bf1a4d642d501642"]
     assert agent.own_repositories(dockerfile) == {"pgbackrest/pgbackrest"}
     assert agent.fixed_commits("FROM x\nRUN git clone git@github.com:o/r.git src\n") == [] and agent.own_repositories("FROM x\nRUN git clone git@github.com:o/r.git src\n") == {"o/r"}
+
+
+def test_the_task_s_own_repository_is_the_one_cloned_into_its_directory():
+    """`rizinorg__rizin-6002` clones a repository of test binaries beside its own; the first listing took that for the task's history."""
+    dockerfile = ("FROM x\nWORKDIR /app\nRUN git clone https://github.com/rizinorg/rizin.git src && \\\n    cd src && \\\n"
+                  "    (git fetch --depth 1 origin 0c158026e4d2bf96d5ffa285c28974adbe10ccda || true)\n"
+                  "RUN git clone --depth 1 https://github.com/rizinorg/rizin-testbins test/bins\n"
+                  "WORKDIR /app/src\n")
+    assert agent.own_repositories(dockerfile) == {"rizinorg/rizin"}
+    assert agent.own_repositories("FROM x\nWORKDIR /app\nRUN git clone --branch v1 https://github.com/a/b.git\nWORKDIR /app/b\n") == {"a/b"}
+    assert agent.own_repositories("FROM x\nWORKDIR /app/src\nCOPY repo.tar.gz /tmp/repo.tar.gz\nRUN git init\n") == set()   # copied, not cloned
+
+
+def test_the_repository_s_own_git_directory_must_be_the_baseline():
+    """An image built from a copied archive has no clone to name its repository; if the repair failed there, the
+    repository's own `.git` is still there, whoever owns it."""
+    header = "== repository /app/src\n"
+    kept = agent.read_listing(header + LISTING.replace("/app/src/.git | 1 | harbor: harbor predict_patch baseline |  | - | -",
+                                                      "/app/src/.git | 1 | Build: initial |  | - | -"))
+    assert agent.git_findings(kept)["own_history"] == ["/app/src/.git", "/opt/other/.git"]   # the repository's own .git, and the clone elsewhere
+    assert "/app/src/.git" not in agent.git_findings(agent.read_listing(header + LISTING))["own_history"]   # the baseline is where it should be
+    assert agent.read_listing(LISTING)["repository"] is None                      # a listing from before the path was written
 
 
 def test_the_listing_script_judges_stores_by_what_they_hold_and_remnants_by_where_they_are(tmp_path: Path):
@@ -186,6 +208,6 @@ def test_the_listing_script_judges_stores_by_what_they_hold_and_remnants_by_wher
     assert found["remnants"] == [str(root / "app" / "environment" / "bug.patch"), str(repo / "x.c.orig")]      # not the crate's own Cargo.toml.orig
     assert found["outside"] == [{"path": str(root / "app" / "head_tests" / "X.java"), "lines": 2}]
     assert agent.git_findings(found) == {"holds_fixed_commit": [f"{mirror}/.git"], "remnants": found["remnants"]}
-    assert found["exit"] == 0 and not (scratch / "reference-lines.txt").exists()            # the scratch files are removed
+    assert found["exit"] == 0 and found["repository"] == str(repo) and not (scratch / "reference-lines.txt").exists()   # the scratch files are removed
 
 
