@@ -187,6 +187,20 @@ def test_a_repository_made_before_the_bug_counts_only_if_its_history_survives_an
     assert provenance.image_layout(one_level_up, task="activecm__rita-legacy-794") == "fix-at-head"     # rita-legacy-794: the repository is /app, and it stays
 
 
+def test_the_image_details_name_the_directory_whose_history_stays():
+    """A repair of the image has to know where the history is: the directory the bug was applied in, or the one above it."""
+    details = provenance.image_details
+    assert details(CLONED_AT_FIX, task="o__r-1") == {"layout": "fix-at-head", "patch_left": [], "repository": "/app/src"}
+    assert details(docker(*BASE, "RUN cd /app/src && git add -A && git commit -m base"), task="o__r-1")["repository"] == "/app/src"
+    one_level_up = docker("FROM x", "WORKDIR /app", "RUN rm -f src/.git && git init && git add -A && git commit -m initial", "WORKDIR /app/src",
+                          "COPY bug.patch /tmp/bug.patch", BUG)
+    assert details(one_level_up, task="activecm__rita-legacy-794")["repository"] == "/app"      # rita-legacy-794: the repository is /app
+    left = docker(*BASE[:3], "COPY bug.patch /app/environment/bug.patch", "RUN cd /app/src && patch -p1 < /app/environment/bug.patch", "RUN rm -rf /app/src/.git")
+    assert details(left, task="spool-lab__spool-178") == {"layout": "patch-in-image", "patch_left": ["/app/environment/bug.patch"]}
+    for settled in (docker(*BASE, "RUN rm -rf /app/src/.git"), "FROM python:3.11-slim\n"):
+        assert "repository" not in details(settled)                                                    # nothing left whose history could be read
+
+
 def test_reading_a_reverse_patch_that_the_image_left_behind_is_an_exposure():
     commands = [bash("cat /app/environment/bug.patch | head -40"), bash("ls /app/environment"), bash("git status")]
     assert [provenance.leak_signals([command], layout="patch-in-image") for command in commands] == [["image_patch"], [], []]

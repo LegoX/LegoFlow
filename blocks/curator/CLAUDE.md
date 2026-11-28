@@ -357,8 +357,41 @@ is in use. The skip file is passed automatically by every
 `artifacts/targeting/` and `artifacts/decontam/` are loop memory: a local
 run record that is never committed. `scripts/clean.sh` keeps them in both
 modes, so `--all` cannot wipe the hypothesis history. (Only
-`artifacts/attach/manifest.json` is tracked.) Both groups stay
+`artifacts/attach/manifest.json` and the repair ledger
+`artifacts/attach/image_repairs.json` are tracked.) Both groups stay
 disabled in the committed config; enable them per run profile only.
+
+## Images that keep the reference fix
+
+`import_legoflow_swe.py` skips a task whose image leaves the reference fix
+within the agent's reach: the repository's `.git` as the clone made it (HEAD is
+the fixed commit, so `git diff` prints the fix reversed), the buggy tree
+committed on top of it, or a copy of `bug.patch` among the files.
+`image_layout` in `scripts/sft_record_provenance.py` at the repository root
+reads which from the Dockerfile. The first attach came before that check and
+let 69 such tasks in (66, 2 and 1).
+
+`scripts/repair_leaky_images.py` repairs them and leaves the pool alone until
+the repair is validated:
+
+1. `stage --pool <pool> --out <copies>` writes a repaired copy of every such
+   task, with `RUN rm -rf <repository>/.git` appended after the last step, the
+   line most images already have, and any leftover copy of `bug.patch` removed.
+   `--recipe re-init` commits the buggy tree instead, for a task whose tests
+   need a repository. The report `repairs.json` lists every task looked at.
+2. Validate the copies with Harbor's `oracle` and `nop` agents (reward 1 and
+   reward 0, as in Step 3).
+3. `apply --stage <copies> --pool <pool> [--pool <merged pool>] --oracle-jobs
+   <dir> --nop-jobs <dir> --ledger <file>` copies a staged Dockerfile into each
+   pool only for a task that got both rewards and whose pool still holds the
+   bytes that were staged. Everything else is refused with its reason, and the
+   ledger records both. Pass each platform's job directories to a run of its
+   own: an image that builds under `linux/amd64` only is validated there.
+
+A task whose repaired image fails either check stays as it was. The Tracer's
+record admission still refuses a pass that took the fix from it. What an image
+compiled from the fixed source before `bug.patch` was applied is not removed
+by this tool.
 
 ## Downstream Agent Interface
 
@@ -405,6 +438,8 @@ artifacts/
 | `artifacts/swe_tasks/{lang}-cc/.legoflow-curator-create-batch/` | Per-batch state JSON used by `legoflow-curator create` for resume/dedup. |
 | `scripts/extract_verified_tasks.py` | Optional: merges all verified tasks into a flat `artifacts/merged_swe_tasks/` directory. |
 | `scripts/select_stratified_tasks.py` | Optional: writes a deterministic stratified sub-pool `artifacts/stratified_swe_tasks/` (difficulty bin × language strata, per-repo floor, √ quotas; knob `runtime_info.input.selection.count`). |
+| `scripts/repair_leaky_images.py` | Repairs task images that keep the reference fix in reach: `stage` repaired copies, validate with Oracle/NOP, `apply` the ones that passed (see *Images that keep the reference fix*). |
+| `artifacts/attach/image_repairs.json` | Ledger of every `apply` run: per task the rewards, the decision and the Dockerfile hashes before and after. |
 
 ## Coding Standards
 

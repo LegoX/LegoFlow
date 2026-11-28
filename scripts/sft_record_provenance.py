@@ -211,7 +211,8 @@ def image_layout(dockerfile: str, task: str = "") -> str:
 
 
 def image_details(dockerfile: str, task: str = "") -> dict:
-    """What a task's Dockerfile establishes: the layout (image_layout) and the reverse patches left in the image.
+    """What a task's Dockerfile establishes: the layout (image_layout), the reverse patches left in the image
+    (`patch_left`), and, where the repository's history stays, its directory (`repository`).
     Every event carries its place in the one sequence of commands, so that `rm -rf .git && git init` is read
     in order."""
     steps = _steps(dockerfile)
@@ -256,9 +257,9 @@ def image_details(dockerfile: str, task: str = "") -> dict:
             own = [(at_tick, empty) for at_tick, empty in commits if at_tick >= tick]
             if kind == "clone":
                 # any commit on top of the clone, an empty one included, leaves the fixed commit one revision back
-                return {"layout": "fix-in-history" if any(at_tick > last_bug for at_tick, _ in own) else "fix-at-head", "patch_left": []}
+                return {"layout": "fix-in-history" if any(at_tick > last_bug for at_tick, _ in own) else "fix-at-head", "patch_left": [], "repository": place}
             if any(at_tick <= last_bug and not empty for at_tick, empty in own):  # the fixed tree was committed before the bug was applied
-                return {"layout": "fix-at-head", "patch_left": []}
+                return {"layout": "fix-at-head", "patch_left": [], "repository": place}
 
     for tick, directory, address in clones:                              # a second clone that keeps its own history
         there = at(directory)
