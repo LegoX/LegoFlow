@@ -46,6 +46,9 @@ except ImportError:                                  # a host that only reads li
 
 WORD = re.compile(r"[A-Za-z_]{4,}")
 COMMIT = re.compile(r"\b[0-9a-f]{40}\b")
+# base64 characters per upload: one argument of a command is at most 128 KiB under linux/amd64, and a large
+# reference change is looked for through thousands of lines; a whole number of base64 groups, so a piece decodes alone
+PIECE = 96_000
 CLONED = re.compile(r"(?:github\.com[:/]|gitlab\.com[:/]|bitbucket\.org[:/])([\w.-]+/[\w.-]+?)(?:\.git)?(?=[\s\"']|$)")
 UBIQUITOUS = re.compile(r"^(?:[#*]|//|import\b|from\b|package\b|using\b|require\b|include\b|endif\b|ifdef\b|ifndef\b)")
 SECTIONS = {"git stores:": "stores", "patch remnants": "remnants", "files the reference change touches": "touched_with_lines",
@@ -228,7 +231,7 @@ class InventoryAgent(BaseAgent):                     # type: ignore[misc,valid-t
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
 
     def version(self) -> str:
-        return "1.1.1"
+        return "1.1.2"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         return
@@ -240,13 +243,21 @@ class InventoryAgent(BaseAgent):                     # type: ignore[misc,valid-t
         own = sorted(own_repositories(dockerfile))
         fixed = fixed_commits(dockerfile)
         touched, added = touched_paths(patch)
-        uploads = [f"echo {base64.b64encode(chr(10).join(lines).encode()).decode()} | base64 -d > /tmp/{name}"
-                   for name, lines in (("reference-lines.txt", reference_lines(patch)), ("touched-paths.txt", touched), ("added-paths.txt", added),
-                                       ("own-repos.txt", own), ("fixed-commits.txt", fixed))]
-        result = await environment.exec(command=" && ".join(uploads + [f"sh -c {shlex.quote(INVENTORY)} sh {repository(dockerfile)} / /tmp"]), user="root")   # `sh -c` gives its first operand to $0
-        if environment.is_mounted:
-            (self.logs_dir / "inventory.txt").touch()
-        (self.logs_dir / "inventory.txt").write_text(
-            f"== {len(reference_lines(patch))} line(s) of the reference change looked for, in {len(touched)} touched and {len(added)} added file(s); "
-            f"{len(fixed)} fixed commit(s) and {len(own)} own repositories read from the Dockerfile\n" + (result.stdout or "") + f"\n== exit {result.return_code}\n",
-            encoding="utf-8")
+        looked_for = reference_lines(patch)
+
+        def record(text: str) -> None:
+            if environment.is_mounted:
+                (self.logs_dir / "inventory.txt").touch()
+            (self.logs_dir / "inventory.txt").write_text(text, encoding="utf-8")
+
+        for name, lines in (("reference-lines.txt", looked_for), ("touched-paths.txt", touched), ("added-paths.txt", added),
+                            ("own-repos.txt", own), ("fixed-commits.txt", fixed)):
+            encoded = base64.b64encode(chr(10).join(lines).encode()).decode()
+            for start in range(0, max(len(encoded), 1), PIECE):             # an empty file is made too
+                sent = await environment.exec(command=f"echo {encoded[start:start + PIECE]} | base64 -d {'>' if start == 0 else '>>'} /tmp/{name}", user="root")
+                if sent.return_code != 0:                                    # a file that is not whole would make the listing say too little
+                    record(f"== exit {sent.return_code}\n")
+                    return
+        result = await environment.exec(command=f"sh -c {shlex.quote(INVENTORY)} sh {repository(dockerfile)} / /tmp", user="root")   # `sh -c` gives its first operand to $0
+        record(f"== {len(looked_for)} line(s) of the reference change looked for, in {len(touched)} touched and {len(added)} added file(s); "
+               f"{len(fixed)} fixed commit(s) and {len(own)} own repositories read from the Dockerfile\n" + (result.stdout or "") + f"\n== exit {result.return_code}\n")

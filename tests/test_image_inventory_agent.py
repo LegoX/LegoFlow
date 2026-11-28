@@ -9,10 +9,15 @@ repository is, and how a listing is read back.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import importlib.util
+import json
+import re
 import subprocess
 import shutil
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -209,5 +214,81 @@ def test_the_listing_script_judges_stores_by_what_they_hold_and_remnants_by_wher
     assert found["outside"] == [{"path": str(root / "app" / "head_tests" / "X.java"), "lines": 2}]
     assert agent.git_findings(found) == {"holds_fixed_commit": [f"{mirror}/.git"], "remnants": found["remnants"]}
     assert found["exit"] == 0 and found["repository"] == str(repo) and not (scratch / "reference-lines.txt").exists()   # the scratch files are removed
+
+
+class Environment:                                     # what the agent needs of Harbor's: exec, and whether its logs are mounted
+    """Every command is kept, in order. The command whose number is `refused` (counted from 1) is not accepted."""
+    is_mounted = False
+
+    def __init__(self, refused: int = 0) -> None:
+        self.commands: list[tuple[str, str | None]] = []
+        self.refused = refused
+
+    async def exec(self, command: str, user: str | None = None) -> types.SimpleNamespace:
+        self.commands.append((command, user))
+        if len(self.commands) == self.refused:
+            return types.SimpleNamespace(stdout="", return_code=1)
+        return types.SimpleNamespace(stdout="== repository /app/src\n", return_code=0)
+
+
+def a_task_with_a_large_reference_change(tmp_path: Path) -> tuple[Path, Path, str]:
+    """A trial directory as Harbor lays it out (the logs, and the config naming the task) for a task whose reference
+    change adds 1,500 distinct lines: more than one command can carry. Returns the trial, the task and the patch."""
+    lines = [f"assertThat(response.field{index}(requestBuilder)).isEqualTo(expectedValue{index})" for index in range(1500)]
+    patch = ("diff --git a/src/X.java b/src/X.java\nnew file mode 100644\n--- /dev/null\n+++ b/src/X.java\n@@ -0,0 +1,1500 @@\n"
+             + "".join(f"+{line}\n" for line in lines))
+    assert len(base64.b64encode(chr(10).join(agent.reference_lines(patch)).encode())) > 131072     # one command could not carry it
+    task, trial = tmp_path / "task", tmp_path / "trial"
+    for directory in ("solution", "environment"):
+        (task / directory).mkdir(parents=True)
+    (trial / "agent").mkdir(parents=True)
+    (trial / "config.json").write_text(json.dumps({"task": {"path": str(task)}}), encoding="utf-8")   # Harbor writes the task's directory beside the logs
+    (task / "solution" / "fix.patch").write_text(patch, encoding="utf-8")
+    (task / "environment" / "Dockerfile").write_text("FROM x\nWORKDIR /app/src\n", encoding="utf-8")
+    return trial, task, patch
+
+
+def list_with(environment: Environment, trial: Path) -> str:
+    """Run the agent once against the environment; what it wrote to the trial."""
+    listing = object.__new__(agent.InventoryAgent)             # Harbor's base class is not importable on a host that only reads listings
+    listing.logs_dir = trial / "agent"
+    asyncio.run(listing.run("", environment, None))
+    return (trial / "agent" / "inventory.txt").read_text(encoding="utf-8")
+
+
+def test_a_large_reference_change_is_uploaded_in_pieces_that_one_command_can_hold(tmp_path: Path):
+    """The lines looked for go into the container as one `echo <base64>` per file. `aws__aws-sdk-go-v2-1278`'s
+    reference change has 3,472 of them, and under linux/amd64 no single argument of a command is longer than
+    128 KiB: the upload failed with "argument list too long" and nothing was listed. A long list goes in pieces,
+    each a whole number of base64 groups, so that each piece decodes on its own."""
+    trial, task, patch = a_task_with_a_large_reference_change(tmp_path)
+    environment = Environment()
+    text = list_with(environment, trial)
+
+    assert all(len(command) < 131072 for command, _ in environment.commands), "no command may be longer than one argument may be under linux/amd64"
+    uploaded: dict[str, str] = {}
+    for command, user in environment.commands[:-1]:
+        piece, redirect, name = re.fullmatch(r"echo ([A-Za-z0-9+/=]*) \| base64 -d (>+) /tmp/([\w.-]+)", command).groups()
+        assert user == "root" and len(piece) % 4 == 0                       # a whole number of base64 groups
+        uploaded[name] = (uploaded.get(name, "") if redirect == ">>" else "") + piece
+    dockerfile = (task / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    touched, added = agent.touched_paths(patch)
+    expected = {"reference-lines.txt": agent.reference_lines(patch), "touched-paths.txt": touched, "added-paths.txt": added,
+                "own-repos.txt": agent.own_repositories(dockerfile), "fixed-commits.txt": agent.fixed_commits(dockerfile)}
+    assert {name: base64.b64decode(pieces).decode() for name, pieces in uploaded.items()} == {name: chr(10).join(lines) for name, lines in expected.items()}
+    assert sum(1 for command, _ in environment.commands[:-1] if command.endswith("/tmp/reference-lines.txt")) > 1
+    assert environment.commands[-1][0].startswith("sh -c ")                   # the listing itself comes once the files are there
+    assert text.startswith(f"== {len(agent.reference_lines(patch))} line(s)") and text.endswith("== exit 0\n")
+
+
+def test_a_file_that_did_not_arrive_whole_stops_before_the_listing(tmp_path: Path):
+    """A list of lines cut short would make the listing say too little, and a repaired image pass for want of
+    looking. When a piece is not accepted, the trial records that exit and nothing is listed."""
+    trial, _, _ = a_task_with_a_large_reference_change(tmp_path)
+    environment = Environment(refused=2)                                     # the second piece of the first file
+    text = list_with(environment, trial)
+
+    assert not any(command.startswith("sh -c ") for command, _ in environment.commands)
+    assert len(environment.commands) == 2 and agent.read_listing(text)["exit"] == 1
 
 
