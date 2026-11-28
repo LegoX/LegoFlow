@@ -7,9 +7,10 @@ Trainer can use, and that tendency depends on the language, the scaffold that ro
 the platform it runs on. A cell with few repositories behind it says little, so its rate is
 backed off to the wider cell it sits in.
 
-  usable     a trial that solved the task and whose record passes the integrity checks
+  usable     a trial that solved the task and passes the integrity checks
              (scripts/sft_record_provenance.py: not a no-op, and its fix neither read from the task
-             image nor fetched from the upstream repository)
+             image nor fetched from the upstream repository), on a task image that settles whether the
+             fix was within reach; a pass on an image that does not is not counted as usable
   assigned   a task rolled out once under one scaffold, however many trials Harbor needed for it;
              solved and measured when any of those trials was
   rate       (1 + usable) / (2 + assigned) in a cell, taken from the narrowest cell that at
@@ -130,7 +131,8 @@ def trial_rows(job_dirs: list[Path], tasks_dir: Path | None) -> list[dict]:
                     language = ""
             trials.append({"task": task, "scaffold": scaffold_of((config.get("agent") or {}).get("import_path")),
                            "platform": platform_of(config.get("environment") or {}), "language": language,
-                           "usable": integrity["solved"] and not integrity["problems"], "solved": integrity["solved"],
+                           "usable": integrity["solved"] and not integrity["problems"] and integrity["layout"] != "unverified",
+                           "solved": integrity["solved"], "layout": integrity["layout"],
                            "measured": ((record.get("verifier_result") or {}).get("rewards") or {}).get("reward") is not None,
                            "job": job_dir.name})
     return trials

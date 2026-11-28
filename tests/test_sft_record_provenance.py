@@ -113,7 +113,7 @@ def test_the_image_layout_says_whether_the_reference_fix_is_reachable_from_the_c
     unknown_form = docker("FROM x", "WORKDIR /app", CLONE, "RUN cd /app/src && patch -p1 -i bug.patch", "RUN rm -rf /app/src/.git")
     assert provenance.image_layout(unknown_form) == "unverified"      # a repository whose bug step is not recognised
     assert provenance.image_layout("FROM x\nRUN pip install r\n") == "other" and provenance.image_layout(docker(*BASE[:4])) == "unverified"
-    assert provenance.task_layout(Path("/tmp/does-not-exist-anywhere")) == provenance.task_layout(None) == "harbor-base"   # no Dockerfile to read
+    assert provenance.task_layout(Path("/tmp/does-not-exist-anywhere")) == provenance.task_layout(None) == "unknown"     # no Dockerfile to read: not known to be clean
 
 
 def bash(command: str) -> dict:
@@ -150,11 +150,95 @@ def test_signals_name_where_the_fix_could_have_come_from():
     assert provenance.leak_signals(fetch) == []                                                          # no task named: nothing to compare the address with
 
 
+def test_the_image_layout_reads_the_cases_an_independent_review_found_it_getting_wrong():
+    """Each line below is a pool task whose Dockerfile the classifier misread: a deletion that precedes the
+    bug, a reverse patch left in the image, a base image inherited from the task's own build, a clone reached
+    through a symlink, a second clone of somebody else's repository, a bug applied from a filtered copy."""
+    deleted_first = docker("FROM x", "WORKDIR /app", CLONE, "RUN git reset --hard", "RUN rm -rf /app/src/.git", "COPY bug.patch /tmp/bug.patch", BUG)
+    assert provenance.image_layout(deleted_first, task="systemd__systemd-41117") == "harbor-base"       # systemd-41117
+    patch_left = docker(*BASE[:3], "COPY bug.patch /app/environment/bug.patch", "RUN cd /app/src && patch -p1 < /app/environment/bug.patch",
+                        "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(patch_left, task="spool-lab__spool-178") == "patch-in-image"      # spool-178: the reverse of the fix stays in the image
+    assert provenance.image_layout(docker(*patch_left.splitlines(), "RUN rm -f /app/environment/bug.patch"), task="spool-lab__spool-178") == "harbor-base"
+    assert provenance.image_layout(docker("FROM apache__pinot-10995-base:latest", "WORKDIR /app/src"), task="apache__pinot-10995") == "unverified"
+    assert provenance.image_layout("FROM python:3.11-slim\n", task="o__r-1") == "other"                # no repository, nothing inherited from the task
+    through_a_link = docker("FROM x", "WORKDIR /app", "RUN git clone https://github.com/a8m/envsubst.git /app/gopath/src/github.com/a8m/envsubst",
+                            "RUN ln -s /app/gopath/src/github.com/a8m/envsubst /app/src", "WORKDIR /app/src", "COPY bug.patch /tmp/bug.patch", BUG,
+                            "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(through_a_link, task="a8m__envsubst-3") == "harbor-base"          # envsubst-3
+    somebody_else = docker(*BASE, "RUN git clone --depth 1 https://github.com/google/googletest.git extern/googletest", "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(somebody_else, task="CLIUtils__CLI11-242") == "harbor-base"       # CLI11-242
+    assert provenance.image_layout(somebody_else) == "unverified"                                     # no task named: a second clone is not trusted
+    filtered = docker("FROM x", "WORKDIR /app", CLONE, "COPY bug.patch /tmp/bug.patch",
+                      "RUN awk '{print}' /tmp/bug.patch > /tmp/text_only.patch && rm /tmp/bug.patch", "RUN cd /app/src && patch -p1 -f < /tmp/text_only.patch",
+                      "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(filtered, task="netatalk__netatalk-1813") == "harbor-base"       # netatalk-1813: how the bug was applied is not recognised, the history is seen to go
+    committed_again_before_the_bug = docker(*BASE[:3], "RUN cd /app/src && rm -rf .git && git init && git add -A && git commit -m base",
+                                             "COPY bug.patch /tmp/bug.patch", BUG)
+    assert provenance.image_layout(committed_again_before_the_bug, task="o__r-1") == "fix-at-head"  # the fixed tree committed, then the bug applied on top
+
+
+def test_a_repository_made_before_the_bug_counts_only_if_its_history_survives_and_wherever_it_sits():
+    committed_then_deleted = docker(*BASE[:3], "RUN cd /app/src && git init && git add -A && git commit -m initial", "COPY bug.patch /tmp/bug.patch", BUG,
+                                    "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(committed_then_deleted, task="apache__kafka-21495") == "harbor-base"    # kafka-21495: committed, then the history deleted
+    one_level_up = docker("FROM x", "WORKDIR /app", "RUN rm -f src/.git && git init && git add -A && git commit -m initial", "WORKDIR /app/src",
+                          "COPY bug.patch /tmp/bug.patch", BUG, "RUN rm -rf /app/src/.git")
+    assert provenance.image_layout(one_level_up, task="activecm__rita-legacy-794") == "fix-at-head"     # rita-legacy-794: the repository is /app, and it stays
+
+
+def test_reading_a_reverse_patch_that_the_image_left_behind_is_an_exposure():
+    commands = [bash("cat /app/environment/bug.patch | head -40"), bash("ls /app/environment"), bash("git status")]
+    assert [provenance.leak_signals([command], layout="patch-in-image") for command in commands] == [["image_patch"], [], []]
+
+
 def test_on_an_image_that_commits_the_bug_on_top_of_the_fix_the_history_is_the_exposure():
     commands = [bash("git diff --stat && git diff -- src/x.c"), bash("git show HEAD~1 -- src/x.c | head -80"), bash("git log -p -2")]
     assert [provenance.leak_signals([command], layout="fix-in-history") for command in commands] == [[], ["image_file"], ["image_file"]]
     assert provenance.leak_signals(commands, layout="fix-at-head") == ["image_diff", "image_file"]
     assert provenance.leak_signals(commands, layout="harbor-base") == []
+
+
+def test_reading_what_the_image_compiled_from_the_fixed_source_is_an_exposure():
+    """The curator's images build the source before applying bug.patch, and most never clean up afterwards:
+    class files, bundles, bytecode and test binaries made from the fixed source stay in the image. In 40 of
+    the passes a pattern detector had called clean, an independent reader found the agent reading one before
+    it had written or built anything."""
+    reads = [
+        "javap -p -c -constants -classpath lib/build/classes/java/main 'com.diffplug.spotless.java.ImportSorterImpl'",
+        "python3 - <<'EOF'\nimport marshal, dis\nfor p in ['docling/datamodel/__pycache__/base_models.cpython-312.pyc']:\n    with open(p, 'rb') as f:\n        f.read(16); code = marshal.load(f)\n    dis.dis(code)\nEOF",
+        "cat dist/serializers.js dist/serializers.d.ts",
+        "strings -n 6 target/debug/deps/wick_package_types_integration-96aa0ba63490a558 | grep -i package",
+        "grep -ril mrle build | head; strings build/src/libvsag.so | grep -i mrle",
+        "for f in core/target/classes/com/graphhopper/util/Instruction.class; do echo == $f ==; strings $f; done",
+        "cd /app/src/out/client/src/features/lightspeed/utils && cat scanner.d.ts && cat scanner.js",
+        "readelf --debug-dump=info src/common/tests/iconv/test_common-convert.o | head -80",
+    ]
+    for command in reads:
+        assert provenance.leak_signals([bash("ls -la && git status"), bash(command)], task="o__r-1") == ["compiled_fix"], command
+    # what the agent compiled itself is its own work: read after it built, or after it had written something
+    built_first = [bash("ls"), bash("mvn -q compile"), bash("javap -p -classpath target/classes org.adoptopenjdk.jitwatch.process.compiler.ICompiler")]
+    wrote_first = [bash("ls"), {"name": "Edit", "parameters": {"file_path": "a.c", "old_string": "x", "new_string": "y"}, "writes": True}, bash("cat dist/serializers.js")]
+    assert provenance.leak_signals(built_first, task="o__r-1") == [] and provenance.leak_signals(wrote_first, task="o__r-1") == []
+    for command in ["sed -n '1,40p' /app/src/dist/async.js", "cat build/tools/setupTools.js build/engines/startpage/startpage.js"]:
+        assert provenance.leak_signals([bash("ls"), bash(command)], task="o__r-1") == ["compiled_fix"], command
+    # source files and logs are not compiled output, a listing shows no content, a dependency's compiled code is
+    # not this task's fix, and a tool merely named, or a pattern spelled between quotes, is not a read
+    for harmless in ["cat src/serializer.ts", "cat build.log", "ls -la dist target", "grep -rn TODO src build-tools", "find . -name '*.pyc' | head",
+                     "which jar javap java python3; java -version",
+                     "cat /app/src/node_modules/@xviz/parser/dist/es6/parsers/parse-stream-message.js",
+                     "grep -rn 'export type' -A 40 /app/src/node_modules/ai/dist/index.d.ts | head -80",
+                     "cd /tmp && javap -classpath /root/.m2/repository/org/apache/flink/flink-table-common/1.13.5/flink-table-common-1.13.5.jar org.apache.flink.table.catalog.Column",
+                     "cd /tmp && javap -classpath ~/.m2/repository/org/springframework/spring-web/5.2.20.RELEASE/spring-web-5.2.20.RELEASE.jar org.springframework.http.converter.AbstractHttpMessageConverter",
+                     "cat /app/src/jest.config.js /app/src/tsconfig.node.json /app/src/tsconfig.json",
+                     "grep -rn dski02_c /app/src/cspice /app/src/build 2>/dev/null | grep -v '\\.pyc' | head -50",
+                     "grep -rn minority /app/src/rts/ /app/src/lib/ 2>/dev/null | grep -v '\\.o:' | head -40",
+                     "cat target/debug/deps/mla-912ca9ca9ec05406.d"]:
+        assert provenance.leak_signals([bash("ls"), bash(harmless)], task="o__r-1") == [], harmless
+    # naming a build tool in a search, or installing dependencies, is not building the project
+    exploring = [bash("ls"), bash("grep -rn GLOB /app/src/src/CMakeLists.txt /app/src/cmake/*"), bash("cat /app/src/setup.py /app/src/tox.ini"),
+                 bash("pnpm install --offline --lockfile-only"), bash("grep -rn vmOptions /app/src --include=*.gradle"), bash("sed -n '1,40p' /app/src/dist/async.js")]
+    assert provenance.leak_signals(exploring, task="o__r-1") == ["compiled_fix"]
 
 
 def test_integrity_reads_the_final_patch_by_the_image_the_task_ran_on():

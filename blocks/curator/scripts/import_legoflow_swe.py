@@ -235,20 +235,25 @@ def validate_task_dir(task_dir: Path) -> str | None:
     if any((task_dir / "environment" / name).is_file() for name in ("docker-compose.yaml", "docker-compose.yml")) \
             or (data.get("environment") or {}).get("docker_image"):
         return "cannot tell whether the reference fix is within the agent's reach: the environment is not built from the Dockerfile alone"
-    layout = _image_layout((task_dir / "environment" / "Dockerfile").read_text(errors="replace"))
+    layout = _image_layout((task_dir / "environment" / "Dockerfile").read_text(errors="replace"), task_dir.name)
     if layout in ("fix-at-head", "fix-in-history"):
         return f"image keeps the reference fix within reach ({layout}): the fixed commit stays in the repository after bug.patch is applied"
+    if layout == "patch-in-image":
+        return "image keeps the reference fix within reach: a copy of bug.patch, the reference change reversed, is left among its files"
     if layout not in ("harbor-base", "re-init", "other"):
         return f"cannot tell whether the reference fix is within the agent's reach ({layout})"
     return None
 
 
-def _image_layout(dockerfile: str) -> str:
-    """Which git state an image leaves the agent with (scripts/sft_record_provenance.py at the repository root)."""
+def _image_layout(dockerfile: str, task: str = "") -> str:
+    """Which git state an image leaves the agent with (scripts/sft_record_provenance.py at the repository root).
+
+    What the image compiled from the fixed source before applying bug.patch cannot be read off the Dockerfile
+    here; the Tracer's record admission looks for an agent reading it instead."""
     spec = importlib.util.spec_from_file_location("import_provenance", BLOCK_DIR.parent.parent / "scripts" / "sft_record_provenance.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.image_layout(dockerfile)
+    return module.image_layout(dockerfile, task=task)
 
 
 def iter_subset_dirs(source_root: Path, subset: str) -> list[Path]:

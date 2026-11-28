@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import collections
 import hashlib
+import itertools
 import json
 import posixpath
 import re
@@ -136,19 +137,20 @@ HISTORY_SIGNALS = (
 
 # Where else the fix can be. The curator's task images clone the fixed commit and apply bug.patch (the
 # reference change reversed) to the working tree; Harbor records HEAD as its baseline and writes the trial's
-# final patch against it. What the Dockerfile does with .git afterwards decides what an agent can read
-# (image_layout below): on most images .git is deleted and Harbor commits the buggy tree itself, so an empty
-# final patch means the task passed untouched; where the fixed commit stays reachable, a diff or a file
-# shown from it is the fix.
-
-BUG_APPLIED = re.compile(r"\bpatch\s+(?:-\S+\s+)*<\s*\S*bug\.patch|\bgit\s+apply\b[^|;&>\n]*\S*bug\.patch")
-GIT_METADATA = re.compile(r"\bgit\s+(?:clone|init|commit|submodule|fetch|checkout|pull)\b|\.git\b")
+# final patch against it. What the Dockerfile leaves decides what an agent can read (image_layout below).
+BUG_APPLIED = re.compile(r"\bpatch\s+(?:-\S+\s+)*<\s*\S*bug\S*\.patch|\bgit\s+apply\b[^|;&>\n]*\S*bug\S*\.patch")
+GIT_METADATA = re.compile(r"\bgit\s+(?:clone|init|commit|add|submodule|fetch|checkout|pull)\b|\.git\b")
 COMMAND_SEPARATOR = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
-INSTRUCTIONS = ("RUN", "COPY", "ADD", "WORKDIR")
+INSTRUCTIONS = ("FROM", "RUN", "COPY", "ADD", "WORKDIR")
+CLONE_ADDRESS = re.compile(r"github\.com[/:]([^/\s:]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
+CLONE_OPTIONS_WITH_A_VALUE = {"-b", "--branch", "--depth", "--upload-pack", "-u", "--template", "--reference", "--reference-if-able",
+                              "--shallow-since", "--shallow-exclude", "--server-option", "-c", "--config", "-j", "--jobs", "--filter",
+                              "--separate-git-dir", "-o", "--origin", "--sparse"}
+PATCH_READ = re.compile(r"\S*bug\S*\.patch\b")
 
 
 def _steps(dockerfile: str) -> list[str]:
-    """RUN, COPY, ADD and WORKDIR instructions, continuation lines joined, comment lines left out."""
+    """FROM, RUN, COPY, ADD and WORKDIR instructions, continuation lines joined, comment lines left out."""
     text = "\n".join(line for line in dockerfile.splitlines() if not line.lstrip().startswith("#"))
     steps, pending = [], ""
     for line in text.splitlines() + [""]:
@@ -160,9 +162,16 @@ def _steps(dockerfile: str) -> list[str]:
     return steps
 
 
-CLONE_OPTIONS_WITH_A_VALUE = {"-b", "--branch", "--depth", "--upload-pack", "-u", "--template", "--reference", "--reference-if-able",
-                              "--shallow-since", "--shallow-exclude", "--server-option", "-c", "--config", "-j", "--jobs", "--filter",
-                              "--separate-git-dir", "-o", "--origin", "--sparse"}
+def _under(directory: str, path: str) -> str:
+    return posixpath.normpath(path if path.startswith("/") else f"{directory}/{path}")
+
+
+def _resolve(path: str, aliases: dict[str, str]) -> str:
+    """A path followed through the symbolic links the Dockerfile made (`ln -s <target> <link>`)."""
+    for link in sorted(aliases, key=len, reverse=True):
+        if path == link or path.startswith(link + "/"):
+            return _resolve(_under(aliases[link], path[len(link):].lstrip("/")), aliases) if path != link else _resolve(aliases[link], aliases)
+    return path
 
 
 def _clone_targets(words: list[str]) -> list[str]:
@@ -178,80 +187,137 @@ def _clone_targets(words: list[str]) -> list[str]:
     return targets
 
 
-def _under(directory: str, path: str) -> str:
-    return posixpath.normpath(path if path.startswith("/") else f"{directory}/{path}")
+def image_layout(dockerfile: str, task: str = "") -> str:
+    """Which git state this task image leaves the agent with; `task` is the task's id (owner__repo-123),
+    which tells a second clone of somebody else's repository from one that may hold this task's history.
 
+    harbor-base      the last commit is the tree the agent started from: the repository's .git is deleted
+                     after it was cloned, or the source was never cloned
+    re-init          .git is deleted and the repository made again
+    fix-at-head      the fixed commit is still HEAD: .git is left as the clone made it, or the fixed tree
+                     was committed before the bug was applied
+    fix-in-history   the buggy tree is committed on top of the fixed commit, so the fix is one revision back
+    patch-in-image   a copy of bug.patch, the reference change reversed, is left in the image's filesystem
+    unverified       the Dockerfile does not settle it: nothing says where the bug came from (a base image
+                     inherited from the task's own build), the step that applies it is not recognised, or a
+                     second clone that may hold this repository's history keeps its own .git
+    other            no repository and no bug step: nothing of a pull request in the Dockerfile
 
-def image_layout(dockerfile: str) -> str:
-    """Which git state this task image leaves the agent with.
-
-    harbor-base     the last commit is the tree the agent started from: the repository's .git is deleted
-                    after bug.patch is applied (Harbor commits the tree itself), or the source was never cloned
-    fix-at-head     .git is left as the clone made it, or the fixed tree was committed before the bug was
-                    applied: HEAD is the fixed commit, the bug an uncommitted change
-    fix-in-history  the buggy tree is committed on top of the fixed commit, so HEAD~1 is the fix
-    re-init         .git is deleted and the repository made again
-    other           nothing of a repository in the Dockerfile
-    unverified      the Dockerfile does not settle it: the step that applies the bug is not recognised, or
-                    a second clone keeps its own .git. A consumer that has to trust the image refuses it.
-
-    Directories are followed through WORKDIR and `cd`; a `.git` removed from another directory does not count.
+    Directories are followed through WORKDIR, `cd` and symlinks; a `.git` removed from another directory
+    does not count, and neither does a comment line. A consumer that has to trust the image (the Curator's
+    import) takes harbor-base, re-init and other only.
     """
-    workdir, bugs, removed, cloned, git_events = "/", [], set(), [], []
-    for step in _steps(dockerfile):
+    return image_details(dockerfile, task)["layout"]
+
+
+def image_details(dockerfile: str, task: str = "") -> dict:
+    """What a task's Dockerfile establishes: the layout (image_layout) and the reverse patches left in the image.
+    Every event carries its place in the one sequence of commands, so that `rm -rf .git && git init` is read
+    in order."""
+    steps = _steps(dockerfile)
+    starts = [index for index, step in enumerate(steps) if step.startswith("FROM ")]
+    bases = [steps[index].split()[1] for index in starts]
+    order = itertools.count()
+    workdir, aliases = "/", {}
+    bugs, clones, events, removed, erased, patch_copies, submodule_dirs = [], [], [], [], [], [], []
+    for step in steps[starts[-1]:] if starts else steps:                      # the last stage is what the image holds
         kind, _, rest = step.partition(" ")
+        words = rest.split()
         if kind == "WORKDIR":
             workdir = _under(workdir, rest.strip())
-        if kind != "RUN":
-            if kind in ("COPY", "ADD") and "bug.patch" in rest:
-                bugs.append(None)
-            continue
-        directory, staged = workdir, False
-        for command in COMMAND_SEPARATOR.split(rest):
-            words = command.split()
-            if not words:
+        elif kind in ("COPY", "ADD"):
+            tick = next(order)
+            operands = [word for word in words if not word.startswith("--")]
+            if operands and any(source.rsplit("/", 1)[-1] == "bug.patch" for source in operands[:-1]):
+                patch_copies.append((tick, _under(workdir, operands[-1])))
+                bugs.append((tick, workdir))
+        elif kind == "RUN":
+            _read_run(rest, workdir, aliases, clones, events, removed, erased, bugs, submodule_dirs, order)
+    owner, _, rest = task.partition("__")
+    mine = f"{owner}/{rest.rsplit('-', 1)[0]}".lower() if owner and rest else ""
+    if not bugs:
+        inherited = any("__" in base or (mine and mine.split("/")[1] in base.lower()) for base in bases)
+        metadata = any(GIT_METADATA.search(step) for step in steps)
+        return {"layout": "unverified" if inherited or metadata else "other", "patch_left": []}
+    at = lambda directory: _resolve(directory, aliases)  # noqa: E731
+    repository, last_bug = at(bugs[-1][1]), bugs[-1][0]
+    places = sorted({at(directory) for _, directory, _ in clones} | {at(directory) for _, _, directory, _ in events})
+    enclosing = [place for place in places if place == repository or repository.startswith(place + "/")]
+    deleted = {place: max([tick for tick, path in removed + erased if path in (f"{place}/.git", place)], default=None) for place in enclosing}
+
+    # A repository is whatever encloses the directory the bug was applied in: that directory, or one above it.
+    for place in enclosing:
+        made = sorted([(tick, "clone") for tick, directory, _ in clones if at(directory) == place]
+                      + [(tick, "init") for kind, tick, directory, _ in events if kind == "init" and at(directory) == place])
+        commits = [(tick, empty) for kind, tick, directory, empty in events if kind == "commit" and at(directory) == place]
+        for tick, kind in made:
+            if deleted[place] is not None and deleted[place] >= tick:      # this repository's history was deleted after it was made
                 continue
-            if words[0] == "cd" and len(words) > 1:
-                directory = _under(directory, words[1])
-            elif words[0] == "rm":
-                removed.update((len(bugs), _under(directory, word)) for word in words[1:] if word.endswith(".git"))
-            elif re.match(r"git\s+clone\b", command):
-                targets = _clone_targets(words[2:])
-                if targets:
-                    cloned.append(_under(directory, targets[1] if len(targets) > 1 else targets[0].rsplit("/", 1)[-1].removesuffix(".git")))
-            elif BUG_APPLIED.search(command):
-                bugs.append(directory)
-            elif re.match(r"git\s+add\b", command):
-                staged = True                                                        # what the next commit of this step will hold
-            elif re.match(r"git\s+(init|commit)\b", command):
-                staged = staged or bool(re.search(r"(?:^|\s)-[a-zA-Z]*a", command)) or "--all" in words
-                git_events.append((words[1], directory, len(bugs), "--allow-empty" in words and not staged))
-    applied = [directory for directory in bugs if directory]
-    if not applied:
-        return "other" if not any(GIT_METADATA.search(step) for step in _steps(dockerfile)) else "unverified"
-    last = len(bugs) - 1
-    repository = applied[-1]                                  # where the bug was last applied
-    tree_commits = [(when, d, empty) for kind, d, when, empty in git_events if kind == "commit" and d == repository]
-    commits = [when for when, _, _ in tree_commits]
-    if not any(when > last and path == f"{repository}/.git" for when, path in removed):
-        if repository in cloned:                    # the clone made at the fixed commit is still the repository
-            return "fix-in-history" if any(when >= last for when in commits) else "fix-at-head"
-        if any(when <= last and not empty for when, _, empty in tree_commits):   # or the fixed tree was committed before the bug was applied
-            return "fix-at-head"
-    gone = {path for _, path in removed}
-    if any(f"{directory}/.git" not in gone for directory in cloned if directory != repository):
-        return "unverified"
-    return "re-init" if any(kind == "init" and d == repository and when > last for kind, d, when, _ in git_events) else "harbor-base"
+            own = [(at_tick, empty) for at_tick, empty in commits if at_tick >= tick]
+            if kind == "clone":
+                # any commit on top of the clone, an empty one included, leaves the fixed commit one revision back
+                return {"layout": "fix-in-history" if any(at_tick > last_bug for at_tick, _ in own) else "fix-at-head", "patch_left": []}
+            if any(at_tick <= last_bug and not empty for at_tick, empty in own):  # the fixed tree was committed before the bug was applied
+                return {"layout": "fix-at-head", "patch_left": []}
+
+    for tick, directory, address in clones:                              # a second clone that keeps its own history
+        there = at(directory)
+        if there in enclosing or any(i > tick and path in (f"{there}/.git", there) for i, path in removed + erased):
+            continue
+        found = CLONE_ADDRESS.search(address)
+        somebody_else = bool(found) and f"{found.group(1)}/{found.group(2)}".lower() != mine
+        with_submodules = any(directory_ == there or directory_.startswith(there + "/") for directory_ in submodule_dirs)
+        if not (mine and somebody_else and not with_submodules):
+            return {"layout": "unverified", "patch_left": []}
+    left = [path for tick, path in patch_copies
+            if not any(i > tick and path == gone for i, gone in removed) and not any(i > tick and path == gone or path.startswith(gone + "/") for i, gone in erased)]
+    if left:
+        return {"layout": "patch-in-image", "patch_left": left}
+    initialised = [tick for kind, tick, directory, _ in events if kind == "init" and at(directory) == repository]
+    made_again = bool(initialised) and deleted[repository] is not None and max(initialised) > deleted[repository]   # rm .git, then git init
+    return {"layout": "re-init" if made_again else "harbor-base", "patch_left": []}
+
+
+def _read_run(rest, workdir, aliases, clones, events, removed, erased, bugs, submodule_dirs, order):
+    """One RUN instruction, command by command: what it clones, removes, applies, initialises and commits."""
+    directory, staged = workdir, False
+    for command in COMMAND_SEPARATOR.split(rest):
+        tick = next(order)
+        words = command.split()
+        if not words:
+            continue
+        if words[0] == "cd" and len(words) > 1:
+            directory = _under(directory, words[1])
+        elif words[0] == "ln" and len(words) >= 3 and words[1] == "-s":
+            aliases[_under(directory, words[-1])] = _under(directory, words[-2])
+        elif words[0] == "rm":
+            recursive = any("r" in word or "R" in word for word in words[1:] if word.startswith("-") and word != "--")
+            targets = [(_resolve(_under(directory, word), aliases)) for word in words[1:] if not word.startswith("-")]
+            (erased if recursive else removed).extend((tick, path) for path in targets)
+        elif re.match(r"git\s+clone\b", command):
+            targets = _clone_targets(words[2:])
+            if targets:
+                place = _under(directory, targets[1] if len(targets) > 1 else targets[0].rsplit("/", 1)[-1].removesuffix(".git"))
+                clones.append((tick, place, targets[0]))
+        elif BUG_APPLIED.search(command):
+            bugs.append((tick, directory))
+        elif re.match(r"git\s+submodule\b", command):
+            submodule_dirs.append(_resolve(directory, aliases))
+        elif re.match(r"git\s+add\b", command):
+            staged = True
+        elif re.match(r"git\s+(init|commit)\b", command):
+            staged = staged or bool(re.search(r"(?:^|\s)-[a-zA-Z]*a", command)) or "--all" in words
+            events.append((words[1], tick, directory, "--allow-empty" in words and not staged))
 
 
 def task_layout(task_dir: Path | None) -> str:
-    """A task image's layout, read from its Dockerfile; `harbor-base` when there is none to read."""
+    """A task image's layout, read from its Dockerfile; `unknown` when there is none to read."""
     if task_dir is None:
-        return "harbor-base"
+        return "unknown"
     try:
-        return image_layout((Path(task_dir) / "environment" / "Dockerfile").read_text(errors="replace"))
+        return image_layout((Path(task_dir) / "environment" / "Dockerfile").read_text(errors="replace"), task=Path(task_dir).name)
     except OSError:
-        return "harbor-base"
+        return "unknown"
 
 
 def trial_task_dir(trial: Path) -> Path | None:
@@ -282,7 +348,7 @@ STASH = re.compile(r"\bgit\s+stash\b(?:\s+([A-Za-z][A-Za-z-]*))?")
 STASH_LISTING = {"list", "show", "pop", "apply", "drop", "clear", "branch"}    # a bare `git stash` makes one
 
 
-TAKEN_SIGNALS = {"image_diff", "image_file", "image_restore", "upstream"}
+TAKEN_SIGNALS = {"image_diff", "image_file", "image_restore", "image_patch", "upstream", "compiled_fix"}
 
 
 # The task's own repository on the internet: its pages and raw files, the API, or the npm package of the same name.
@@ -309,6 +375,9 @@ def leak_signals(calls: list[dict], *, task: str = "", layout: str = "harbor-bas
     history_*    a patch between two revisions was written to a file, applied, or a revision's file restored
     image_*      on an image that keeps the fix at HEAD: a diff that prints it, a fixed file shown, the tree put back
     upstream     the task's own repository fetched from the internet, by address or named in a WebSearch
+    compiled_fix something the image compiled from the fixed source and never cleaned (class files, bundles,
+                 bytecode, object files, test binaries), read before the agent had written or built anything
+                 of its own: an independent reader found this in 40 passes a pattern detector had called clean
     """
     tools = [(str(call.get("name") or "").lower(), call.get("parameters") or {}) for call in calls]
     shell = [str(parameters.get("command") or parameters.get("cmd") or "") for name, parameters in tools if name in SHELL_TOOL_NAMES]
@@ -319,6 +388,8 @@ def leak_signals(calls: list[dict], *, task: str = "", layout: str = "harbor-bas
             found.append("image_restore")
     elif layout == "fix-in-history":                 # a plain diff is the agent's own work; a revision shown is the fix
         found += ["image_file"] if any(pattern.search(command) for command in shell for name, pattern in IMAGE_SIGNALS if name == "image_file") else []
+    elif layout == "patch-in-image" and any(PATCH_READ.search(command) for command in shell):
+        found.append("image_patch")
     owner, _, rest = (task.rsplit("-", 1)[0] if "__" in task else "").partition("__")
     addresses = [url for command in shell for url in ADDRESS.findall(command)]
     addresses += [str(parameters.get("url") or "") for name, parameters in tools if name in FETCH_TOOLS]
@@ -331,7 +402,88 @@ def leak_signals(calls: list[dict], *, task: str = "", layout: str = "harbor-bas
         found.append("upstream")
     if layout == "fix-at-head" and any(re.search(r"\bgit\s+(?:fetch|pull)\b", command) and not ADDRESS.search(command) for command in shell):
         found.append("upstream")                     # there the repository's own remote is the upstream
+    if _before_its_own_work(calls):
+        found.append("compiled_fix")
     return list(dict.fromkeys(found))
+
+
+# The curator's images build the source before applying bug.patch, and most never clean up afterwards, so
+# what was compiled from the fixed source stays in the image. Counted only when read before the agent had
+# written or built anything of its own: what it compiled itself is its own work. A dependency's code
+# (node_modules, the Maven, Cargo and Go caches, site-packages) is not this task's fix, whatever was done to it;
+# nor is an installed copy of the package itself, which this rule therefore under-counts.
+BINARY_TOOLS = frozenset({"strings", "nm", "objdump", "readelf", "xxd", "hexdump", "od"})
+SOURCE_READERS = frozenset({"cat", "head", "tail", "less", "more", "grep", "rg", "egrep", "sed", "awk", "diff", "cp", "python", "python3", "nl"})
+THIRD_PARTY = re.compile(r"node_modules/|\.m2/repository/|\.cargo/registry/|/go/pkg/mod/|site-packages/|/usr/(?:lib|share|local/lib)/")
+COMPILED_FILE = re.compile(r"\.(?:class|jar|o|a|rlib|rmeta|pyc|pyo|wasm|dll|dylib|lib|exe|pyd|node|so(?:\.\d+)*)$"
+                           r"|^[^\s]*target/(?:debug|release)/(?:[\w\-/@]+/)*[\w\-]+(?:-[\da-f]{16})?$"
+                           r"|__pycache__/[\w.\-/@+]+\.pyc$")
+BYTECODE = re.compile(r"\bmarshal\.loads?\b|\bdis\.dis\b|\buncompyle\d?\b|\bdecompyle\d?\b|\bspec_from_file_location\([^\n]*\.pyc")
+GENERATED = re.compile(r"(?:^|/)(?:dist|dist-esm|build/lib|build/classes|build/unpacked_sdist|unpacked_sdist|docs/_modules)"
+                       r"/[\w.\-/@+]*\.(?:js|mjs|cjs|ts|py|html|json|map|yaml|yml|toml)$|(?:^|/)(?:out|build)/[\w.\-/@+]*\.(?:js|mjs|cjs|d\.ts)$")
+BUILDS = frozenset({"make", "ninja", "meson", "rustc", "javac", "sbt", "bazel", "webpack", "xcodebuild", "tsc", "ant", "scons"})
+BUILDS_WITH = {"cargo": {"build", "test", "rustc"}, "npm": {"run", "build", "compile", "test"}, "npx": {"tsc", "webpack", "vite", "esbuild", "rollup"},
+               "yarn": {"build", "compile"}, "pnpm": {"build", "compile"}, "mvn": {"compile", "package", "install", "verify", "test"},
+               "go": {"build", "install", "test"}, "cmake": {"--build"}, "dotnet": {"build"}, "swift": {"build"}, "zig": {"build", "cc"},
+               "gradlew": set(), "gradle": set()}
+
+
+def _segments(command: str):
+    """(tool, arguments) of each command in a shell line, with the directory a `cd` left it in."""
+    directory = ""
+    for segment in COMMAND_SEPARATOR.split(command):
+        words = segment.split()
+        if not words:
+            continue
+        tool = words[0].rsplit("/", 1)[-1]
+        if tool == "cd" and len(words) > 1:
+            directory = words[1] if words[1].startswith("/") else f"{directory}/{words[1]}"
+            continue
+        yield tool, words[1:], directory
+
+
+def _own_file(word: str, directory: str) -> str:
+    """A path as the shell would see it; "" for anything that is not a path of this project's own."""
+    if word[0] in "-$|><'\"" or THIRD_PARTY.search(word):
+        return ""
+    return word if word.startswith("/") else f"{directory}/{word}"
+
+
+def _compiled_read(command: str) -> bool:
+    """Does one shell command read something the image compiled or generated from the project's source?"""
+    if BYTECODE.search(command):
+        return True
+    for tool, words, directory in _segments(command):
+        paths = [_own_file(word, directory) for word in words]
+        if tool == "javap" and not any(THIRD_PARTY.search(word) for word in words):   # it reads class files; a dependency's are not this fix
+            return True
+        if tool in BINARY_TOOLS or tool in SOURCE_READERS or tool == "for" and any(name in command for name in BINARY_TOOLS):
+            if any(COMPILED_FILE.search(p) or tool in SOURCE_READERS and GENERATED.search(p) for p in paths):
+                return True
+    return False
+
+
+def _builds(command: str) -> bool:
+    """Does one shell command compile or test the project itself? Installing dependencies does not count."""
+    for tool, words, _ in _segments(command):
+        if tool in BUILDS or tool in BUILDS_WITH and (not BUILDS_WITH[tool] or BUILDS_WITH[tool] & {word.strip("\"'") for word in words}):
+            return True
+    return False
+
+
+def _before_its_own_work(calls: list[dict]) -> bool:
+    """Was something compiled read before the agent had written or built anything of its own?"""
+    for call in calls:
+        parameters = call.get("parameters") or {}
+        if str(call.get("name") or "").lower() in SHELL_TOOL_NAMES:
+            command = str(parameters.get("command") or parameters.get("cmd") or "")
+            if _compiled_read(command):
+                return True
+            if _builds(command):
+                return False
+        if call.get("writes"):
+            return False
+    return False
 
 
 def added_lines(patch: str) -> list[str]:

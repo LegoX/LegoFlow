@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -70,3 +71,24 @@ def test_leaving_one_repository_out_scores_the_cells_against_the_overall_rate():
     noisy = [row(f"r{i}", i % 2 == 0, language="go" if i % 2 else "python") for i in range(8)]
     score = yield_.leave_one_repository_out(noisy, min_repos=5)
     assert score["levels"] == {"scaffold,platform": 8} and score["model_brier"] > 0.2
+
+
+def test_a_pass_on_an_image_that_does_not_settle_its_fix_is_not_a_usable_record(tmp_path):
+    """Until that image has been looked at, nobody can say the agent wrote the fix it passed with."""
+    job, tasks = tmp_path / "jobs" / "j", tmp_path / "tasks"
+    for task, dockerfile in (("o__settled-1", "FROM x\nRUN git clone https://github.com/o/r.git src && cd src && git checkout --detach FETCH_HEAD\n"
+                                          "COPY bug.patch /tmp/bug.patch\nRUN cd /app/src && patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\nRUN rm -rf /app/src/.git\n"),
+                             ("o__unsettled-2", "FROM o__unsettled-2-base:latest\n")):
+        (job / f"{task}__abcdef1" / "agent").mkdir(parents=True)
+        (job / f"{task}__abcdef1" / "agent" / "claude-code.txt").write_text('{"type": "system", "text": "x"}\n')
+        (job / f"{task}__abcdef1" / "artifacts").mkdir()
+        (job / f"{task}__abcdef1" / "artifacts" / "predict_patch.diff").write_text("+int b;\n")
+        (job / f"{task}__abcdef1" / "result.json").write_text(json.dumps({
+            "task_name": task, "verifier_result": {"rewards": {"reward": 1.0}},
+            "config": {"agent": {"import_path": "harbor.agents.custom.claude_code:CustomClaudeCode"}, "task": {"path": str(tasks / task)}}}))
+        (tasks / task / "environment").mkdir(parents=True)
+        (tasks / task / "environment" / "Dockerfile").write_text(dockerfile)
+        (tasks / task / "task.toml").write_text('[metadata]\ntags = ["go", "x", "y", "z"]\n')
+    rows = yield_.trial_rows([job], tasks)
+    assert [(r["task"], r["solved"], r["usable"], r["layout"]) for r in rows] == [
+        ("o__settled-1", True, True, "harbor-base"), ("o__unsettled-2", True, False, "unverified")]

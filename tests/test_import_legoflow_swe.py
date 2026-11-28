@@ -233,7 +233,12 @@ def test_a_task_whose_image_keeps_the_fix_at_head_is_skipped_with_reason(tmp_pat
     write_task(dataset / "tasks", "ownerg__repog-707", ["python", "library", "x", "y"])
     (dataset / "tasks" / "ownerg__repog-707" / "environment" / "Dockerfile").write_text(
         "FROM python:3.11-slim\nWORKDIR /app\nRUN git clone https://github.com/o/r.git src\nCOPY bug.patch /tmp/bug.patch\n"
-        "RUN cd /app/src && patch -p1 < /tmp/bug.patch\nRUN rm -rf /app/src/.git\nRUN git clone https://github.com/o/s.git /app/sibling\n", encoding="utf-8")
+        "RUN cd /app/src && patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch\nRUN rm -rf /app/src/.git\n"
+        "RUN git clone https://github.com/o/s.git /app/sibling && cd /app/sibling && git submodule update --init --recursive\n", encoding="utf-8")
+    write_task(dataset / "tasks", "owneri__repoi-909", ["python", "library", "x", "y"])
+    (dataset / "tasks" / "owneri__repoi-909" / "environment" / "Dockerfile").write_text(
+        "FROM python:3.11-slim\nRUN git clone https://github.com/o/r.git src\nCOPY bug.patch /app/environment/bug.patch\n"
+        "RUN cd /app/src && patch -p1 < /app/environment/bug.patch\nRUN rm -rf /app/src/.git\n", encoding="utf-8")
     write_task(dataset / "tasks", "ownerh__repoh-808", ["python", "library", "x", "y"])
     (dataset / "tasks" / "ownerh__repoh-808" / "environment" / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
     pool, attach_dir = tmp_path / "pool", tmp_path / "attach"
@@ -242,7 +247,8 @@ def test_a_task_whose_image_keeps_the_fix_at_head_is_skipped_with_reason(tmp_pat
     reasons = {e["task_id"]: e["reason"] for e in attach_manifest(attach_dir)["skipped"]}
     assert "within reach (fix-at-head)" in reasons["ownerf__repof-606"], reasons
     assert reasons["ownerg__repog-707"].startswith("cannot tell") and reasons["ownerh__repoh-808"].startswith("cannot tell")
-    for task in ("ownerf__repof-606", "ownerg__repog-707", "ownerh__repoh-808"):
+    assert "a copy of bug.patch" in reasons["owneri__repoi-909"], reasons
+    for task in ("ownerf__repof-606", "ownerg__repog-707", "owneri__repoi-909", "ownerh__repoh-808"):
         assert not (pool / "py-cc" / task).exists() and task not in read_manifest(pool, "py")
 
 
