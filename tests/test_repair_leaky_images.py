@@ -447,6 +447,9 @@ def test_apply_changes_the_pools_only_for_tasks_whose_repaired_image_passed_both
     # a second apply finds the first one's work in place and neither fails nor changes anything
     assert {t: d["decision"] for t, d in repair.apply(stage, [pool, merged], jobs / "oracle", jobs / "nop", ledger).items()}["o__r-1"] == "already applied"
     assert (pool / "o__r-1" / "environment" / "Dockerfile").read_text() == fixed and len(json.loads(ledger.read_text())) == 2
+    # a dry run says the same of a pool that already holds the repair: it is not about to be written again
+    shown = repair.apply(stage, [pool, merged], jobs / "oracle", jobs / "nop", ledger, dry_run=True)
+    assert {t: d["decision"] for t, d in shown.items()}["o__r-1"] == "already applied" and len(json.loads(ledger.read_text())) == 2
 
 
 def test_apply_refuses_a_pool_that_no_longer_holds_what_was_staged(tmp_path: Path):

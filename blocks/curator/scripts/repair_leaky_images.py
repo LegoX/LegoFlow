@@ -197,7 +197,7 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
         nop_jobs: the same for the NOP trials.
         ledger: a JSON list that this run's decisions are appended to.
         dry_run: decide and return without writing anything, the ledger included; a task that would be
-            changed is then `to apply`.
+            changed is then `to apply`, and one whose pools already hold the repair `already applied`.
         harbor: Harbor's executable. Given it, the trials of a task must have recorded, as Harbor's checksum,
             the very task directory that is about to be applied, every file of it; without it only the
             Dockerfile's own hash is compared with the report.
@@ -262,7 +262,9 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
                                  "left alone" if reason else "to apply")
         refused = [state for state in states.values() if state in ("not in the pool", "pool differs from what was staged", "pool's Dockerfile is a symbolic link")]
         reason = reason or (refused[0] if refused else "")
-        decided[task] = {"decision": "refused" if reason else "to apply", "reason": reason, "oracle_reward": oracle["reward"], "nop_reward": nop["reward"],
+        settled = all(state == "already applied" for state in states.values())     # every pool already holds the repair
+        decided[task] = {"decision": "refused" if reason else "already applied" if settled else "to apply", "reason": reason,
+                         "oracle_reward": oracle["reward"], "nop_reward": nop["reward"],
                          "inventory": listed,
                          "layout": entry["layout"], "layout_after": entry["layout_after"], "added": entry["added"],
                          "sha256_before": entry["sha256_before"], "sha256_after": entry["sha256_after"], "pools": states}
@@ -347,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {task}: {row['decision']}" + (f" ({row['reason']})" if row["reason"] else ""))
             print(f"{sum(1 for row in decided.values() if row['decision'] == 'applied')} applied, "
                   f"{sum(1 for row in decided.values() if row['decision'] == 'already applied')} already applied, "
+                  f"{sum(1 for row in decided.values() if row['decision'] == 'to apply')} to apply, "
                   f"{sum(1 for row in decided.values() if row['decision'] == 'refused')} refused")
     except (OSError, ValueError, KeyError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
