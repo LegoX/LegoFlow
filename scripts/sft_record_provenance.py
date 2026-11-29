@@ -339,9 +339,10 @@ REPAIRS_LEDGER = Path(__file__).resolve().parents[1] / "blocks" / "curator" / "a
 def repairs() -> list:
     """What `blocks/curator/scripts/repair_leaky_images.py` applied to the pools, and when: its ledger."""
     try:
-        return json.loads(REPAIRS_LEDGER.read_text(encoding="utf-8"))
+        runs = json.loads(REPAIRS_LEDGER.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []                                   # no ledger here: no image was repaired on this machine
+    return runs if isinstance(runs, list) else []   # read for every trial of every job: what is not a ledger is ignored, never an error
 
 
 def _moment(text: str | None) -> datetime | None:
@@ -375,8 +376,11 @@ def layout_when_run(task_dir: Path | None, task: str, started_at: str | None) ->
         moment = _moment(run.get("applied_at")) if isinstance(run, dict) else None
         if moment is None or started is None or moment <= started:
             continue
-        for entry in run.get("entries", []):
-            if entry.get("task") == task and "applied" in (entry.get("pools") or {}).values() and isinstance(entry.get("layout"), str):
+        for entry in (run.get("entries") if isinstance(run.get("entries"), list) else []):
+            if not isinstance(entry, dict):
+                continue
+            pools = entry.get("pools") if isinstance(entry.get("pools"), dict) else {}
+            if entry.get("task") == task and "applied" in pools.values() and isinstance(entry.get("layout"), str):
                 applied.append((moment, entry["layout"]))
     return min(applied)[1] if applied else task_layout(task_dir)
 

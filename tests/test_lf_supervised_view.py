@@ -308,6 +308,30 @@ def test_whether_the_fix_was_taken_is_judged_by_what_the_trial_did_not_by_what_t
     assert row["fidelity"]["verdict"] == "incomplete" and row["reference_missing"] is True     # the record kept the edit and lost the fetch; the pool has no reference for the task
 
 
+def test_a_record_is_judged_on_the_image_its_trial_ran_on_even_after_a_repair(tmp_path, monkeypatch):
+    """The pool's Dockerfile says what the image is now. A trial that ran before a repair deleted the history
+    took its fix from that history, and its record must still say so."""
+    job, tasks = tmp_path / "jobs" / "j1", tmp_path / "tasks"
+    (tasks / "owner__repo-1" / "environment").mkdir(parents=True)
+    (tasks / "owner__repo-1" / "environment" / "Dockerfile").write_text(     # the image as repaired: the history deleted
+        "FROM x\nWORKDIR /app\nRUN git clone https://github.com/owner/repo.git src\nWORKDIR /app/src\nRUN rm -rf /app/src/.git\n")
+    trial = a_solved_trial(job, "abcdef1", [("Bash", {"command": "git checkout HEAD -- a.c b.c"})], patch="")
+    (trial / "result.json").write_text(json.dumps({"task_name": "owner__repo-1", "started_at": "2026-11-26T00:45:59.847630Z",
+                                                   "verifier_result": {"rewards": {"reward": 1.0}}}))
+    record = a_record_with("<tool_call>\n<function=Bash>\n<parameter=command>git checkout HEAD -- a.c b.c\n</parameter>\n</function>\n</tool_call>")
+    ledger = tmp_path / "image_repairs.json"
+    ledger.write_text(json.dumps([{"applied_at": "2026-11-28T17:05:15+00:00", "entries": [
+        {"task": "owner__repo-1", "layout": "fix-at-head", "layout_after": "harbor-base", "pools": {"pool": "applied"}}]}]))
+    module = sys.modules["sft_record_provenance"]           # the one the view reads the ledger through
+    monkeypatch.setattr(module, "REPAIRS_LEDGER", ledger)
+    module.repairs.cache_clear()
+    try:
+        row = view.admission_table(CharTokenizer(), [record], cutoff_len=10_000, job_dir=job, tasks_dir=tasks)[0]
+        assert (row["layout"], row["integrity"], row["leak_signals"]) == ("fix-at-head", ["leaked_solution"], ["image_restore"])
+    finally:
+        module.repairs.cache_clear()
+
+
 def test_nothing_decides_between_two_trials_that_match_a_record_equally_well(tmp_path):
     job = tmp_path / "jobs" / "j1"
     a_solved_trial(job, "abcdef1", [("Read", {"file_path": "a.c"})])

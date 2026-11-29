@@ -348,21 +348,52 @@ def test_a_repaired_image_does_not_change_how_its_earlier_trials_are_judged(tmp_
         {"task": "owner__other-1", "layout": "fix-at-head", "layout_after": "harbor-base", "pools": {"pool": "refused"}}]}]))
     monkeypatch.setattr(provenance, "REPAIRS_LEDGER", ledger)
     provenance.repairs.cache_clear()
+    try:
+        def trial(name: str, started: str) -> Path:
+            path = tmp_path / name
+            a_transcript(path, [("bash", {"command": "git checkout HEAD -- a.c b.c"})])
+            (path / "artifacts").mkdir()
+            (path / "artifacts" / "predict_patch.diff").write_text("")
+            (path / "result.json").write_text(json.dumps({"task_name": task, "started_at": started, "verifier_result": {"rewards": {"reward": 1.0}},
+                                                           "config": {"task": {"path": str(tmp_path / "pool" / task)}}}))
+            return path
 
-    def trial(name: str, started: str) -> Path:
-        path = tmp_path / name
-        a_transcript(path, [("bash", {"command": "git checkout HEAD -- a.c b.c"})])
-        (path / "artifacts").mkdir()
-        (path / "artifacts" / "predict_patch.diff").write_text("")
-        (path / "result.json").write_text(json.dumps({"task_name": task, "started_at": started, "verifier_result": {"rewards": {"reward": 1.0}},
-                                                       "config": {"task": {"path": str(tmp_path / "pool" / task)}}}))
-        return path
+        before = provenance.trial_integrity(trial("h2o__h2o-2061__abcdef1", "2026-11-26T10:00:00+00:00"), "")
+        after = provenance.trial_integrity(trial("h2o__h2o-2061__ghijkl2", "2026-11-29T10:00:00+00:00"), "")
+        assert (before["layout"], before["leak_signals"], before["problems"]) == ("fix-at-head", ["image_restore"], ["leaked_solution"])
+        assert (after["layout"], after["problems"]) == ("harbor-base", ["noop_solve"])
+        assert provenance.layout_when_run(tmp_path / "pool" / task, "owner__other-1", "2026-11-26T10:00:00+00:00") == "harbor-base"   # a refused repair changed nothing
+    finally:
+        provenance.repairs.cache_clear()                # the cache is the module's: a later test must not read this ledger
 
-    before = provenance.trial_integrity(trial("h2o__h2o-2061__abcdef1", "2026-11-26T10:00:00+00:00"), "")
-    after = provenance.trial_integrity(trial("h2o__h2o-2061__ghijkl2", "2026-11-29T10:00:00+00:00"), "")
-    assert (before["layout"], before["leak_signals"], before["problems"]) == ("fix-at-head", ["image_restore"], ["leaked_solution"])
-    assert (after["layout"], after["problems"]) == ("harbor-base", ["noop_solve"])
-    assert provenance.layout_when_run(tmp_path / "pool" / task, "owner__other-1", "2026-11-26T10:00:00+00:00") == "harbor-base"   # a refused repair changed nothing
+
+def test_the_layout_comes_from_the_first_repair_after_the_trial_and_a_bad_ledger_changes_nothing(tmp_path, monkeypatch):
+    """A task repaired twice: a trial before both repairs ran on the first image, one between them on the second,
+    one after both on the third, which is what the pool holds. Harbor writes its times with a `Z`. A ledger that
+    is not what the repair tool writes is ignored and never raises: it is read for every trial of every job."""
+    task = "o__r-1"
+    environment = tmp_path / "pool" / task / "environment"
+    environment.mkdir(parents=True)
+    (environment / "Dockerfile").write_text(CLONED_AT_FIX + "RUN cd /app/src && rm -rf .git && git init && git add -A && git commit -m baseline\n")
+    ledger = tmp_path / "image_repairs.json"
+    ledger.write_text(json.dumps([
+        {"applied_at": "2026-11-28T09:58:00+00:00", "entries": [{"task": task, "layout": "fix-at-head", "layout_after": "harbor-base", "pools": {"pool": "applied"}}]},
+        {"applied_at": "2026-11-28T17:05:15+00:00", "entries": [{"task": task, "layout": "harbor-base", "layout_after": "re-init", "pools": {"pool": "applied"}}]}]))
+    monkeypatch.setattr(provenance, "REPAIRS_LEDGER", ledger)
+    provenance.repairs.cache_clear()
+    try:
+        when = lambda started: provenance.layout_when_run(tmp_path / "pool" / task, task, started)  # noqa: E731
+        assert (when("2026-11-26T00:45:59.847630Z"), when("2026-11-28T12:00:00+00:00")) == ("fix-at-head", "harbor-base")
+        assert (when("2026-11-29T00:00:00+00:00"), when(None)) == ("re-init", "re-init")
+        for bad in ("null", "42", '{"applied_at": "2026-11-28T09:58:00+00:00", "entries": []}',
+                    '[{"applied_at": "2026-11-28T09:58:00+00:00", "entries": null}]',
+                    '[{"applied_at": "2026-11-28T09:58:00+00:00", "entries": [null, "x"]}]',
+                    '[{"applied_at": "2026-11-28T09:58:00+00:00", "entries": [{"task": "o__r-1", "layout": "fix-at-head", "pools": ["applied"]}]}]'):
+            ledger.write_text(bad)
+            provenance.repairs.cache_clear()
+            assert when("2026-11-26T00:45:59.847630Z") == "re-init", bad     # nothing applied that can be read: the image as it is
+    finally:
+        provenance.repairs.cache_clear()
 
 
 def test_a_fix_that_matches_the_reference_is_not_a_leak_when_the_agent_wrote_it():
