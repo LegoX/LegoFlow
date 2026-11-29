@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import ast
 import collections
+import functools
 import hashlib
 import itertools
 import json
 import posixpath
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Tool names that write a file whenever they are called, and multi-editor tools with the
@@ -330,6 +332,55 @@ def trial_task_dir(trial: Path) -> Path | None:
     return Path(path) if path else None
 
 
+REPAIRS_LEDGER = Path(__file__).resolve().parents[1] / "blocks" / "curator" / "artifacts" / "attach" / "image_repairs.json"
+
+
+@functools.cache
+def repairs() -> list:
+    """What `blocks/curator/scripts/repair_leaky_images.py` applied to the pools, and when: its ledger."""
+    try:
+        return json.loads(REPAIRS_LEDGER.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []                                   # no ledger here: no image was repaired on this machine
+
+
+def _moment(text: str | None) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
+def trial_started(trial: Path) -> str | None:
+    """When a trial started, as its record says; the image is built when a trial starts."""
+    try:
+        row = json.loads((Path(trial) / "result.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return (row.get("started_at") or row.get("finished_at")) if isinstance(row, dict) else None
+
+
+def layout_when_run(task_dir: Path | None, task: str, started_at: str | None) -> str:
+    """A task image's layout as a trial that started at `started_at` ran on it.
+
+    The task directory a trial names is usually a link into the pool, whose Dockerfile says what the image is
+    now. A repair applied to the pool after the trial ran changed that image, so the trial is judged on the
+    layout the repair records for before it: with the history gone, a pass that had taken the fix from it
+    reads as a solve that changed nothing. The first repair applied after the trial says what the image was.
+    """
+    started = _moment(started_at)
+    applied = []
+    for run in repairs():
+        moment = _moment(run.get("applied_at")) if isinstance(run, dict) else None
+        if moment is None or started is None or moment <= started:
+            continue
+        for entry in run.get("entries", []):
+            if entry.get("task") == task and "applied" in (entry.get("pools") or {}).values() and isinstance(entry.get("layout"), str):
+                applied.append((moment, entry["layout"]))
+    return min(applied)[1] if applied else task_layout(task_dir)
+
+
 # On an image that keeps the fix at HEAD. A listing (stat, names) shows no content and is left out.
 LISTING_ONLY = r"(?![^|;&>\n]*(?:--stat\b|--name-only\b|--name-status\b|--short\b|--numstat\b|--check\b|--exit-code\b|--quiet\b))"
 
@@ -601,7 +652,8 @@ def trial_integrity(trial: Path, reference_patch: str | None) -> dict:
     reward = ((row.get("verifier_result") or {}).get("rewards") or {}).get("reward") if isinstance(row, dict) else None
     task = str(row.get("task_name") or "") if isinstance(row, dict) else ""
     final_patch = patch.read_text(errors="replace") if patch.is_file() else None
-    layout, calls = task_layout(trial_task_dir(trial)), transcript_calls(trial)
+    calls = transcript_calls(trial)
+    layout = layout_when_run(trial_task_dir(trial), task, trial_started(trial))
     overlap = patch_overlap(final_patch, reference_patch) if reference_patch is not None and final_patch is not None else None
     return {"task": task or None, "solved": reward == 1.0, "layout": layout,
             "final_patch_bytes": None if final_patch is None else len(final_patch), "calls": len(calls),

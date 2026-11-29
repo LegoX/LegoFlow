@@ -332,6 +332,39 @@ def test_a_trial_is_judged_on_the_image_its_task_ran_on(tmp_path):
     assert (clean["layout"], clean["problems"]) == ("harbor-base", [])
 
 
+def test_a_repaired_image_does_not_change_how_its_earlier_trials_are_judged(tmp_path, monkeypatch):
+    """`h2o__h2o-2061` passed with its tree returned to the fixed HEAD, and its image kept the fix there. On
+    2026-11-28 a repair deleted the history, and the pool's Dockerfile says so now. The trial had run two days
+    before: judged on today's Dockerfile, its empty final patch reads as a solve that changed nothing, and its
+    task is banded invalid. A trial that started before a repair was applied is judged on the layout the repair
+    records for before it; one that started after it, on the image as it is."""
+    task = "h2o__h2o-2061"
+    environment = tmp_path / "pool" / task / "environment"
+    environment.mkdir(parents=True)
+    (environment / "Dockerfile").write_text(CLONED_AT_FIX + "RUN rm -rf /app/src/.git\n")      # the image as repaired
+    ledger = tmp_path / "image_repairs.json"
+    ledger.write_text(json.dumps([{"applied_at": "2026-11-28T17:05:15+00:00", "entries": [
+        {"task": task, "layout": "fix-at-head", "layout_after": "harbor-base", "pools": {"pool": "applied"}},
+        {"task": "owner__other-1", "layout": "fix-at-head", "layout_after": "harbor-base", "pools": {"pool": "refused"}}]}]))
+    monkeypatch.setattr(provenance, "REPAIRS_LEDGER", ledger)
+    provenance.repairs.cache_clear()
+
+    def trial(name: str, started: str) -> Path:
+        path = tmp_path / name
+        a_transcript(path, [("bash", {"command": "git checkout HEAD -- a.c b.c"})])
+        (path / "artifacts").mkdir()
+        (path / "artifacts" / "predict_patch.diff").write_text("")
+        (path / "result.json").write_text(json.dumps({"task_name": task, "started_at": started, "verifier_result": {"rewards": {"reward": 1.0}},
+                                                       "config": {"task": {"path": str(tmp_path / "pool" / task)}}}))
+        return path
+
+    before = provenance.trial_integrity(trial("h2o__h2o-2061__abcdef1", "2026-11-26T10:00:00+00:00"), "")
+    after = provenance.trial_integrity(trial("h2o__h2o-2061__ghijkl2", "2026-11-29T10:00:00+00:00"), "")
+    assert (before["layout"], before["leak_signals"], before["problems"]) == ("fix-at-head", ["image_restore"], ["leaked_solution"])
+    assert (after["layout"], after["problems"]) == ("harbor-base", ["noop_solve"])
+    assert provenance.layout_when_run(tmp_path / "pool" / task, "owner__other-1", "2026-11-26T10:00:00+00:00") == "harbor-base"   # a refused repair changed nothing
+
+
 def test_a_fix_that_matches_the_reference_is_not_a_leak_when_the_agent_wrote_it():
     """A task whose tests pin the implementation gets the same code from every model. Four solves of one
     such task matched the reference at 90-100% and each was written with edit calls."""

@@ -31,8 +31,8 @@ from pathlib import Path
 # Loaded by path by the scripts that use it, so the module beside it is made importable the same way.
 sys.path.append(str(Path(__file__).resolve().parent))
 from sft_record_provenance import (  # noqa: E402
-    TOOL_RESPONSE, digest, fidelity, has_transcript, integrity, leak_signals, parse_tool_calls, patch_overlap, task_layout,
-    transcript_calls, trial_task_dir,
+    TOOL_RESPONSE, digest, fidelity, has_transcript, integrity, layout_when_run, leak_signals, parse_tool_calls, patch_overlap,
+    transcript_calls, trial_started, trial_task_dir,
 )
 
 IGNORE_INDEX = -100
@@ -381,7 +381,7 @@ def admission_table(tokenizer, records: list[dict], cutoff_len: int, *, job_dir:
             reference = tasks_dir / instance / "solution" / "fix.patch" if tasks_dir else None
             row["reference_missing"] = tasks_dir is not None and not (reference and reference.is_file())
             reference_patch = reference.read_text(errors="replace") if reference and reference.is_file() else ""
-            layout = task_layout(tasks_dir / instance if tasks_dir else trial_task_dir(trial))
+            layout = layout_when_run(tasks_dir / instance if tasks_dir else trial_task_dir(trial), instance, trial_started(trial))
             overlap_with_reference = patch_overlap(final_patch, reference_patch)
             # Whether the fix was taken is judged by what the trial did, not by what the record kept: a
             # conversion can leave a call out.
