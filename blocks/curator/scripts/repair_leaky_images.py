@@ -64,7 +64,8 @@ SCHEMA = "legoflow.image_repairs.v1"
 REFUSED_BY_LISTING = (("unchecked", "a listing that does not say what its stores hold"),
                       ("holds_fixed_commit", "the repaired image still holds the fixed commit"),
                       ("own_history", "the repaired image still holds its repository's history"),
-                      ("remnants", "the repaired image still holds a patch remnant"))
+                      ("remnants", "the repaired image still holds a patch remnant"),
+                      ("no_repository", "the repaired image holds no repository: Harbor made none in it, so a trial in it could not capture an agent's patch"))
 
 
 @functools.cache
@@ -202,8 +203,11 @@ def apply(stage_dir: Path, pools: list[Path], oracle_jobs: Path, nop_jobs: Path,
             Dockerfile's own hash is compared with the report.
         inventory_jobs: Harbor's job directory of the inventory agent's trials (image_inventory_agent.py beside
             this file), which lists what an image holds. Given it, a task is changed only when a listing of
-            the repaired image finished and found no git store holding the fixed commit, no store of the
-            task's own repository besides the baseline, and no patch remnant. What else a listing found is
+            the repaired image finished, found the baseline (the one-commit repository Harbor makes at the
+            start of a trial, against which it captures an agent's patch), and found no git store holding the
+            fixed commit, no store of the task's own repository besides that baseline, and no patch remnant.
+            A listing that finds no repository at all is refused: Harbor could not make its baseline in the
+            image, and a task like that takes `--recipe re-init`. What else a listing found is
             recorded under `inventory`. It needs `harbor`.
         tasks: the tasks to look at; every task of the report when None. A pool holds one language beside the
             merged pool, so one run names the tasks of one language and the ledger says nothing of the others.

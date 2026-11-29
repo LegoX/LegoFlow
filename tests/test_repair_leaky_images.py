@@ -266,7 +266,7 @@ def test_apply_requires_a_listing_of_the_repaired_image_when_one_is_asked_for(tm
     """The rewards show that the task is still valid, not that the fix can no longer be read. A listing made inside the
     repaired image, of the very task that was validated, shows what the image still holds."""
     pool, stage, jobs = tmp_path / "pool", tmp_path / "stage", tmp_path / "jobs"
-    tasks = tuple(f"o__r-{n}" for n in range(1, 9))
+    tasks = tuple(f"o__r-{n}" for n in range(1, 11))
     for task_id in tasks:
         write_task(pool, task_id, KEEPS_HISTORY)
     repair.stage(pool, stage)
@@ -277,6 +277,9 @@ def test_apply_requires_a_listing_of_the_repaired_image_when_one_is_asked_for(tm
     baseline = ("/app/src/.git", "1", "harbor: harbor predict_patch baseline", "")
     fixed = "85bbe61a6921e412e32ddb86bf1a4d642d501642"
     write_inventory(jobs / "inventory", "o__r-1", checksum=checksums["o__r-1"])                              # only Harbor's own repository
+    write_inventory(jobs / "inventory", "o__r-9", checksum=checksums["o__r-9"], stores=())                    # no repository at all: Harbor made none
+    only_a_dependency = ("/app/src/subprojects/capstone/.git", "40", "Someone: a commit", "https://github.com/capstone/capstone", "-", "-")
+    write_inventory(jobs / "inventory", "o__r-10", checksum=checksums["o__r-10"], stores=(only_a_dependency,))
     write_inventory(jobs / "inventory", "o__r-2", checksum=checksums["o__r-2"], stores=(baseline, (      # the task's repository, cloned elsewhere
         "/opt/mirror/.git", "1664", "Albert L. Chu: etc: Add redfishpower cray device files", "https://github.com/chaos/powerman.git", "-", "own")))
     write_inventory(jobs / "inventory", "o__r-3", checksum="0" * 64)                                           # listed before its last change
@@ -293,11 +296,14 @@ def test_apply_requires_a_listing_of_the_repaired_image_when_one_is_asked_for(tm
         "o__r-3": ("refused", "no listing of the repaired image"), "o__r-4": ("refused", "no listing of the repaired image"),
         "o__r-5": ("applied", ""), "o__r-6": ("applied", ""),                                       # a dependency's history is not the task's
         "o__r-7": ("refused", "the repaired image still holds the fixed commit"),
-        "o__r-8": ("refused", "a listing that does not say what its stores hold")}
+        "o__r-8": ("refused", "a listing that does not say what its stores hold"),
+        "o__r-9": ("refused", "the repaired image holds no repository: Harbor made none in it, so a trial in it could not capture an agent's patch"),
+        "o__r-10": ("refused", "the repaired image holds no repository: Harbor made none in it, so a trial in it could not capture an agent's patch")}
     assert {task: row["inventory"] for task, row in result.items()} == {
         "o__r-1": {}, "o__r-2": {"own_history": 1}, "o__r-3": None, "o__r-4": None, "o__r-5": {"outside": 1},
-        "o__r-6": {"other_stores": 1}, "o__r-7": {"holds_fixed_commit": 1}, "o__r-8": {"unchecked": 1}}
-    assert [(pool / task_id / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY for task_id in tasks] == [False, True, True, True, False, False, True, True]
+        "o__r-6": {"other_stores": 1}, "o__r-7": {"holds_fixed_commit": 1}, "o__r-8": {"unchecked": 1},
+        "o__r-9": {"no_repository": 1}, "o__r-10": {"no_repository": 1, "other_stores": 1}}
+    assert [(pool / task_id / "environment" / "Dockerfile").read_text() == KEEPS_HISTORY for task_id in tasks] == [False, True, True, True, False, False, True, True, True, True]
     try:
         repair.apply(stage, [pool], jobs / "oracle", jobs / "nop", None, inventory_jobs=jobs / "inventory")
     except ValueError as error:

@@ -114,8 +114,10 @@ def inventory(jobs: Path, task: str, checksum: str | None = None) -> dict | None
     Returns:
         None when no listing of the task finished (its scan exited with 0); otherwise what the image holds,
         counted by kind: `holds_fixed_commit`, `own_history`, `remnants` and `unchecked` are what a repair of
-        the image's git state was meant to remove, or could not be shown removed; the rest are signs of other
-        channels or of repositories that are not the task's (`other_stores`).
+        the image's git state was meant to remove, or could not be shown removed; `no_repository` is a listing
+        that holds no repository at all, not even the one Harbor makes at the start of a trial, against which it
+        captures an agent's patch; the rest are signs of other channels or of repositories that are not the
+        task's (`other_stores`).
     """
     found = None
     for trial_dir, row in _results(jobs, task, "inventory"):
@@ -133,4 +135,6 @@ def inventory(jobs: Path, task: str, checksum: str | None = None) -> dict | None
         others = sum(1 for store in listing["stores"] if not store["baseline"] and not store["fixed"] and not store["own"])
         if others:
             found["other_stores"] = others            # repositories that are neither the baseline nor the task's own
-    return found
+        if "unchecked" not in found and not any(store["baseline"] for store in listing["stores"]):
+            found["no_repository"] = 1                # Harbor makes a repository when a trial starts and captures the agent's patch
+    return found                                      # against it; an image in which it made none leaves a trial nothing to diff

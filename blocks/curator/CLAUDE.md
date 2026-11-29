@@ -402,9 +402,10 @@ the repair is validated:
    <file>` copies a staged Dockerfile into each pool only for a task that got
    both rewards; whose trials recorded, as Harbor's checksum of the task, the
    very task directory about to be applied (`--harbor`); whose listing found
-   no store holding one of the task's fixed commits, no store of the task's
-   own repository besides the one Harbor makes at the start of a trial, and
-   no patch remnant (`--inventory-jobs`); and whose pool still holds the bytes
+   the repository Harbor makes at the start of a trial (it captures an agent's
+   patch against that one) and no store holding one of the task's fixed
+   commits, no store of the task's own repository besides it, and no patch
+   remnant (`--inventory-jobs`); and whose pool still holds the bytes
    that were staged. Everything else is refused with its reason, and the ledger records
    both, with what else the listing found. `--dry-run` shows the decisions and
    writes nothing. Without `--harbor` only the Dockerfile's own hash is
@@ -413,7 +414,11 @@ the repair is validated:
    A job directory may hold several runs of one agent, which is what a stopped
    and resumed pass leaves (`scripts/harbor_trials.py` reads them).
 
-A task whose repaired image fails a check stays as it was. The Tracer's
+A task whose repaired image fails a check stays as it was. A listing that
+finds no repository at all means Harbor could not make its baseline in the
+image: it adds the whole tree under a limit of 120 s, and a trial in such an
+image could not capture an agent's patch. The task is refused, and takes
+`--recipe re-init`, which makes the repository while the image is built. The Tracer's
 record admission still refuses a pass that took the fix from it. What an image
 compiled from the fixed source before `bug.patch` was applied, and any copy of
 the fixed tests or sources it keeps, is not removed by this tool; a listing
