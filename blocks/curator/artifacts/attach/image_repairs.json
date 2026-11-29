@@ -2942,5 +2942,58 @@
         }
       }
     ]
+  },
+  {
+    "schema": "legoflow.image_repairs.v1",
+    "applied_at": "2026-11-29T07:49:59+00:00",
+    "stage": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/stage-reinit-heavy-a",
+    "oracle_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/reinit-heavy-a/native/oracle",
+    "nop_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/reinit-heavy-a/native/nop",
+    "entries": [
+      {
+        "task": "appleseedhq__appleseed-961",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 5,
+          "outside": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "re-init",
+        "added": [
+          "RUN cd /app/src && owner=$(stat -c %u:%g .) && chown 0:0 . && rm -rf .git && git init -q && git add -A && git -c user.name=legoflow -c user.email=legoflow@localhost commit -q -m baseline && chown \"$owner\" . && chown -R \"$owner\" .git"
+        ],
+        "sha256_before": "2fef199bd8bd4d082e93c3e45af07f748a39401ace805c184e20fd12c3d5b824",
+        "sha256_after": "567f7cc8f46c8de14702990fc35609950fec93a157c2083e8f6b17b4a1d0c465",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      },
+      {
+        "task": "gazebosim__ros_gz-30",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 4,
+          "outside": 2
+        },
+        "layout": "fix-at-head",
+        "layout_after": "re-init",
+        "added": [
+          "RUN cd /app/src && owner=$(stat -c %u:%g .) && chown 0:0 . && rm -rf .git && git init -q && git add -A && git -c user.name=legoflow -c user.email=legoflow@localhost commit -q -m baseline && chown \"$owner\" . && chown -R \"$owner\" .git"
+        ],
+        "sha256_before": "7683d5963d7369f7a78b9c0dbe882e255a6ad373860eabd3c36dc7a367f42536",
+        "sha256_after": "bf829797cd04e7ef9ea7a71dc3f774230b238628d24f36cbe84d03693023cc2c",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      }
+    ]
   }
 ]
