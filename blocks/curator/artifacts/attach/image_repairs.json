@@ -8547,5 +8547,725 @@
         }
       }
     ]
+  },
+  {
+    "schema": "legoflow.image_repairs.v1",
+    "applied_at": "2026-11-29T22:50:07+00:00",
+    "stage": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/stage",
+    "oracle_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/heavy/amd64/oracle",
+    "nop_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/heavy/amd64/nop",
+    "entries": [
+      {
+        "task": "zephyrproject-rtos__zephyr-106371",
+        "decision": "refused",
+        "reason": "Oracle reward 0.0",
+        "oracle_reward": 0.0,
+        "nop_reward": 0.0,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/zephyr/.git"
+        ],
+        "sha256_before": "bc2d9050048b82d67addad19402cc9b00a6a0d543a6233cda9497a4000427aea",
+        "sha256_after": "7a7c3e9d4517c1fbc66fc7b20313648edcd919705104e57829ceb7ff39c740c9",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/c-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      }
+    ]
+  },
+  {
+    "schema": "legoflow.image_repairs.v1",
+    "applied_at": "2026-11-29T22:50:08+00:00",
+    "stage": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/stage",
+    "oracle_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/heavy/amd64/oracle",
+    "nop_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/heavy/amd64/nop",
+    "entries": [
+      {
+        "task": "4c-multiphysics__4c-1349",
+        "decision": "refused",
+        "reason": "Oracle trial missing",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "ee7d7740e58ea1d1869593f5621927b64dbc8c373098932699d534fee8bfb78f",
+        "sha256_after": "8d3ca7ca4f5d805aba4138c5c198ed477413dddaeeeb88c97c37bff4b0df1b02",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "apache__incubator-pegasus-2249",
+        "decision": "refused",
+        "reason": "Oracle reward 0.0",
+        "oracle_reward": 0.0,
+        "nop_reward": 0.0,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "1d96bd799ac15a92a225410cd61f22c33e371a195e6452423cb0f9c8f7d6d9f0",
+        "sha256_after": "d70592849290260d38cbab1b9b998c910fbdfa2a89f46b0efb879eacc2616648",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      },
+      {
+        "task": "appleseedhq__appleseed-961",
+        "decision": "refused",
+        "reason": "Oracle trial missing",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "2fef199bd8bd4d082e93c3e45af07f748a39401ace805c184e20fd12c3d5b824",
+        "sha256_after": "3a877cfb9ec033def53c0832d1f7625c26842cd0d759b2b54062f6dfd23afdda",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "pool differs from what was staged",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "pool differs from what was staged"
+        }
+      },
+      {
+        "task": "gazebosim__ros_gz-30",
+        "decision": "refused",
+        "reason": "Oracle trial missing",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "7683d5963d7369f7a78b9c0dbe882e255a6ad373860eabd3c36dc7a367f42536",
+        "sha256_after": "d462eefdbca85cb98a4a8ea826125293f145bad1b6b14ffcfdec33e16cbe4420",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "pool differs from what was staged",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "pool differs from what was staged"
+        }
+      },
+      {
+        "task": "genomicsdb__genomicsdb-191",
+        "decision": "refused",
+        "reason": "Oracle reward 0.0",
+        "oracle_reward": 0.0,
+        "nop_reward": 0.0,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "2c9442395809e8ad5b16ca35af42da813466dd397de8e5a580ecd9d78c586ed6",
+        "sha256_after": "f9ca464b0dcd6bc4821aafb05520111fc30f2133e45ad488c70308be48c12d07",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      },
+      {
+        "task": "hanskristian-work__vkd3d-proton-2053",
+        "decision": "refused",
+        "reason": "Oracle trial missing",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "e793cd24486504fd5ae9621274c8f98a125ff938768f823ef5984c1a86d0355e",
+        "sha256_after": "c3e40263ff525725d69ad732e6df2b924309d1f70262c31b70b6cd873097b7b3",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/cpp-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      }
+    ]
+  },
+  {
+    "schema": "legoflow.image_repairs.v1",
+    "applied_at": "2026-11-29T22:50:13+00:00",
+    "stage": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/stage",
+    "oracle_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/heavy/amd64/oracle",
+    "nop_jobs": "/Users/anson/Projects/LegoFlow/autoresearch/astra-261127/image_repair/jobs/heavy/amd64/nop",
+    "entries": [
+      {
+        "task": "adobe-consulting-services__acs-aem-commons-1532",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 11
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "70572ba5d0dec71974e09e24b26eb703fbf2d13e4f532d1ad44be50fca2abc1f",
+        "sha256_after": "c126428452d3a3f053d76db53b01973a63234d9caf5ca056482d77c4b628e594",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "aeron-io__aeron-1577",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 3,
+          "outside": 94
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "923cde5fba7fa4f109c934de26cdcabd182233d574aa862b8161383d78bbedfe",
+        "sha256_after": "0318f20ad941f36aa0355144621c758310f60c6d187efccc179f68fd14a6c079",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "aeron-io__aeron-1579",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {},
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "de571be6d987f1a87fbbcbcd599c67690b6076369daf16d6cf1b238b75c98c7f",
+        "sha256_after": "fb798bbf49a4b123b342f552595d1a10b18b550b98486f121887ae76e2c27e5d",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "aeron-io__agrona-240",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 5
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "0eaa91de5f0482da7c66ffc918bb1bd3702a0d6ab170f0f834e43f66b436122c",
+        "sha256_after": "258be54498731a916c8d4ece40df8374da289324c22c6c915cfc76162b377203",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "alibaba__spring-cloud-alibaba-864",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "e8c96a158ac3fe677661d91bd20c98f3a8e618d02b7ee523e9e40304bc51c5b2",
+        "sha256_after": "7f3780630d45fdfd8fc1963ba275397a21b72601de2cb80b2b7cbbcc5fb77717",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "allegro__hermes-1237",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "466ccd3af2ecaeb9e51ea1a1fe48b7adcbea9242885aed7e0a83f60533fca173",
+        "sha256_after": "ffb41d71fb713dc65a3e1e6b79e018a88330ecc087353a6ad0150f026e05afca",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "allegro__hermes-1322",
+        "decision": "refused",
+        "reason": "Oracle reward 0.0",
+        "oracle_reward": 0.0,
+        "nop_reward": 0.0,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "9e8cd8d6bcac3d64837bf368be0eab6f9129f734231d2db9f1744ca7e7e4cb46",
+        "sha256_after": "98d30f249c520f7c67c061b0460f281420b107b67586a6f5d7e81dbeac0ee1b6",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      },
+      {
+        "task": "allegro__hermes-1332",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {},
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "9b5f4dc4df1e9e246a912a459363ba6046c986d199b3dc5fdcc1da8423b22c65",
+        "sha256_after": "702f1ccf9366d7d8243e11da3d3e000f1cd56b83b99ab973858f4b8ffba86578",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "alluxio__alluxio-18532",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 61,
+          "outside": 6
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "cbc5ffd099c632a14474512349aa9482ccf7cc51e1ed01b6be5fd1edd26a88fb",
+        "sha256_after": "6b36629b958a1fb06f2f94d1e812fa391db6cef955595684b3b255bb0602e965",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "apache__seatunnel-8261",
+        "decision": "refused",
+        "reason": "Oracle trial missing",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "d1d9b2342ab6e365bf666dcc9b8be83ee0fe1eb0d111ba8cd05ad43df99fad7c",
+        "sha256_after": "b6ecddb146f27f3fbff5bbe673674df905f326e92443c684e407bf87c0f4a6a7",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "apache__uniffle-2395",
+        "decision": "refused",
+        "reason": "Harbor trial exception",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "aa8afa49a5b8952f5a50f7499f2893efcfd7518b84cf3bdb002b1d083675c698",
+        "sha256_after": "35b419a1731dcf4465eb25747667f516ba0ddbcb3a0d0663ed6056d47b8ca6b3",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      },
+      {
+        "task": "apple__pkl-1533",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "1eb9741eb7c9a430a706938f562cbf05c84b44db6c9209a1463fefa339f22b27",
+        "sha256_after": "1b886a26fc2c0da2a50d57e842b0db86e1cfece6e4ff12fe39f850a17fbde7dd",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "opensearch-project__opensearch-5638",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 6,
+          "outside": 111
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git",
+          "RUN rm -f /tmp/bug.patch"
+        ],
+        "sha256_before": "36a90e02407a6c110276134b571a6ff6984e7663ea4b5462eb98c2a62bb61a70",
+        "sha256_after": "bbae986b5315f4a73767167b830fd905e17e065c88d053ef984c08e8390f9a25",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "papermc__paper-11781",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 2,
+          "other_stores": 4
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "6154496857ee58dde76f5d2c482472fe6d7402d5249c901f62d196b051a0613e",
+        "sha256_after": "73cdaf7725072f057aa1b643d1f29f55892a4d691262cbbf71bb1647af845565",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "pinpoint-apm__pinpoint-13115",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "other_stores": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "010ffa5384e2fd2f7d1039a6860bcfe2459943094c7345d8c92c115fee8d95d4",
+        "sha256_after": "0157d4aa2cea11d32d52b6023e4dffcd9904b83b3d6394d85409783a5c06e74e",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "pinpoint-apm__pinpoint-13123",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "other_stores": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "b1c6f9929a6070411d51103484d7c4eb6002346f24ec89a6f95000e5a85279ee",
+        "sha256_after": "324466fbe1ee23d470ac9829ff0bde02845074f0d0200207253fd58cf3f01cf1",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "prestodb__presto-27014",
+        "decision": "refused",
+        "reason": "reference solution exited nonzero",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "02c0d05b6ee7f11d658986c969056bee01bc9a51bb942550980382ae2c9e7463",
+        "sha256_after": "0b4ee067a82949abee56754c529bcd758e5c54482c7cfd994534aa27245220f2",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      },
+      {
+        "task": "prestodb__presto-27335",
+        "decision": "refused",
+        "reason": "Harbor trial exception",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "75571b75cdb8568f1b085a490fcffe4a2d4a560fd52191bc8e39d162b5301003",
+        "sha256_after": "9c938b2a8606d75bb98c79e07aa61d8b324f99415e1858b4e19b3ef304720587",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "left alone",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "left alone"
+        }
+      },
+      {
+        "task": "prestodb__presto-27366",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "other_stores": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "85631d7ef899f4b72958fb332296fbe0576dfb01270bb87ca75331feacb9e3eb",
+        "sha256_after": "eb245a35530e561bc23ddbe7f6052cc030633449b18dbd4fc0a49b20eef6a441",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "prestodb__presto-27409",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 3,
+          "other_stores": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "f1ae4d8869287a4b037bc311a74489abf1224965850de571ae7a54d689fba092",
+        "sha256_after": "f2bfdbf4452a53fa20a3506f0a2471ae85363d06db070ef98044aef60f32a366",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "prestodb__presto-27417",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 3,
+          "other_stores": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "dd359c2ac81bc5c19da20589aeef4a06971c20b190cb9c3cb6411dd9235345da",
+        "sha256_after": "95564b4678177b1484d29ee1bae9261fa8dc0413f08cc8ae765e4c88ee028457",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "prestodb__presto-27510",
+        "decision": "already applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "other_stores": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "20237d556f092dc23a3402a06032e7a8031df53166f368d49a8825e31b296ef3",
+        "sha256_after": "ecb900cca425ef3a01a9fa5f4a7f194f3f5924c0a7975972f87880c2c46147d8",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "trinodb__trino-27999",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 1
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "08cd28f4b7c39ebad5e6a1f08e3b8b3f0d841d8debe1864ce43363f502c9f28a",
+        "sha256_after": "bfd8e3936e7274f933bb703d9d42672192fb552a1dec3505a8cbfbec2ad9533b",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      },
+      {
+        "task": "trinodb__trino-28488",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 47,
+          "outside": 294
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "c8d8ff39500e4c6625328445fdab14402cb36ee2b53f36669b6215c5cd3245fe",
+        "sha256_after": "79d647f203283e2e2e70d8a032e4b2943378c5e25f4f2ea02bbeee2b4e2a3798",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      },
+      {
+        "task": "trinodb__trino-28868",
+        "decision": "refused",
+        "reason": "Oracle trial missing",
+        "oracle_reward": null,
+        "nop_reward": null,
+        "inventory": null,
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "484771ed7e5fcea8da8372e2459e7df0d5517262e0f199554be164237eaa50ee",
+        "sha256_after": "fca83d02f332991f34c664f13044ba7e81612209d31b96f4f8b2251aa2ff4889",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "already applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "already applied"
+        }
+      },
+      {
+        "task": "trinodb__trino-28921",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 4,
+          "outside": 52
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "611d7e89a07f4ccf9028d89a4b2c0b912b10fe56f905555b6585826fcafeda2c",
+        "sha256_after": "3ae12a198767e5d0b7879deaa7467283498396d264cd455597c8e44ef761fa06",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      },
+      {
+        "task": "trinodb__trino-29016",
+        "decision": "applied",
+        "reason": "",
+        "oracle_reward": 1.0,
+        "nop_reward": 0.0,
+        "inventory": {
+          "touched_with_lines": 2
+        },
+        "layout": "fix-at-head",
+        "layout_after": "harbor-base",
+        "added": [
+          "RUN rm -rf /app/src/.git"
+        ],
+        "sha256_before": "4a0642d9aa35ac08e0f1b415191dba2def47ae443ad65525453f9512b453608f",
+        "sha256_after": "a1860c252c01bf17edda1e4c20baa0a972c1122e134eb13286f5edcc6d33c58e",
+        "pools": {
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/swe_tasks/java-cc": "applied",
+          "/Users/anson/Projects/LegoFlow/blocks/curator/artifacts/merged_swe_tasks": "applied"
+        }
+      }
+    ]
   }
 ]
