@@ -463,6 +463,7 @@ def test_tool_calls_of_other_scaffolds_are_read_from_the_neutral_trajectory_file
     calls = provenance.transcript_calls(trial)
     assert [(c["name"], c["writes"]) for c in calls] == [("read", False), ("bash", True), ("edit", True)]
     assert calls[1]["parameters"] == {"command": "git apply /tmp/solution.patch"}
+    assert [c["id"] for c in calls] == ["c1", "c2", "c3"]            # the id the gateway answered under, kept
 
 
 def test_a_trial_whose_final_patch_was_never_captured_is_not_judged_by_it():

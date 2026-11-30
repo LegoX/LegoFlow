@@ -640,7 +640,7 @@ def neutral_trajectory_calls(path: Path) -> list[dict]:
         for call in (step.get("tool_calls") if isinstance(step, dict) and isinstance(step.get("tool_calls"), list) else []):
             if isinstance(call, dict):
                 parameters = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
-                calls.append({"name": call.get("function_name"), "parameters": parameters,
+                calls.append({"id": call.get("tool_call_id"), "name": call.get("function_name"), "parameters": parameters,
                               "writes": call_writes_file(call.get("function_name") or "", parameters)})
     return calls
 
