@@ -129,6 +129,9 @@ runtime_info:
       temperature: 1.0
       env: {}                                 # extra agent environment, passed as Harbor --ae (scaffold-specific knobs;
                                               # for Claude Code e.g. CLAUDE_CODE_MAX_RETRIES, API_TIMEOUT_MS, CLAUDE_CODE_EFFORT_LEVEL)
+      kwargs: {}                              # extra agent keyword arguments, passed as Harbor --ak after the agent's own
+                                              # flags (for an agent brought in by agent.import_path; e.g. fork_map for
+                                              # the fork agent, scripts/fork_agent.py at the repository root)
 
     env_extra:
       HARBOR_EXCLUDE_TASKS: ""                 # space-separated task IDs to skip (prior timeouts/OOMs)

@@ -668,6 +668,15 @@ print(json.dumps({
     *)
       echo "ERROR: no default agent flags for agent.name=$AGENT_NAME (set command_override or extend start.sh)" >&2; exit 1 ;;
   esac
+  # Keyword arguments for an agent brought in by its import path
+  # (runtime_info.input.agent.kwargs), after the block's own flags for the agent.
+  local agent_kwargs agent_kwarg
+  if ! agent_kwargs="$(export_run_environment runtime_info.input.agent.kwargs)"; then
+    echo "ERROR: runtime_info.input.agent.kwargs must be a mapping of argument names to values" >&2; exit 1
+  fi
+  while IFS= read -r agent_kwarg; do
+    [[ -n "$agent_kwarg" ]] && AGENT_FLAGS+=" --ak $(printf '%q' "$agent_kwarg")"
+  done <<< "$agent_kwargs"
   RUN_COMMAND="uv run harbor run --dataset $(printf '%q' "$HARBOR_DATASET_SPEC") --registry-path $(printf '%q' "$EVAL_HARBOR_REGISTRY_PATH") --jobs-dir $(printf '%q' "$HARBOR_JOBS_DIR") --agent-import-path $(printf '%q' "$EVAL_AGENT_IMPORT_PATH") --job-name $(printf '%q' "$job_name") --mounts-json \"\$($(printf '%q' "$HARBOR_PYTHON") - <<'PY'
 import json
 import os
