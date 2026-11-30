@@ -210,12 +210,14 @@ def summarize(jobs: Path) -> list[dict]:
         counted = totals["output"] if totals is not None else (reported if isinstance(reported, int) else None)
         scale = "gateway" if totals is not None else ("agent" if counted is not None else None)
         summary = progress_summary(points, counted)
+        menu = record.get("menu") or []
         last = summary["final_reward"]
         whole = summary["diverged_at"] is None
         faithful = None if record.get("patch_match") is None else bool(record["patch_match"])
         rows.append({"task": record["task"], "trial": Path(record["trial"]).name, "job": path.parents[2].name,
                      "verdict": verdict, "output_tokens": counted, "reported_output_tokens": reported,
                      "token_scale": scale,
+                     "menu_size": len(menu), "menu_green": sum(1 for undone in menu if undone.get("reward") == 1),
                      "consistent": last == float(verdict) if whole and last is not None and isinstance(verdict, (int, float)) else None,
                      "patch_match": faithful,
                      "seconds": round(sum(point.get("seconds") or 0 for point in points), 1), **summary})

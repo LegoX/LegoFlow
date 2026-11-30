@@ -8,9 +8,10 @@ in `replay_progress.py` and `replay_shell.py`.
         --disable-verification --jobs-dir <jobs> --job-name <run> --ak replay_map=<map.json>
 
 `replay_map` names a JSON file that gives each task, by the name of its directory, the trial to replay (a
-path in it may be relative to the map). No model is called, and the container gets nothing of the trial but its
-changes. The trial the replay writes holds `agent/replay.json`: its points, `patch_match` and, when something
-failed, `error`; a trial that cannot be replayed leaves the record too, not an empty directory.
+path in it may be relative to the map). `menu` (a number, 0 without it) has a failed trial's last edits scored
+undone, one at a time, on its final tree. No model is called, and the container gets nothing of the trial but
+its changes. The trial the replay writes holds `agent/replay.json`: its points, its `menu`, `patch_match` and,
+when something failed, `error`; a trial that cannot be replayed leaves the record too, not an empty directory.
 """
 from __future__ import annotations
 
@@ -57,10 +58,12 @@ class ReplayAgent(BaseAgent):                     # type: ignore[misc,valid-type
     def name() -> str:
         return "replay"
 
-    def __init__(self, logs_dir: Path, model_name: str | None = None, replay_map: str | None = None, **kwargs):
+    def __init__(self, logs_dir: Path, model_name: str | None = None, replay_map: str | None = None,
+                 menu: int | str = 0, **kwargs):
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         if not replay_map:
             raise ValueError("replay_map: the JSON file that gives each task the trial it replays")
+        self._menu = int(menu)                        # how many of a failed trial's last edits to score undone
         self._map_path = replay_map
         self._map_error: str | None = None       # said in each trial's record, where it can be read
         try:
@@ -103,7 +106,8 @@ class ReplayAgent(BaseAgent):                     # type: ignore[misc,valid-type
                 calls = progress.calls_with_tokens(trial)
                 result = await container.replay(environment, progress.file_operations(calls), task_dir, start=start,
                                       timeout_sec=test_timeout(task_dir, float(config.get("timeout_multiplier") or 1)),
-                                      recorded=recorded_file.read_text(errors="replace") if recorded_file.is_file() else None)
+                                      recorded=recorded_file.read_text(errors="replace") if recorded_file.is_file() else None,
+                                      menu=self._menu)
             except Exception as failure:        # the record is written in either case
                 logger.warning("task %s cannot be replayed: %s: %s", task, type(failure).__name__, failure, exc_info=True)
                 result["error"] = f"{type(failure).__name__}: {failure}"

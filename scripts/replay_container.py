@@ -261,6 +261,31 @@ async def restore(environment, root: str, kept: dict | None, empties: list[str],
     await leave_uncommitted(environment, root, baseline)
 
 
+async def undo_and_score(environment, point: dict, op: dict, scratch: Path, task_dir: Path, root: str,
+                         state: str | None, baseline: str | None, empties: list[str], timeout_sec: int) -> dict:
+    """Score the trial's final tree with one of its edits undone, and put the final state back.
+
+    An edit that a later change overwrote cannot be undone: its text is no longer in the file.
+    """
+    record: dict = {"undo": point["index"], "applied": False, "reward": None, "seconds": None}
+    path = op.get("path")
+    if op.get("kind") != "edit" or not isinstance(path, str) or not await environment.is_file(path, user="root"):
+        return record
+    before = scratch / f"before-{point['index']}"
+    await environment.download_file(source_path=path, target_path=before)
+    text = before.read_bytes().decode("utf-8", errors="surrogateescape")
+    undone = progress.edit_text(text, op["new"], op["old"])
+    if undone is None:
+        return record
+    (scratch / "undone").write_bytes(undone.encode("utf-8", errors="surrogateescape"))
+    await put(environment, path, scratch / "undone", await mode_of(environment, path))
+    record["applied"] = True
+    reward, seconds, _ = await score(environment, task_dir, f"menu-{point['index']}", timeout_sec)
+    record.update(reward=reward, seconds=seconds)
+    await restore(environment, root, None, empties, state, baseline)
+    return record
+
+
 async def patch_against(environment, root: str, baseline: str | None) -> str:
     """The changes in the container's tree against the trial's baseline, taken as Harbor takes an agent's patch:
     everything staged, untracked files included, then the index left as it was."""
@@ -283,7 +308,8 @@ async def compare_patch(environment, root: str, baseline: str | None, recorded: 
 
 
 async def replay(environment, ops: list[dict], task_dir: Path, start: str = START_DIRECTORY,
-                 timeout_sec: int = TEST_TIMEOUT, recorded: str | None = None, settle: int = SETTLE_SECONDS) -> dict:
+                 timeout_sec: int = TEST_TIMEOUT, recorded: str | None = None, settle: int = SETTLE_SECONDS,
+                 menu: int = 0) -> dict:
     """Apply the changes in order and score after each one, in the container `environment` stands for.
 
     Each state is kept by a commit and then left uncommitted in the working tree, as the agent's own changes
@@ -291,12 +317,16 @@ async def replay(environment, ops: list[dict], task_dir: Path, start: str = STAR
 
     `recorded` is the patch Harbor wrote down for the trial; `patch_match` says whether the replay's last state
     holds the same changes (None when there is no recorded patch to compare with); `settle` is how long a
-    command left in the background is given. The replay stops at the
+    command left in the background is given. `menu` is how many of a failed trial's last edits to score undone,
+    one at a time, on its final tree (`menu` in the result). The replay stops at the
     first change it cannot apply: past it the states would be its own and not the agent's.
     """
     points: list[dict] = []
+    menu_: list[dict] = []
     root: str | None = None
     baseline: str | None = None
+    state: str | None = None
+    empties: list[str] = []
     error: str | None = None
     scratch = Path(tempfile.mkdtemp(prefix="legoflow-replay-"))
     try:
@@ -322,6 +352,11 @@ async def replay(environment, ops: list[dict], task_dir: Path, start: str = STAR
             reward, seconds, remark = await score(environment, task_dir, index, timeout_sec)
             points.append(point(index, op, True, reward, seconds, remark or note))
             await restore(environment, root, kept, empties, state, baseline)
+        if error is None and menu > 0 and points and points[-1]["applied"] and not any(p["reward"] == 1 for p in points):
+            edits = [(made, ops[made["index"]]) for made in points if made["kind"] == "edit"][-menu:]
+            for made, edit in reversed(edits):         # the last edit first
+                menu_.append(await undo_and_score(environment, made, edit, scratch, task_dir, root, state, baseline,
+                                                  empties, timeout_sec))
     except Exception as failure:            # a failure of the container must not lose the states scored before it
         logger.warning("the replay stopped at change %d: %s: %s", len(points), type(failure).__name__, failure,
                        exc_info=True)
@@ -332,6 +367,6 @@ async def replay(environment, ops: list[dict], task_dir: Path, start: str = STAR
     if error is None and len(points) == len(ops) and (not points or points[-1]["applied"]):
         root = root or await repository(environment, start)
         match = await compare_patch(environment, root, baseline, recorded)
-    return {"points": points, "patch_match": match, "error": error}
+    return {"points": points, "menu": menu_, "patch_match": match, "error": error}
 
 

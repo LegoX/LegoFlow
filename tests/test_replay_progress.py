@@ -440,6 +440,19 @@ def test_when_the_gateway_left_a_record_its_total_is_the_trials_even_if_it_is_ze
         0, None, 100, "gateway")
 
 
+def test_a_row_says_how_many_of_its_menu_candidates_passed(tmp_path):
+    jobs = tmp_path / "jobs"
+    source = tmp_path / "trial-h"
+    source.mkdir()
+    (source / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}}))
+    agent = jobs / "run1" / "task-h__abc" / "agent"
+    agent.mkdir(parents=True)
+    (agent / "replay.json").write_text(json.dumps({"task": "task-h", "trial": str(source), "points": [], "menu": [
+        {"undo": 3, "applied": True, "reward": 1.0}, {"undo": 2, "applied": True, "reward": 0.0}, {"undo": 1, "applied": False, "reward": None}]}))
+    row = replay.summarize(jobs)[0]
+    assert (row["menu_size"], row["menu_green"]) == (3, 1)
+
+
 def test_summarize_does_not_vouch_for_a_replay_that_left_the_agents_states(tmp_path):
     jobs = tmp_path / "jobs"
     source = tmp_path / "trial-c"

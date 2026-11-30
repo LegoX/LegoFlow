@@ -421,6 +421,40 @@ def test_the_task_is_named_from_the_trial_directory_up_to_its_last_marker(tmp_pa
     assert json.loads((environment.root / "logs" / "apache__maven-11400__zbpnurq" / "agent" / "replay.json").read_text())["task"] == "apache__maven-11400"
 
 
+def test_a_failed_trials_menu_scores_its_last_edits_undone_one_at_a_time(tmp_path):
+    """A failed trial may hold a passing change in its own history. Undoing the last edit only returns to the
+    state before it, which the replay scored; undoing an earlier one while a later one stays gives a state the
+    trial never reached: here the second edit was right and the first, still in the tree, is what fails."""
+    environment = LocalEnvironment(tmp_path / "box")
+    (environment.root / "app" / "a.py").write_text("x = 1\ny = 1\n")
+    wrong = ("a", "Edit", {"file_path": "/app/a.py", "old_string": "y = 1", "new_string": "y = 9"})
+    right = ("b", "Edit", {"file_path": "/app/a.py", "old_string": "x = 1", "new_string": "x = 2"})
+    trial = write_trial(tmp_path / "trial", [wrong, right])
+    task = mini_task(environment, '#!/bin/bash\n[ "$(cat /app/a.py | tr \'\\n\' \' \')" = "x = 2 y = 1 " ] '
+                                       '&& echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n')
+    result = run(environment, trial, task, menu=8)
+    assert [p["reward"] for p in result["points"]] == [0.0, 0.0]                 # as the trial ended: a failure
+    assert [(m["undo"], m["applied"], m["reward"]) for m in result["menu"]] == [(1, True, 0.0), (0, True, 1.0)]
+    assert (environment.root / "app" / "a.py").read_text() == "x = 2\ny = 9\n"    # the final state is back
+    assert result["error"] is None
+
+
+def test_a_trial_that_passed_has_no_menu_and_an_overwritten_edit_cannot_be_undone(tmp_path):
+    environment = LocalEnvironment(tmp_path / "box")
+    (environment.root / "app" / "a.py").write_text("x = 1\n")
+    trial = write_trial(tmp_path / "trial", [EDIT_ONE, EDIT_TWO])
+    assert run(environment, trial, mini_task(environment), menu=8)["menu"] == []
+
+    environment = LocalEnvironment(tmp_path / "box-menu")
+    (environment.root / "app" / "a.py").write_text("x = 1\n")
+    overwritten = ("b", "Edit", {"file_path": "/app/a.py", "old_string": "x = 2", "new_string": "x = 20\n"})
+    later = ("c", "Edit", {"file_path": "/app/a.py", "old_string": "x = 20", "new_string": "x = 200\n"})
+    trial = write_trial(tmp_path / "trial-menu", [EDIT_ONE, overwritten, later])
+    result = run(environment, trial, mini_task(environment), menu=8)
+    # `x = 2` is still the head of `x = 200`, so that one can be undone; `x = 20` followed by a new line cannot
+    assert [(m["undo"], m["applied"], m["reward"]) for m in result["menu"]] == [(2, True, 0.0), (1, False, None), (0, True, 0.0)]
+
+
 def test_an_edit_outside_the_first_repository_stops_the_replay(tmp_path):
     environment = LocalEnvironment(tmp_path / "box")
     (environment.root / "app" / "src").mkdir()
@@ -437,7 +471,7 @@ def test_an_edit_outside_the_first_repository_stops_the_replay(tmp_path):
 def make_agent(trials: dict, logs: Path, task_dir: Path) -> object:
     """A ReplayAgent made without Harbor's constructor, which this host does not have."""
     made = object.__new__(agent.ReplayAgent)
-    made.logs_dir, made._trials, made._map_path, made._map_error = logs, trials, "map.json", None
+    made.logs_dir, made._trials, made._map_path, made._map_error, made._menu = logs, trials, "map.json", None, 0
     (logs.parent / "config.json").write_text(json.dumps({"task": {"path": str(task_dir)}, "timeout_multiplier": 5.0}))
     return made
 
