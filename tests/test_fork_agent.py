@@ -9,6 +9,7 @@ for the block's own agent, which remembers what it was asked to run.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import re
@@ -94,7 +95,7 @@ def make(trial: Path | None, root: Path, message: str | None = None):
     agent._trials = {"task-x": str(trial)} if trial else {}
     agent._map_path, agent._map_error, agent._message_error = "map.json", None, None
     agent._message = message or fork.DEFAULT_MESSAGE
-    agent._resume = None
+    agent._messages, agent._message_map, agent._resume = None, "messages.json", None
     FakeBase.asked = []
     return agent
 
@@ -129,7 +130,7 @@ def test_the_task_is_named_from_the_tasks_own_directory_however_harbor_shortened
     (agent.logs_dir.parent / "config.json").write_text(json.dumps({"task": {"path": str(tmp_path / full)}}))
     agent._trials = {full: str(trial)}
     agent._map_path, agent._map_error, agent._message_error, agent._resume = "map.json", None, None, None
-    agent._message = fork.DEFAULT_MESSAGE
+    agent._message, agent._messages = fork.DEFAULT_MESSAGE, None
     FakeBase.asked = []
     asyncio.run(agent.run("solve the task", environment, None))
     assert (environment.root / "app" / "a.py").read_text() == "x = 3\n" and agent.asked
@@ -147,7 +148,8 @@ def test_a_recorded_patch_with_a_binary_change_is_recorded_not_continued(tmp_pat
     except RuntimeError as error:
         assert "binary" in str(error)
     assert agent.asked == [] and (environment.root / "app" / "a.py").read_text() == "x = 1\n"
-    assert "binary" in json.loads((agent.logs_dir / "fork.json").read_text())["error"]
+    written = json.loads((agent.logs_dir / "fork.json").read_text())
+    assert "binary" in written["error"] and written["message"] is None      # no message was given: the key says so
 
 
 def test_a_message_file_that_cannot_be_read_is_recorded_in_each_trial(tmp_path):
@@ -227,3 +229,72 @@ def test_a_map_that_cannot_be_read_fails_every_trial_before_any_runs(tmp_path):
         assert "map.json is not JSON" in str(error)
     assert agent.asked == []
     assert json.loads((agent.logs_dir / "fork.json").read_text())["error"] == "ValueError: map.json is not JSON"
+
+
+def test_a_message_map_gives_each_continued_task_its_own_message(tmp_path):
+    """Two arms of an experiment at one state differ only in the message. The map is keyed by the task's name, as
+    the fork map is, and the record says which message was given, so that an arm can be checked afterwards."""
+    environment = LocalEnvironment(tmp_path / "box")
+    trial = finished_trial(tmp_path / "trial")
+    agent = make(trial, tmp_path)
+    own = "An account of a difficulty in another repository. Check what depends on what you changed."
+    agent._messages = {"task-x": own}
+    asyncio.run(agent.run("solve the task", environment, None))
+    assert agent.asked == [(own, "--max-turns 8 --resume s-123")]
+    written = json.loads((agent.logs_dir / "fork.json").read_text())
+    assert written["message"] == hashlib.sha256(own.encode()).hexdigest()[:16]
+
+
+def test_a_continued_task_the_message_map_does_not_name_is_not_run(tmp_path):
+    """It would be continued from another arm's message, or from the default, and counted in that arm."""
+    environment = LocalEnvironment(tmp_path / "box")
+    trial = finished_trial(tmp_path / "trial")
+    agent = make(trial, tmp_path)
+    agent._messages = {}
+    try:
+        asyncio.run(agent.run("solve the task", environment, None))
+    except RuntimeError as error:
+        assert "no message for task 'task-x'" in str(error)
+    else:
+        raise AssertionError("a continued task without its own message must not run")
+    assert agent.asked == [] and (environment.root / "app" / "a.py").read_text() == "x = 1\n"
+    written = json.loads((agent.logs_dir / "fork.json").read_text())
+    assert written["error"] == "LookupError: the message map messages.json names no message for task 'task-x'"
+    assert written["message"] is None
+
+
+def test_a_fresh_task_is_not_held_to_the_message_map(tmp_path):
+    environment = LocalEnvironment(tmp_path / "box")
+    agent = make(None, tmp_path)
+    agent._messages = {}
+    asyncio.run(agent.run("solve the task", environment, None))
+    assert agent.asked == [("solve the task", "--max-turns 8")]
+
+
+def test_a_message_map_that_cannot_be_read_fails_every_trial(tmp_path):
+    """Read through the agent's own constructor: a file that is missing, is not JSON, or does not give each task
+    a text of its own. A good one is kept, and an agent without one has none."""
+    (tmp_path / "broken.json").write_text("{not json")
+    (tmp_path / "wrong.json").write_text(json.dumps({"task-x": ["a", "list"]}))
+    (tmp_path / "empty.json").write_text(json.dumps({"task-x": "  "}))
+    (tmp_path / "list.json").write_text(json.dumps(["task-x"]))
+    (tmp_path / "null.json").write_text("null")
+    (tmp_path / "scalar.json").write_text('"a text"')
+    for path in (tmp_path / "nowhere.json", tmp_path / "broken.json", tmp_path / "wrong.json", tmp_path / "empty.json",
+                 tmp_path / "list.json", tmp_path / "null.json", tmp_path / "scalar.json"):
+        agent = fork.fork_agent_class(FakeBase)(tmp_path / "logs", fork_map="map.json", fork_message_map=str(path))
+        assert agent._message_error and path.name in agent._message_error and agent._messages == {}, path.name
+    (tmp_path / "good.json").write_text(json.dumps({"task-x": "its own message", "task-y": "another"}))
+    agent = fork.fork_agent_class(FakeBase)(tmp_path / "logs", fork_map="map.json", fork_message_map=str(tmp_path / "good.json"))
+    assert agent._message_error is None and agent._messages == {"task-x": "its own message", "task-y": "another"}
+    assert fork.fork_agent_class(FakeBase)(tmp_path / "logs", fork_map="map.json")._messages is None
+
+
+def test_a_task_only_the_message_map_names_runs_as_a_fresh_trial(tmp_path):
+    """The message map never decides what is continued; the fork map does."""
+    environment = LocalEnvironment(tmp_path / "box")
+    agent = make(None, tmp_path)
+    agent._messages = {"task-x": "a message for a continuation"}
+    asyncio.run(agent.run("solve the task", environment, None))
+    assert agent.asked == [("solve the task", "--max-turns 8")]
+    assert (environment.root / "app" / "a.py").read_text() == "x = 1\n"

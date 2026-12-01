@@ -10,17 +10,20 @@ tree as it scores any trial. Nothing else of the trial reaches the container.
 
     PYTHONPATH=<repository>/scripts harbor run --path <task links> --agent-import-path fork_agent:ForkAgent \\
         --ak max_turns=8 --ak temperature=1.0 --ak fork_map=<map.json> [--ak fork_message_file=<file>] \\
-        ... and the agent environment the block's launcher passes for its own agent
+        [--ak fork_message_map=<messages.json>] ... and the agent environment the block's launcher passes
 
 `fork_map` gives each task, by the name of its directory, the directory of the trial to continue. A task the map
 does not name runs as a fresh trial, with its instruction. `fork_message_file` holds the message the agent is
 continued from; without it a default message asks the agent to test what it changed, including what depends on
-it. The trial writes `agent/fork.json`: what it continued from, or why it could not. A trial whose recorded
-patch holds a binary change is not continued (Harbor writes such a change as a notice no `git apply` takes),
-and a map or a message that cannot be read fails every trial, so that none runs as something it is not.
+it. `fork_message_map` holds a message for each task by name, for runs whose arms differ only in that message: a
+continued task then has its own message and is not continued without one. The trial writes `agent/fork.json`:
+what it continued from, the message it was given (by a hash of its text), or why it could not. A trial whose
+recorded patch holds a binary change is not continued (Harbor writes such a change as a notice no `git apply`
+takes), and a map or a message that cannot be read fails every trial, so that none runs as something it is not.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -90,6 +93,12 @@ def put_conversation_back(trial: Path, logs_dir: Path) -> None:
     shutil.copytree(source, logs_dir / "sessions" / "projects", dirs_exist_ok=True)
 
 
+def message_map_is_well_formed(messages: object) -> bool:
+    """Whether a message map gives each task's name a text of its own."""
+    return isinstance(messages, dict) and all(isinstance(task, str) and isinstance(text, str) and text.strip()
+                                              for task, text in messages.items())
+
+
 def fork_agent_class(base):
     """The fork agent over `base`, the block's own Claude Code agent: the continuation runs through its `run`,
     with the flags it builds and one more, `--resume`."""
@@ -98,7 +107,7 @@ def fork_agent_class(base):
         """Harbor agent that continues a finished trial of its task from where it stopped."""
 
         def __init__(self, logs_dir: Path, model_name: str | None = None, fork_map: str | None = None,
-                     fork_message_file: str | None = None, **kwargs):
+                     fork_message_file: str | None = None, fork_message_map: str | None = None, **kwargs):
             super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
             if not fork_map:
                 raise ValueError("fork_map: the JSON file that gives each task the trial it continues")
@@ -114,6 +123,16 @@ def fork_agent_class(base):
                     self._message = Path(fork_message_file).read_text()
                 except OSError as failure:
                     self._message_error = f"{type(failure).__name__}: the message file {fork_message_file} cannot be read: {failure}"
+            self._messages: dict | None = None       # a message a task, when the run's arms differ only in it
+            self._message_map: str | None = fork_message_map
+            if fork_message_map:
+                try:
+                    self._messages = json.loads(Path(fork_message_map).read_text())
+                    if not message_map_is_well_formed(self._messages):
+                        raise ValueError("it must map each task's name to a text that is not empty")
+                except (OSError, ValueError) as failure:
+                    self._messages = {}
+                    self._message_error = f"{type(failure).__name__}: the message map {fork_message_map} cannot be read: {failure}"
             self._resume: str | None = None
 
         def build_cli_flags(self) -> str:
@@ -154,11 +173,12 @@ def fork_agent_class(base):
 
         async def run(self, instruction: str, environment, context) -> None:
             """Continue the task's trial from the message, or run the task as a fresh trial when the map does
-            not name it. A trial that cannot be put back is not continued: the fork is recorded as failed. A
+            not name it. With a message map, a continued task has its own message or is not continued. A trial
+            that cannot be put back is not continued: the fork is recorded as failed. A
             map or a message that cannot be read fails every trial, so none runs."""
             task = self.logs_dir.parent.name.rsplit("__", 1)[0]      # a trial directory is named `<task>__<id>`
             record: dict = {"task": task, "trial": None, "session": None, "continued": False,
-                            "error": self._map_error or self._message_error}
+                            "error": self._map_error or self._message_error, "message": None}
             named = None
             if record["error"] is None:
                 try:
@@ -167,19 +187,26 @@ def fork_agent_class(base):
                     named = self._trials.get(task)
                 except (OSError, ValueError, KeyError, TypeError) as failure:
                     record["error"] = f"{type(failure).__name__}: the trial's configuration cannot be read: {failure}"
+            message = self._message
             if record["error"] is None and named is not None:
                 try:
+                    if self._messages is not None:        # the run's arms differ in the message: none falls back
+                        if task not in self._messages:
+                            raise LookupError(f"the message map {self._message_map} names no message for task {task!r}")
+                        message = self._messages[task]
                     record.update(await self._fork(environment, self._trial_for(task)))
-                except (RuntimeError, OSError, ValueError, KeyError) as failure:
+                except (RuntimeError, OSError, ValueError, LookupError) as failure:
                     logger.warning("task %s cannot be continued: %s: %s", task, type(failure).__name__, failure,
                                    exc_info=True)
                     record["error"] = f"{type(failure).__name__}: {failure}"
                     self._record(environment, record)
                     raise RuntimeError(record["error"]) from failure
+            given = message if record["continued"] else instruction
+            record["message"] = hashlib.sha256(given.encode("utf-8")).hexdigest()[:16]
             self._record(environment, record)
             if record["error"] is not None:
                 raise RuntimeError(record["error"])
-            await super().run(self._message if record["continued"] else instruction, environment, context)
+            await super().run(given, environment, context)
 
     return ForkAgent
 
