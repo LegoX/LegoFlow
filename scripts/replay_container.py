@@ -196,7 +196,7 @@ async def run_command(environment, op: dict, start: str, settle: int, root: str 
     return True, "shell", None
 
 
-async def score(environment, task_dir: Path, index: int, timeout_sec: int) -> tuple[float | None, float | None, str | None]:
+async def score(environment, task_dir: Path, index: str | int, timeout_sec: int) -> tuple[float | None, float | None, str | None]:
     """Run the task's own tests where Harbor's verifier does, as root from the image's working directory.
 
     The output of each run is kept beside the verifier's, as `replay-<index>.txt`. The reward is None when the
@@ -212,7 +212,7 @@ async def score(environment, task_dir: Path, index: int, timeout_sec: int) -> tu
         await environment.exec(command=f"{TEST_SCRIPT} > /logs/verifier/replay-{index}.txt 2>&1", user="root",
                                timeout_sec=timeout_sec)
     except (RuntimeError, asyncio.TimeoutError) as failure:       # Harbor raises when a command runs out of time
-        logger.info("the tests of state %d did not finish: %s", index, failure)
+        logger.info("the tests of state %s did not finish: %s", index, failure)
         note = "the tests did not finish"
     seconds = round(time.monotonic() - started, 1)
     text = await _reward_text(environment, REWARD_FILE)
@@ -224,7 +224,7 @@ async def score(environment, task_dir: Path, index: int, timeout_sec: int) -> tu
     try:
         return (float(text), seconds, note) if text else (None, seconds, note or "the tests wrote no reward")
     except ValueError:
-        logger.warning("the tests of state %d wrote no number as their reward", index)
+        logger.warning("the tests of state %s wrote no number as their reward", index)
         return None, seconds, note or "the tests wrote no reward"
 
 
