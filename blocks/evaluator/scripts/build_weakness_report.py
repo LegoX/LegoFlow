@@ -324,7 +324,8 @@ def load_checkpoint_ref(job_dirs: list[Path],
                   file=sys.stderr)
             continue
         if isinstance(receipt, dict):
-            r_sha = str(receipt.get("checkpoint_sha256") or "unknown")
+            # A child's own weights when the receipt hashed them: adapters of one shape share a manifest hash.
+            r_sha = str((receipt.get("weights") or {}).get("sha256") or receipt.get("checkpoint_sha256") or "unknown")
             r_round = receipt.get("round")
             key = f"round{r_round}:{r_sha[:12]}"
             seen.setdefault(key, r_sha)

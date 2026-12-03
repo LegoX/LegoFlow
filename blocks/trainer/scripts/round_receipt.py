@@ -281,6 +281,14 @@ def build_receipt(args: argparse.Namespace) -> dict[str, Any]:
     if identity.is_file():
         receipt["training"] = "identity"
         receipt["base_model"] = _identity_base_model(identity)
+    if getattr(args, "plant", None) is not None:      # everything the run was made of, each input hashed
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from receipt_plant import digest, plant_of  # beside this script
+        receipt["plant"] = plant_of(args.plant)
+        receipt["plant_sha256"] = digest(receipt["plant"])
+        if not identity.is_file():                 # an identity checkpoint is the base by design: its children are alike
+            from receipt_plant import weights_of
+            receipt["weights"] = weights_of(checkpoint)
     return receipt
 
 
@@ -339,6 +347,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help=f"RSI loop round (default: ${ROUND_ENV} env, else 1)",
+    )
+    parser.add_argument(
+        "--plant",
+        type=Path,
+        default=None,
+        help="Plant file naming everything the run was made of (receipt_plant.py); each input is hashed into the receipt",
     )
     return parser.parse_args()
 
