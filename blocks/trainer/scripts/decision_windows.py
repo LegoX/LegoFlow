@@ -16,11 +16,14 @@ begin with (`scripts/compact_lesson.py` leaves it out).
   first user turn, which a chat template needs) and then the longest run of messages that leads to the action and
   fits `cutoff_len` with it. The action's tokens, its end-of-turn terminator included, are labelled; everything
   else is -100. The run is found by rendering candidate windows, never a slice that does not start with the task.
-- An action that does not fit beside the task is rejected (`TOO_LONG`). So is one whose evidence fell out: a file
-  an action writes must have been shown, or named by a call, inside the window (`NO_EVIDENCE`). What an action
-  writes is taken from the `edited` list a lesson's history carries beside the call, else from a `write_file`
-  call, else from the redirects of a shell command. shortcut: a command that edits without a redirect (a
-  stream editor, a copy, a move, a patch) is not read as writing; such an action skips the evidence check.
+  A span's `index` is the message's place in the conversation the window was cut from, whatever the window left out.
+- An action that does not fit beside the task is rejected (`TOO_LONG`). So is one whose evidence fell out
+  (`NO_EVIDENCE`): a file the action overwrites must have been shown by a call whose result is in the window, and
+  a file it makes anew must at least be named by a call or by the task's statement. What an action writes is taken
+  from the `edited` list a lesson's history carries beside the call, else from a `write_file` call, else from the
+  redirects of a shell command; which of those files were there before is the `overwrites` list beside it.
+  shortcut: a command that edits without a redirect (a stream editor, a copy, a move, a patch) is not read as
+  writing; such an action skips the evidence check.
 
 `collate(windows, pad_id)` pads windows to one length; padding is masked and labelled -100.
 """
@@ -91,6 +94,13 @@ REDIRECTS = re.compile(r"(?:^|[\s;&|])(?:>>|>)\s*([^\s;&|<>]+)")     # `> file`,
 TEE = re.compile(r"\btee\s+(?:-a\s+)?([^\s;&|]+)")
 
 
+def overwritten_by(message: dict) -> list[str]:
+    """The files an action writes that were there before it (as the lesson's history knows from the tree); when the
+    lesson does not say, every file it writes is taken to have been there."""
+    said = message.get("overwrites")
+    return sorted({str(path) for path in said}) if isinstance(said, list) else edited_by(message)
+
+
 def edited_by(message: dict) -> list[str]:
     """The files an action writes: said beside the call (`edited`, as a lesson's history says it), else read from a
     `write_file` call or from the shell redirects of a `shell` call. A redirect into a device is no file."""
@@ -116,12 +126,20 @@ def edited_by(message: dict) -> list[str]:
 
 
 def named(window: list[dict], before: int, path: str) -> bool:
-    """Whether a message of the window before the target showed or named a path."""
-    for message in window[:before]:
-        if path in str(message.get("content") or "") or any(path in str(function.get("arguments") or "")
-                                                           for function in targets_of(message)):
+    """Whether the window shows a path: a call before the target named it and the result of that call is inside
+    the window too. A call whose result fell out shows nothing, and neither does a path merely named by a later
+    call."""
+    for index in range(before - 1):
+        message, following = window[index], window[index + 1]
+        if message.get("role") == "assistant" and following.get("role") == "tool" \
+                and any(path in str(function.get("arguments") or "") for function in targets_of(message)):
             return True
     return False
+
+
+def in_task(task: list[dict], path: str) -> bool:
+    """Whether the task's statement names a path."""
+    return any(path in str(message.get("content") or "") for message in task)
 
 
 def opening(messages: list[dict]) -> list[dict]:
@@ -130,23 +148,32 @@ def opening(messages: list[dict]) -> list[dict]:
     return messages[:end + 1]
 
 
-def build(tokenizer, window: list[dict], tools: list[dict]) -> dict:
+def build(tokenizer, window: list[dict], tools: list[dict], origin: list[int] | None = None) -> dict:
     """Token ids, labels and the message-to-token spans of one window, rendered on its own. The task is one span: a
-    chat template renders the system prompt and the first user turn together or not at all."""
+    chat template renders the system prompt and the first user turn together or not at all. A span's `index` is the
+    message's place in the conversation the window was cut from (`origin`) and `in_window` its place in the window:
+    a window that leaves earlier messages out does not renumber the conversation."""
     head = len(opening(window))
+    origin = origin or list(range(len(window)))
     lengths = [0] * (len(window) + 1)
     for count in range(head, len(window) + 1):
         lengths[count] = len(tokenizer.encode(tokenizer.render(window[:count], tools)))
     input_ids = tokenizer.encode(tokenizer.render(window, tools))
-    spans = [{"index": 0, "role": "task", "start": 0, "end": lengths[head], "event": "task", "supervised": False}]
-    spans += [{"index": index, "role": str(message.get("role")), "start": lengths[index], "end": lengths[index + 1],
-               "event": event_of(message), "supervised": index == len(window) - 1}   # a window teaches its one action
-              for index, message in enumerate(window) if index >= head]
+    spans = [{"index": origin[0], "in_window": 0, "role": "task", "start": 0, "end": lengths[head], "event": "task",
+              "supervised": False}]
+    spans += [{"index": origin[index], "in_window": index, "role": str(message.get("role")), "start": lengths[index],
+               "end": lengths[index + 1], "event": event_of(message), "supervised": index == len(window) - 1}
+              for index, message in enumerate(window) if index >= head]         # a window teaches its one action
     labels = [IGNORE] * len(input_ids)
     for span in spans:
         if span["supervised"]:
             labels[span["start"]:span["end"]] = input_ids[span["start"]:span["end"]]
     return {"schema": SCHEMA, "input_ids": input_ids, "labels": labels, "spans": spans}
+
+
+def target_of(window: dict) -> int | None:
+    """Where the action a window teaches sat in the conversation it was cut from."""
+    return next((span["index"] for span in window["spans"] if span["supervised"]), None)
 
 
 def decide(tokenizer, messages: list[dict], tools: list[dict], cutoff_len: int, boundary: int | None = None) -> dict:
@@ -168,11 +195,13 @@ def decide(tokenizer, messages: list[dict], tools: list[dict], cutoff_len: int, 
             middle = (low + high) // 2
             low, high = (low, middle) if fits(task + messages[middle:index + 1]) else (middle + 1, high)
         window = task + messages[low:index + 1]
-        missing = [path for path in edited_by(message) if not named(window, len(window) - 1, path)]
+        overwritten = set(overwritten_by(message))
+        missing = [path for path in edited_by(message)
+                   if not named(window, len(window) - 1, path) and (path in overwritten or not in_task(task, path))]
         if missing:
             rejected.append({"event": event_of(message), "reason": NO_EVIDENCE, "paths": missing})
             continue
-        windows_.append(build(tokenizer, window, tools))
+        windows_.append(build(tokenizer, window, tools, list(range(len(task))) + list(range(low, index + 1))))
     return {"schema": SCHEMA, "windows": windows_, "rejected": rejected}
 
 

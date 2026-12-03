@@ -136,15 +136,21 @@ def test_arguments_given_as_a_json_string_are_read_as_the_mapping_they_encode() 
         {"role": "tool", "tool_call_id": "c", "content": "x = 1"}]
 
 
-def test_a_window_that_is_only_the_task_and_the_action_and_a_device_redirect() -> None:
-    """A long earlier message is left out rather than making the window start without the task, and a command that
-    redirects into a device is not read as writing a file."""
+def test_a_window_that_is_only_the_task_and_the_action_tells_a_new_file_from_one_overwritten() -> None:
+    """A long earlier message is left out rather than making the window start without the task. What is left must
+    still justify the action: a file the action overwrites has to have been shown inside the window, a file it
+    makes anew may be named by the task alone."""
     messages = lesson()
-    messages[3] = tool("s1", "x = 1\n" + "noise " * 900)
+    messages[3] = tool("s1", "x = 1\n" + "noise " * 900)               # the read's result no longer fits before the edit
+    report = windows.decide(Chars(), messages, TOOLS, cutoff_len=4096, boundary=4)
+    assert [(item["event"], item["reason"]) for item in report["rejected"]] == [("t1", windows.NO_EVIDENCE)]
+    messages[4] = {**messages[4], "overwrites": []}                     # the same action on a file that was not there
     report = windows.decide(Chars(), messages, TOOLS, cutoff_len=4096, boundary=4)
     window = report["windows"][0]
-    assert [span["role"] for span in window["spans"]] == ["task", "assistant"]     # the task, then the action
-    assert window["spans"][1]["event"] == "t1" and report["rejected"] == []
+    assert report["rejected"] == [] and [span["role"] for span in window["spans"]] == ["task", "assistant"]
+    assert [(span["index"], span["in_window"]) for span in window["spans"]] == [(0, 0), (4, 2)]   # the conversation is not renumbered
+    assert windows.target_of(window) == 4 and messages[windows.target_of(window)]["tool_calls"][0]["id"] == "t1"
     assert windows.edited_by(call("shell", {"command": "cat a.py > /dev/null; echo x 2> /dev/stderr"}, "c")) == []
     assert windows.edited_by({**call("shell", {"command": "true"}, "c"), "tool_calls": [{"id": "c", "type": "function", "function": {
         "name": "shell", "arguments": {"command": "printf x > b.py"}}}]}) == ["b.py"]                # arguments as a mapping
+    assert windows.overwritten_by(call("write_file", {"path": "a.py", "content": "x"}, "c")) == ["a.py"]   # not said: taken as there
