@@ -4,21 +4,23 @@
 A solved rollout is long, and a trial gives one verdict, at its end. This agent applies a trial's actions again
 (`replay_protocol.py`), names the first state that passed the task's tests, applies the actions up to there once more
 from the base of the tree to see that it passes again, cuts everything after that state, and drops a read nothing
-later needed when a replay of what remains shows the same observations and reaches the same passing state
+later needed when a replay of what remains shows the same observations and ends in the same passing state
 (`compact_lesson.py`). No model is called.
 
-    PYTHONPATH=<repository>/scripts harbor run --path <task links> --disable-verification \\
-        --agent-import-path certify_agent:CertifyAgent --ak certify_map=<map.json> [--ak certify_cut=1]
+    PYTHONPATH=<repository>/scripts EVAL_CONFIG=<profile> bash blocks/evaluator/scripts/start.sh
 
-`certify_map` gives each task, by name, the trial to certify. Its actions come from its own record:
-  - a handoff (`agent/handoff.json`): the calls that ran, the student's first and then the teacher's; the record
-    names the probe trial the student's part comes from;
+`certify_map` gives each task, by name, the trial to certify: a task-to-trial mapping, or the record a map writer
+leaves with that mapping under `tasks`. A trial's actions come from its own record:
+  - a handoff (`agent/handoff.json`): the calls that ran, the student's up to its first real edit and then the
+    teacher's; the record names the probe trial the student's part comes from;
   - a probe (`agent/probe.json`): the calls that ran, the student's;
-  - any other scaffold: its transcript's tool calls, read as the replay instruments read them (`replay_tokens.py`,
-    `replay_progress.py`): a shell command, a file written, an edit, and a barrier for a tool no replay can follow.
+  - any other scaffold: its transcript's tool calls (`replay_tokens.py`): a shell command, a file written, an edit,
+    and a barrier for a tool no replay can follow. The scaffold's own read and search tools are translated into the
+    shell command that shows the same thing, so that what they showed is part of the lesson.
+Commands run where the trial's record says its commands started, else in the image's working directory.
 The trial the agent writes holds `agent/lesson.json`: the certificate, the lessons cut from it with the history each
-keeps, what was dropped and why, and the provenance verdict on the fix. A trial that cannot be certified leaves the
-record with its reason. `scripts/make_lessons.py` turns these records into the lessons of a round.
+keeps, what was dropped and why, who solved the task, and the provenance verdict on the fix. A trial that cannot be
+certified leaves the record with its reason. `scripts/make_lessons.py` turns these records into the lessons of a round.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import shlex
 import sys
 from pathlib import Path
 
@@ -51,18 +54,25 @@ replay = _load("replay_agent")                       # the task's tests, run whe
 progress, provenance = replay.progress, replay.container.progress.provenance
 protocol = _load("replay_protocol")                  # the certificate
 lesson = _load("compact_lesson")                     # what a certificate still teaches
+handoff = _load("handoff_agent")                     # the way a map is read, shared with the teacher's agent
+read_map = handoff.read_map
 
 
-def ran(record: dict) -> list[dict]:
-    """The calls of a probe's or a handoff's record that ran."""
-    return [event for event in record.get("events") or []
-            if isinstance(event, dict) and event.get("executed") and str(event.get("command") or "").strip()]
+def ran(record: dict, up_to: int | None = None) -> list[dict]:
+    """The calls of a probe's or a handoff's record that ran, up to call `up_to` when it is given."""
+    return [event for event in record.get("events") or [] if isinstance(event, dict) and event.get("executed")
+            and str(event.get("command") or "").strip() and (up_to is None or int(event.get("call") or 0) <= up_to)]
+
+
+def quoted(value: object) -> str:
+    return shlex.quote(str(value))
 
 
 def events_of(calls: list[dict]) -> list[dict]:
     """A transcript's tool calls as neutral events, in order: a shell command run again (a read too, since what it
-    showed is part of a lesson), a file written whole, an edit, and a barrier for a tool no replay can follow. A
-    call the scaffold refused, and a read or a search that changes nothing, is no event."""
+    showed is part of a lesson), a file written whole, an edit, a scaffold's read, search or listing as the shell
+    command that shows the same thing, and a barrier for a tool no replay can follow. A call the scaffold refused
+    is no event."""
     events: list[dict] = []
     for call in calls:
         if call.get("failed"):
@@ -70,6 +80,7 @@ def events_of(calls: list[dict]) -> list[dict]:
         name = (call.get("name") or "").lower()
         parameters = call.get("parameters") if isinstance(call.get("parameters"), dict) else {}
         command = parameters.get("command")
+        path = parameters.get("file_path") or parameters.get("path")
         if name in provenance.SHELL_TOOL_NAMES and isinstance(command, str) and command.strip():
             events.append({"kind": "shell", "command": command})
         elif name in ("edit", "multiedit"):
@@ -77,43 +88,62 @@ def events_of(calls: list[dict]) -> list[dict]:
             events += [{"kind": "edit", "path": edit.get("file_path"), "old": edit.get("old_string"), "new": edit.get("new_string"),
                         "replace_all": bool(edit.get("replace_all"))}
                        for edit in (edits or [parameters]) if isinstance(edit, dict)]
-        elif name == "write":
-            events.append({"kind": "write", "path": parameters.get("file_path"), "content": parameters.get("content")})
+        elif name == "write" and path:
+            events.append({"kind": "write", "path": path, "content": parameters.get("content")})
+        elif name == "read" and path:
+            offset, limit = parameters.get("offset"), parameters.get("limit")
+            lines = f" | sed -n '{int(offset)},{int(offset) + int(limit) - 1}p'" if offset and limit else ""
+            events.append({"kind": "shell", "command": f"cat -n {quoted(path)}{lines}"})
+        elif name == "grep" and parameters.get("pattern"):
+            options = ["grep", "-rn"] + (["-l"] if parameters.get("output_mode") == "files_with_matches" else [])
+            options += [f"--include={quoted(parameters['glob'])}"] if parameters.get("glob") else []
+            events.append({"kind": "shell", "command": " ".join([*options, "-e", quoted(parameters["pattern"]), "--", quoted(path or ".")])})
+        elif name == "glob" and parameters.get("pattern"):
+            events.append({"kind": "shell", "command": f"find {quoted(path or '.')} -name {quoted(str(parameters['pattern']).rsplit('/', 1)[-1])}"})
         elif name in progress.FILE_TOOLS or call.get("writes"):
             events.append({"kind": "barrier", "tool": call.get("name")})
     return events
 
 
-def actions_of(trial: Path) -> tuple[list[dict], list[str], int | None, list[str] | None]:
-    """A trial's actions as neutral events, who made each, where the teacher's part begins (None when there is
-    none), and the commands when they come from a probe's or a handoff's record (None when they come from a
-    transcript the provenance verdict reads by itself)."""
-    handoff, probe = trial / "agent" / "handoff.json", trial / "agent" / "probe.json"
-    if handoff.is_file():
-        record = json.loads(handoff.read_text(encoding="utf-8"))
-        events: list[dict] = []
+def actions_of(trial: Path) -> dict:
+    """A trial's actions as neutral events, who made each, where the teacher's part begins (None when there is none),
+    the commands when they come from a probe's or a handoff's record (None when they come from a transcript the
+    provenance verdict reads by itself), what kind of trial it was, whether a teacher continued the student's work,
+    and where its commands started."""
+    handoff_record, probe_record = trial / "agent" / "handoff.json", trial / "agent" / "probe.json"
+    if handoff_record.is_file():
+        record = json.loads(handoff_record.read_text(encoding="utf-8"))
         commands: list[str] = []
-        if record.get("continued"):
+        continued = bool(record.get("continued") and (record.get("snapshot") or {}).get("trial"))
+        if continued:
             probed = json.loads((Path(str(record["snapshot"]["trial"])) / "agent" / "probe.json").read_text(encoding="utf-8"))
-            commands += [event["command"] for event in ran(probed)]
+            commands += [event["command"] for event in ran(probed, up_to=int((probed.get("snapshot") or {}).get("call") or 0))]
         boundary = len(commands)
         commands += [event["command"] for event in ran(record)]
-        return [{"kind": "shell", "command": command} for command in commands], \
-            ["student"] * boundary + ["teacher"] * (len(commands) - boundary), boundary if record.get("continued") else None, commands
-    if probe.is_file():
-        commands = [event["command"] for event in ran(json.loads(probe.read_text(encoding="utf-8")))]
-        return [{"kind": "shell", "command": command} for command in commands], ["student"] * len(commands), None, commands
+        teacher = any(event.get("executed") for event in ran(record))
+        return {"events": [{"kind": "shell", "command": command} for command in commands],
+                "actors": ["student"] * boundary + ["teacher"] * (len(commands) - boundary),
+                "boundary": boundary if continued else None, "commands": commands, "kind": "handoff", "continued": continued,
+                "solver": "teacher" if teacher or continued else "student", "workdir": None}
+    if probe_record.is_file():
+        record = json.loads(probe_record.read_text(encoding="utf-8"))
+        commands = [event["command"] for event in ran(record)]
+        return {"events": [{"kind": "shell", "command": command} for command in commands], "actors": ["student"] * len(commands),
+                "boundary": None, "commands": commands, "kind": "probe", "continued": False, "solver": "student",
+                "workdir": record.get("workdir")}
     events = events_of(progress.calls_with_tokens(trial))
-    return events, ["teacher"] * len(events), None, None
+    return {"events": events, "actors": ["teacher"] * len(events), "boundary": None, "commands": None, "kind": "transcript",
+            "continued": False, "solver": "teacher", "workdir": None}
 
 
 def history_of(certificate: dict, actors: list[str]) -> list[dict]:
-    """The history a lesson is cut from: one entry an event as it was applied, with what it showed and what it
-    changed."""
+    """The history a lesson is cut from: one entry an event as it was applied, with what it showed, what it changed
+    and which of the changed files existed before."""
     changed = {state["index"]: state["files"] for state in certificate["states"]}
+    overwrites = {state["index"]: state.get("overwrites", []) for state in certificate["states"]}
     return [{"id": f"call-{index}", "index": index, "actor": actors[index - 1] if index <= len(actors) else "teacher",
              "replay": event, "observation": certificate["observations"].get(index), "edited": changed.get(index, []),
-             "reasoning": None}
+             "overwrites": overwrites.get(index, []), "reasoning": None}
             for index, event in enumerate(certificate["events"], start=1)]
 
 
@@ -149,7 +179,7 @@ class CertifyAgent(BaseAgent):                       # type: ignore[misc,valid-t
             raise ValueError("certify_map: the JSON file that gives each task the trial it certifies")
         self._cut, self._map_path, self._map_error, self._trials = bool(int(certify_cut)), certify_map, None, {}
         try:
-            self._trials = json.loads(Path(certify_map).read_text(encoding="utf-8"))
+            self._trials = read_map(certify_map)
         except (OSError, ValueError) as failure:
             self._map_error = f"{type(failure).__name__}: the map {certify_map} cannot be read: {failure}"
 
@@ -173,42 +203,51 @@ class CertifyAgent(BaseAgent):                       # type: ignore[misc,valid-t
     async def run(self, instruction: str, environment, context) -> None:
         """Certify the task's trial and write the record, whatever went wrong."""
         record: dict = {"task": None, "trial": None, "instruction": instruction, "certificate": None, "provenance": None,
-                        "lessons": [], "history": [], "kept": [], "dropped": [], "reason": None, "error": self._map_error}
+                        "kind": None, "continued": None, "solver": None, "teacher_boundary": None, "lessons": [],
+                        "history": [], "kept": [], "dropped": [], "reason": None, "error": self._map_error}
         try:
             config = json.loads((self.logs_dir.parent / "config.json").read_text(encoding="utf-8"))
             task_dir = Path(config["task"]["path"])
             multiplier = float(config.get("timeout_multiplier") or 1)
+            record["task"] = str((config.get("task") or {}).get("name") or task_dir.name)
             trial = self._trial_for(task_dir.name)
-            events, actors, boundary, commands = actions_of(trial)
-            if not events:
+            actions = actions_of(trial)
+            if not actions["events"]:
                 raise ValueError("the trial ran no action that a replay can follow")
-            root = await replay.container.repository(environment, ".")
+            shown = await environment.exec(command="pwd", user="root")     # an absolute path, as the backend needs
+            if shown.return_code != 0 or not (shown.stdout or "").strip():
+                raise RuntimeError("the container names no working directory")
+            workdir = actions["workdir"] or (shown.stdout or "").strip()
+            root = await replay.container.repository(environment, (shown.stdout or "").strip())
+            record.update(trial=str(trial), kind=actions["kind"], continued=actions["continued"], solver=actions["solver"],
+                          teacher_boundary=actions["boundary"], workdir=workdir)
             timeout_sec = replay.test_timeout(task_dir, multiplier)
 
             async def score(where) -> tuple[float | None, str | None]:
                 reward, _, note = await replay.container.score(where, task_dir, "certify", timeout_sec)
                 return reward, note
 
-            certificate = await protocol.replay(events, environment, root, score)
-            record.update(task=task_dir.name, trial=str(trial), teacher_boundary=boundary, certificate=certificate,
-                          provenance=provenance_of(trial, commands))
+            events, actors = actions["events"], actions["actors"]
+            certificate = await protocol.replay(events, environment, root, score, workdir=workdir)
+            record.update(certificate=certificate, provenance=provenance_of(trial, actions["commands"]))
             if certificate["first_pass"] is not None:
-                await protocol.reset(environment, root)     # applied once more from the base of the tree
-                again = await protocol.replay(certificate["events"][:certificate["first_pass"]], environment, root, score)
+                passing = certificate["events"][:certificate["first_pass"]]
+                await protocol.reset(environment, root, certificate["base"], certificate["present"])   # applied once more from the base
+                again = await protocol.replay(passing, environment, root, score, workdir=workdir)
                 certificate["confirmation"] = next((row["reward"] for row in again["states"] if row["index"] == certificate["first_pass"]), None)
                 certificate["confirmed"] = certificate["confirmation"] == 1.0
-                certificate["confirmation_from"] = "the same container, its tree put back to the base"
+                certificate["confirmation_from"] = "the same container, its tree put back to the base it started from"
                 loop = asyncio.get_running_loop()
 
                 def replayer(trial_events: list[dict]) -> dict:
                     """A cut checked in this container: what remains is applied again from the base, and only followed."""
-                    asyncio.run_coroutine_threadsafe(protocol.reset(environment, root), loop).result()
-                    return asyncio.run_coroutine_threadsafe(protocol.replay(trial_events, environment, root, None), loop).result()
+                    asyncio.run_coroutine_threadsafe(protocol.reset(environment, root, certificate["base"], certificate["present"]), loop).result()
+                    return asyncio.run_coroutine_threadsafe(
+                        protocol.replay(trial_events, environment, root, None, workdir=workdir), loop).result()
 
-                await protocol.reset(environment, root)
                 report = await asyncio.to_thread(lesson.compact, history_of(certificate, actors), certificate,
                                                  record["provenance"], replayer if self._cut else None)
-                await protocol.reset(environment, root)
+                await protocol.reset(environment, root, certificate["base"], certificate["present"])
                 record.update({key: report[key] for key in ("lessons", "history", "kept", "dropped", "reason", "required_evidence",
                                                             "reasoning_dropped")})
         except Exception as failure:                  # the record is written in either case

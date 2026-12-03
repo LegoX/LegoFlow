@@ -259,7 +259,7 @@ def test_what_running_code_leaves_behind_is_no_edit_and_the_calls_left_stay_righ
     original = Box.exec
 
     async def gone(self, command: str, **kwargs):
-        if command.endswith("&& true"):                       # only the agent's own command, not git's
+        if command.strip() == "true":                        # only the agent's own command, not git's
             raise OSError("the container is gone")
         return await original(self, command, **kwargs)
 
@@ -402,3 +402,24 @@ def test_a_task_the_map_does_not_name_starts_fresh_and_a_test_that_rewrites_sour
     made, _ = teacher_of(bare.root, [call('{"command": "true"}')], mapping)
     record = run(made, bare)
     assert (record["prefix_reward"], record["prefix_note"]) == (None, "the task has no tests to score the prefix with")
+
+
+def test_the_model_goes_on_after_its_first_edit_and_the_snapshot_is_still_the_first_edit(tmp_path: Path) -> None:
+    """A teacher continues from the first real edit, so that state is kept; the model itself is left to finish the
+    task, so that a solve by the model alone is a solve. `probe_stop_at_edit` stops it there instead."""
+    commands = ['printf "x = 2\\n" > /app/a.py', "cat /app/a.py", 'printf "x = 3\\n" > /app/a.py']
+    box = Box(tmp_path)
+    made, asked = agent_of(tmp_path, [call(json.dumps({"command": command}), identifier=f"c{n}") for n, command in enumerate(commands)],
+                           max_calls=4)
+    record = run(made, box)
+    assert [(event["call"], event["legal_edit"]) for event in record["events"]] == [(1, True), (2, False), (3, True), (4, False)]
+    assert record["events"][3]["note"] == "finish"                                   # it used its calls until the model said it was done
+    assert (record["first_legal_edit"], record["snapshot"], record["calls_left"]) == (1, {"call": 1, "patch": "call-1.patch"}, 0)
+    assert (box.root / "app" / "a.py").read_text() == "x = 3\n" and record["workdir"].endswith("app")
+    kept = json.loads((made.logs_dir / "snapshot" / "history.json").read_text())
+    assert [message["role"] for message in kept] == ["system", "user", "assistant", "tool"]     # up to the first edit, no further
+    assert asked[2][-1]["content"] == "x = 2\n(exit status 0)"                                   # what the second call showed
+    made, _ = agent_of(tmp_path / "stopped", [call('{"command": "echo x > /app/a.py"}')], max_calls=4)
+    made._stop_at_edit = True
+    record = run(made, Box(tmp_path / "stopped"))
+    assert len(record["events"]) == 1 and record["calls_left"] == 3 and record["first_legal_edit"] == 1

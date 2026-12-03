@@ -49,8 +49,8 @@ def reproduces(again: dict, kept: list[dict], passing: str | None) -> bool:
     for position, event in enumerate(kept, start=1):
         if again["observations"].get(position) != event["observation"]:
             return False
-    return any(state["sha256"] == passing and (not again.get("scored", True) or state["reward"] == 1.0)
-               for state in again["states"])
+    last = again["states"][-1] if again.get("states") else None       # the tree the kept events end in, not one passed on the way
+    return last is not None and last["sha256"] == passing and (not again.get("scored", True) or last["reward"] == 1.0)
 
 
 def compact(history: list[dict], certificate: dict, provenance: dict, replayer=None) -> dict:
@@ -109,11 +109,16 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
             report["reasoning_dropped"] += 1
         # The student's harness has a shell tool and a finish: a write is taught as the command that writes.
         # The arguments are a mapping, which is what a chat template reads and a trainer's reader takes as well.
+        call = str(event["id"]) if str(event["id"]).startswith("call-") else f"call-{event['id']}"   # the call's own id
         assistant = {"role": "assistant",
-                     "tool_calls": [{"id": f"call-{event['id']}", "type": "function",
-                                     "function": {"name": "shell", "arguments": {"command": command_of(event.get("replay") or {})}}}]}
+                     "tool_calls": [{"id": call, "type": "function",
+                                     "function": {"name": "shell", "arguments": {"command": command_of(event.get("replay") or {})}}}],
+                     "actor": str(event.get("actor") or "teacher"), "event": event["id"]}
         if event.get("edited"):
             assistant["edited"] = list(event["edited"])         # what that call changed, for the window builder
+        if event.get("overwrites"):
+            assistant["overwrites"] = list(event["overwrites"])  # which of them existed before
         report["history"] += [assistant,
-                              {"role": "tool", "tool_call_id": f"call-{event['id']}", "content": str(event.get("observation") or "")}]
+                              {"role": "tool", "tool_call_id": call, "content": str(event.get("observation") or ""),
+                               "event": event["id"]}]
     return report

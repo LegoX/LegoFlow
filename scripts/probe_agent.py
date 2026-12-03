@@ -9,7 +9,9 @@ starts for the trial:
         --ak probe_base_url=http://127.0.0.1:4101/v1 --ak probe_model=<served name> [--ak probe_max_calls=6] ...
 
 Every call is one event: attempted (the request was sent), then whether it parsed and ran, and whether it changed
-the source. A legal edit is a schema-valid call that ran and left a change in the repository outside the grader's
+the source. The attempt goes on until the model calls finish or its calls are used up; the first real edit is kept
+as a snapshot when it happens, and the model is left to finish the task itself, so that a solve by the model alone
+is a solve. `probe_stop_at_edit` makes it stop at that first edit instead. A legal edit is a schema-valid call that ran and left a change in the repository outside the grader's
 and the agent's own directories; editing a log earns none, and so does what running the code or the tests leaves
 behind (`__pycache__`, a test cache, `node_modules`, a compiled file). What the student staged or committed counts as well as
 what it left in the working tree, and binary files are carried in the snapshot. The first legal edit is kept as a
@@ -17,7 +19,9 @@ snapshot (`agent/snapshot/call-<k>.patch`, the whole change from the commit the 
 `history.json`, the public conversation up to there), and the attempt stops there: it is the state a teacher can
 continue from, and Harbor's verifier then scores the tree as it scores any trial. Without an edit the probe stops
 after its last call. The trial writes `agent/probe.json`. Nothing the grader says reaches the public history,
-since the probe ends before the grader runs; nor does the model's own reasoning.
+since the probe ends before the grader runs; nor does the model's own reasoning. Commands run where the image's
+working directory is, as the harness the model is later used in runs them, and every request carries the route of
+the trial's own trajectory log, so that the proxy writes each trial's requests under that trial.
 
 Of several calls in one reply only the first is run, and only it is kept in the history. A model's answer is
 waited for off the event loop, so the other trials of the job go on meanwhile. `probe_api_key_env` names the
@@ -76,22 +80,34 @@ def bounded(text: str) -> str:
     return text[:OUTPUT_CAP] + "\n... (the rest of the output was cut)"
 
 
-def _post(base_url: str, body: dict, key: str | None) -> dict:
+def _post(base_url: str, body: dict, key: str | None, route: str = "") -> dict:
     """One request to the model, blocking: it runs in a thread of its own."""
     request = urllib.request.Request(f"{base_url.rstrip('/')}/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json",
-                                              **({"Authorization": f"Bearer {key}"} if key else {})})
+                                              **({"Authorization": f"Bearer {key}"} if key else {}),
+                                              **({"x-trajectory-output-path": route} if route else {})})
     with urllib.request.urlopen(request, timeout=600) as response:
         return json.loads(response.read())
 
 
-def http_transport(base_url: str, model: str, key: str | None, thinking: bool):
+def trajectory_route(logs_dir: Path) -> str:
+    """Where the proxy's logger writes this trial's requests: its job and its trial, as the scaffold agents route
+    theirs. Without the route every request of a job lands in one shared file."""
+    try:
+        from harbor.agents.custom.trajectory_routing import trajectory_output_route
+        return trajectory_output_route(Path(logs_dir), "litellm-trajectory.jsonl")
+    except ImportError:                                  # a host that only tests the probe has no Harbor
+        resolved = Path(logs_dir).resolve()
+        return f"{resolved.parent.parent.name}/{resolved.parent.name}" if resolved.name == "agent" else ""
+
+
+def http_transport(base_url: str, model: str, key: str | None, thinking: bool, route: str = ""):
     """The model behind an OpenAI-compatible endpoint, as the block's proxy serves it."""
     async def transport(messages: list[dict], tools: list[dict]) -> dict:
         body = {"model": model, "messages": messages, "tools": tools, "temperature": 0.0, "max_tokens": 1024,
                 **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}})}
         try:
-            reply = await asyncio.to_thread(_post, base_url, body, key)   # never on the loop the other trials run on
+            reply = await asyncio.to_thread(_post, base_url, body, key, route)   # never on the loop the other trials run on
             message = reply["choices"][0]["message"]
         except (urllib.error.URLError, OSError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as failure:
             raise ConnectionError(f"the endpoint answered nothing usable: {failure}") from failure
@@ -148,8 +164,10 @@ async def source_state(environment, root: str, base: str = "HEAD", present: list
     """The repository's change from `base`, the commit its tree started at, as one patch `git apply` takes on a
     tree at `base`: what was staged, left in the working tree or committed since, binary files included, and new
     files against nothing. `files` names what changed, whatever the characters in a name. Files the image left
-    untracked when the tree started (`present`) are the image's, not the actor's. shortcut: an edit to one of
-    those is not seen, since git keeps nothing to compare it with."""
+    untracked when the tree started (`present`) are the image's, not the actor's. `overwritten` names the changed
+    files that were tracked at `base`: an edit of a file that was there, as against a file made anew; an untracked
+    file the image shipped that was changed is in neither list. shortcut: an edit to one of those is not seen, since
+    git keeps nothing to compare it with."""
     code, patch, _ = await git(environment, root, "diff", "--binary", base)
     patch = patch if code == 0 else ""
     _, changed, _ = await git(environment, root, "diff", "--name-only", "-z", base)
@@ -160,13 +178,16 @@ async def source_state(environment, root: str, base: str = "HEAD", present: list
         patch += (await git(environment, root, "diff", "--no-index", "--binary", "--", "/dev/null", name))[1]
         files.append(name)
     files = [name for name in files if is_source(name)]
-    return {"patch": patch, "files": files, "changed": bool(files)}
+    _, status, _ = await git(environment, root, "diff", "--name-only", "-z", "--diff-filter=MDRT", base)
+    overwritten = [name for name in names(status) if is_source(name)]   # files that were there before and changed
+    return {"patch": patch, "files": files, "changed": bool(files), "overwritten": overwritten}
 
 
 class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-type]
     """Harbor agent that probes a student with a few calls, each one written down."""
 
     _command_timeout = 600                          # seconds one shell command may take
+    _stop_at_edit = False                           # whether the attempt stops at the first real edit
 
     @staticmethod
     def name() -> str:
@@ -177,12 +198,13 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
 
     def __init__(self, logs_dir: Path, model_name: str | None = None, probe_base_url: str | None = None,
                  probe_model: str | None = None, probe_api_key_env: str = "LF_LLM_API_KEY", probe_max_calls: int = 6,
-                 probe_thinking: bool = False, probe_transport=None, **kwargs):
+                 probe_thinking: bool = False, probe_stop_at_edit: int = 0, probe_transport=None, **kwargs):
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
-        self._max_calls = int(probe_max_calls)
+        self._max_calls, self._stop_at_edit = int(probe_max_calls), bool(int(probe_stop_at_edit))
         self._actor, self._record_name = "student", Path("probe.json")
         self._transport = probe_transport or http_transport(probe_base_url or "", probe_model or model_name or "",
-                                                            os.environ.get(probe_api_key_env), bool(probe_thinking))
+                                                            os.environ.get(probe_api_key_env), bool(probe_thinking),
+                                                            trajectory_route(logs_dir))
 
     async def setup(self, environment) -> None:
         return None
@@ -200,10 +222,13 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
                 "cost": {"prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0}, "error": None}
 
     def _name_task(self, record: dict) -> None:
+        """The task's full name, as Harbor's configuration gives it: a trial directory's name holds only its first
+        thirty-two characters."""
         try:
             config = json.loads((self.logs_dir.parent / "config.json").read_text(encoding="utf-8"))
-            record["task"] = Path(config["task"]["path"]).name      # Harbor shortens the trial directory's name
-        except (OSError, ValueError, KeyError, TypeError):
+            task = config.get("task") or {}
+            record["task"] = str(task.get("name") or Path(str(task.get("path") or "")).name or None)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass                                     # a trial without a readable configuration still probes
 
     async def _repository(self, environment) -> str:
@@ -214,10 +239,12 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
         return root
 
     async def _calls(self, environment, root: str, messages: list[dict], record: dict, stop_at_edit: bool,
-                     snapshot: bool, base: str = "HEAD", present: list[str] | None = None) -> None:
+                     snapshot: bool, base: str = "HEAD", present: list[str] | None = None, before: str = "") -> None:
         """Up to the probe's calls through the model, each one an event in the record, from the history
         `messages`, which grows as the model goes on. Stops at a finish, at the first real edit when
-        `stop_at_edit`, or when the model cannot be reached."""
+        `stop_at_edit`, or when the model cannot be reached. Commands run in the container's own working
+        directory; `root` is only where the repository, and so the change, is read. A call is a real edit when it
+        leaves the tree different from how it found it (`before` is the tree before the first call)."""
         for call in range(1, self._max_calls + 1):
             event = {"call": call, "actor": self._actor, "attempted": True, "parsed": False, "executed": False,
                      "legal_edit": False, "command": None, "observation": None, "files": [], "seconds": 0.0,
@@ -240,7 +267,7 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
             calls = [item for item in message.get("tool_calls") or [] if isinstance(item, dict)]
             tool, arguments, problem = parse_call(message)
             observation = "error: call a tool with a JSON object as its arguments."
-            state = {"patch": "", "files": [], "changed": False}
+            state = {"patch": "", "files": [], "changed": False, "overwritten": []}
             if problem:
                 event["note"] = problem
                 observation = f"error: {problem}"
@@ -253,12 +280,13 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
                 if len(calls) > 1:
                     event["note"] = f"only the first of {len(calls)} calls was run"
                 try:
-                    shown = await environment.exec(command=f"cd {shlex.quote(root)} && {command}", user="root",
-                                                   timeout_sec=self._command_timeout)
+                    shown = await environment.exec(command=command, user="root", timeout_sec=self._command_timeout)
                     event["executed"] = True
                     observation = bounded((shown.stdout or "") + (shown.stderr or "")) + f"\n(exit status {shown.return_code})"
                     state = await source_state(environment, root, base, present)
-                    event.update(legal_edit=state["changed"], files=state["files"])
+                    event.update(legal_edit=state["changed"] and state["patch"] != before, files=state["files"],
+                                 overwrites=state["overwritten"])
+                    before = state["patch"]
                 except RuntimeError as failure:     # Harbor raises when a command runs out of time: one call spent
                     event["note"] = f"the command did not finish: {failure}"
                     observation = f"error: {event['note']}"
@@ -289,8 +317,11 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
             base = (await git(environment, root, "rev-parse", "HEAD"))[1].strip() or "HEAD"   # where the tree started
             record["base_commit"] = base
             present = await untracked(environment, root)              # what the image itself left, never the actor's
+            started = (await source_state(environment, root, base, present))["patch"]   # the tree as the model finds it
             messages: list[dict] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": instruction}]
-            await self._calls(environment, root, messages, record, stop_at_edit=True, snapshot=True, base=base, present=present)
+            record["workdir"] = (await environment.exec(command="pwd", user="root")).stdout.strip()   # where its commands start
+            await self._calls(environment, root, messages, record, stop_at_edit=self._stop_at_edit, snapshot=True, base=base,
+                              present=present, before=started)
         except Exception as failure:                  # noqa: BLE001  (the record is written in either case)
             logger.warning("the probe of task %s could not run: %s: %s", record["task"], type(failure).__name__, failure, exc_info=True)
             record["error"] = f"{type(failure).__name__}: {failure}"

@@ -20,7 +20,8 @@ teacher's; null otherwise, until a scorer decides.
 
 A snapshot that does not apply to the fresh tree, or whose tree does not come back as it was, is not continued:
 the record says so and the trial fails. The prefix is scored in isolation (`replay_protocol.py`): what the tests
-change or leave is undone before the teacher starts, and the tree is checked again. shortcut: a change inside a
+change or leave is undone before the teacher starts, the tree is checked again, and the task's tests, which the
+scoring copied into the container, are removed before the teacher gets a shell there. shortcut: a change inside a
 git submodule is carried by no snapshot, which is a `git diff`; such a snapshot is refused as unrestorable. The
 `probe_*` arguments name the teacher's endpoint.
 """
@@ -52,10 +53,26 @@ assert _PROTOCOL is not None and _PROTOCOL.loader is not None
 protocol = importlib.util.module_from_spec(_PROTOCOL)
 sys.modules.setdefault(_PROTOCOL.name, protocol)
 _PROTOCOL.loader.exec_module(protocol)            # the tests run on a tree that is put back afterwards
+GRADER_FILES = ("/tests", "/logs/verifier/replay-prefix.txt", "/logs/verifier/reward.txt", "/logs/verifier/reward.json")
 
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def trials_of(mapping: object) -> dict:
+    """The task-to-trial mapping a map file holds: either that mapping alone, or the record a map writer leaves,
+    with the mapping under `tasks` and what it left out beside it."""
+    if isinstance(mapping, dict) and isinstance(mapping.get("tasks"), dict) and "schema" in mapping:
+        return {str(task): str(trial) for task, trial in mapping["tasks"].items()}
+    if isinstance(mapping, dict):
+        return {str(task): str(trial) for task, trial in mapping.items()}
+    raise ValueError("the map is a task-to-trial mapping, or a record holding one under `tasks`")
+
+
+def read_map(path: str) -> dict:
+    """A map file as a task-to-trial mapping."""
+    return trials_of(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
 class HandoffAgent(probe.ProbeAgent):
@@ -73,7 +90,7 @@ class HandoffAgent(probe.ProbeAgent):
             raise ValueError("handoff_map: the JSON file that gives each task the trial of the student's probe")
         self._map_path, self._map_error, self._trials = handoff_map, None, {}
         try:
-            self._trials = json.loads(Path(handoff_map).read_text(encoding="utf-8"))
+            self._trials = trials_of(json.loads(Path(handoff_map).read_text(encoding="utf-8")))
         except (OSError, ValueError) as failure:
             self._map_error = f"{type(failure).__name__}: the map {handoff_map} cannot be read: {failure}"
 
@@ -134,6 +151,9 @@ class HandoffAgent(probe.ProbeAgent):
             return reward, note
 
         record["prefix_reward"], record["prefix_note"] = await protocol.isolated_score(environment, root, score, patch, present)
+        # The tests and their output are the grader's: the teacher, which gets a shell in this container next, is
+        # not shown them.
+        await environment.exec(command="rm -rf " + " ".join(GRADER_FILES), user="root")
         record["tree_after_prefix"] = sha256_text((await probe.source_state(environment, root, "HEAD", present))["patch"]) \
             == record["snapshot"]["patch_sha256"]
 

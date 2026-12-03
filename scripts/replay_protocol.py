@@ -21,6 +21,7 @@ when they wrote none. A write with an absolute path or a `..` lands outside the 
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import importlib.util
 import shlex
@@ -50,6 +51,8 @@ def command_of(event: dict) -> str:
     """The shell command an event runs in the repository, or a ValueError saying why it cannot."""
     if event.get("kind") == "shell" and str(event.get("command") or "").strip():
         return str(event["command"]).strip()
+    if event.get("shown"):                             # an edit: the patch that says what changed
+        return str(event["shown"])
     if event.get("kind") == "write" and str(event.get("path") or "").strip():
         folder = str(Path(str(event["path"])).parent)
         make = f"mkdir -p {shlex.quote(folder)} && " if folder not in (".", "") else ""
@@ -139,11 +142,18 @@ async def isolated_score(environment, root: str, score, patch: str, present: lis
     return reward, note
 
 
-async def reset(environment, root: str) -> None:
-    """Put the tree back to its base commit, what was tracked and what was left untracked and not ignored. A replay
-    that only follows starts from whatever tree the container holds, so it is reset first."""
-    await git(environment, root, "checkout", "-q", "--", ".")
+async def reset(environment, root: str, base: str = "HEAD", present: list[str] | None = None) -> None:
+    """Put the tree back as a replay found it: the commit it started from (`base`), tracked and committed alike, with
+    the files the image left untracked (`present`) set aside and returned, since a reset removes them. A replay that
+    only follows, and the one that confirms a pass, start from whatever tree the container holds, so they reset it
+    first. What an action left outside the repository stays."""
+    kept = [name for name in (present or []) if (await environment.exec(command=f"test -e {shlex.quote(str(Path(root) / name))}",
+                                                                         user="root")).return_code == 0]
+    archive = await stash(environment, root, kept)
+    await git(environment, root, "reset", "-q", "--hard", base)
     await git(environment, root, "clean", "-fdq")
+    if archive:
+        await environment.exec(command=f"tar -C {shlex.quote(root)} -xf {archive} && rm -f {archive}", user="root")
 
 
 def relative(root: str, path: str) -> str:
@@ -170,20 +180,36 @@ async def as_write(environment, root: str, event: dict) -> dict:
     if edited is None:
         raise ValueError(f"the text the edit replaces is not in {event['path']!r}")
     write = {"kind": "write", "path": relative(root, str(event["path"])), "content": edited}
+    if "old" in event:                                 # an edit stays an edit in the lesson: the lines that changed
+        write["shown"] = edit_command(write["path"], text, edited)
     await put(environment, str(Path(root) / event["path"]), edited)
     return write
 
 
-async def replay(events: list[dict], environment, root: str, score, freshen=None) -> dict:
+def edit_command(path: str, before: str, after: str) -> str:
+    """The shell command a person writes to make an edit: the change as a patch, with three lines of context
+    around it, applied in the repository. Only the lines that changed are in it, never the whole file."""
+    difference = list(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+                                           fromfile=f"a/{path}", tofile=f"b/{path}"))
+    if not difference:
+        return command_of({"kind": "write", "path": path, "content": after})
+    marker = "LEGOFLOW_" + hashlib.sha256("".join(difference).encode("utf-8")).hexdigest()[:8].upper()
+    return f"patch -p1 <<'{marker}'\n" + "".join(difference) + f"{marker}"
+
+
+async def replay(events: list[dict], environment, root: str, score, freshen=None, workdir: str | None = None) -> dict:
     """Apply the events again, score each state that changed in isolation, name the first that passed (confirmed
     on a fresh base when `freshen` gives one: it returns a new container's environment and its repository's root),
     and stop with a barrier at an event that cannot run. The replay starts from the tree's base commit, and the
-    files the image left untracked there are kept out of every state. With `score` None the replay only follows:
+    files the image left untracked there are kept out of every state. Commands run in `workdir`, the image's own
+    working directory unless the trial's record says otherwise. With `score` None the replay only follows:
     the tree's states are named by their hash and never scored (`scored` is False), which is what a cut is checked
     with. `events` in the certificate are the events as they were applied, an edit as the write it became."""
     certificate: dict = {"schema": SCHEMA, "states": [], "first_pass": None, "certified_up_to": 0, "scored": score is not None,
                          "barrier": None, "confirmed": None, "confirmation": None, "observations": {}, "events": []}
     present = await probe.untracked(environment, root)
+    certificate["base"] = (await git(environment, root, "rev-parse", "HEAD"))[1].strip() or "HEAD"   # where the replay started
+    certificate["present"], certificate["workdir"] = present, workdir or root
     previous: str | None = None
     for index, event in enumerate(events, start=1):
         try:
@@ -195,7 +221,7 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
             certificate["barrier"] = {"at": index, "reason": str(failure)}
             break
         certificate["events"].append(event)
-        shown = await environment.exec(command=f"cd {shlex.quote(root)} && {command}", user="root", timeout_sec=600)
+        shown = await environment.exec(command=f"cd {shlex.quote(workdir or root)} && {command}", user="root", timeout_sec=600)
         certificate["certified_up_to"] = index
         certificate["observations"][index] = probe.bounded((shown.stdout or "") + (shown.stderr or ""))
         state = await probe.source_state(environment, root, "HEAD", present)
@@ -206,7 +232,7 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
             continue                               # the tree is one already scored
         reward, note = (None, None) if score is None else await isolated_score(environment, root, score, state["patch"], present)
         certificate["states"].append({"index": index, "sha256": fingerprint, "files": state["files"],
-                                      "reward": reward, "note": note})
+                                      "overwrites": state["overwritten"], "reward": reward, "note": note})
         previous = fingerprint
         if reward == 1.0 and certificate["first_pass"] is None:
             certificate["first_pass"] = index

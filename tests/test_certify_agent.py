@@ -84,7 +84,10 @@ def test_a_solved_trial_is_certified_to_its_first_pass_confirmed_again_and_cut(t
     assert (record["task"], record["error"]) == ("a-task", None)
     certificate = record["certificate"]
     assert certificate["first_pass"] == 3 and certificate["certified_up_to"] == 4 and certificate["barrier"] is None
-    assert certificate["confirmed"] is True and certificate["confirmation_from"] == "the same container, its tree put back to the base"
+    assert certificate["confirmed"] is True
+    assert certificate["confirmation_from"] == "the same container, its tree put back to the base it started from"
+    assert len(certificate["base"]) == 40 and certificate["present"] == [] and certificate["workdir"].endswith("app")
+    assert (record["kind"], record["solver"], record["continued"], record["teacher_boundary"]) == ("probe", "student", False, None)
     assert len(runs.read_text().splitlines()) == 2              # scored once in the replay and once more from the base: a cut is only followed
     assert [state["reward"] for state in certificate["states"]] == [1.0] and record["provenance"]["problems"] == []
     assert "notes.txt" in certificate["observations"]["2"] and certificate["observations"]["1"] == "x = 1"
@@ -94,6 +97,15 @@ def test_a_solved_trial_is_certified_to_its_first_pass_confirmed_again_and_cut(t
     assert [message["role"] for message in record["history"]] == ["assistant", "tool"] * 2       # what was kept, in the student's tools
     assert record["history"][0]["tool_calls"][0]["function"]["arguments"] == {"command": "cat a.py"}
     assert record["history"][2]["edited"] == ["a.py"] and "edited" not in record["history"][1]
+    assert [message["event"] for message in record["history"]] == ["call-1", "call-1", "call-3", "call-3"]   # the ids they were given
+    assert record["history"][2]["overwrites"] == ["a.py"] and record["history"][0]["actor"] == "student"
+    # The repair survives to the lesson: its final action is the edit, found by its own id and not by its new place.
+    lines = making.lines_of(record, Chars(), 4096, "collector", "frozen")
+    (repair,) = [line for line in lines if line["final"] and line["lesson"] == "repair"]   # the action that passed
+    assert repair["target_event"] == "call-3" and repair["lesson"] == "repair" and repair["target_actor"] == "student"
+    assert repair["messages"][repair["target"]]["tool_calls"][0]["function"]["arguments"]["command"] == commands[2]
+    assert repair["messages"][-1] is repair["messages"][repair["target"]]                 # the line ends with the action it teaches
+    assert all(line["messages"][-1]["tool_calls"][0]["id"] == line["target_event"] for line in lines) and len(lines) == 3
     without = certify_trial(tmp_path / "uncut", trial, cut=False)[0]                             # the same trial, nothing dropped in between
     assert without["kept"] == ["call-1", "call-2", "call-3"] and without["dropped"] == [{"id": "call-4", "why": "after the first pass"}]
 
@@ -116,48 +128,69 @@ def test_an_unneeded_read_stays_when_what_remains_shows_something_else_and_a_tak
     assert record["reason"] == "the fix was taken, not written: nothing to teach" and record["lessons"] == []
 
 
-def test_lessons_are_rendered_with_the_students_tokenizer_and_only_the_teacher_s_actions_are_taught() -> None:
+def test_a_line_is_one_action_to_teach_and_it_is_the_last_message_of_the_line() -> None:
+    """In a continuation the teacher's actions are taught and the student's are only shown; a solve by the student
+    alone teaches the student's; a handoff the teacher had to start itself is inherited whatever job it ran in."""
     commands = ["cat a.py", 'printf "x = 3\\n" > a.py']
     certificate = {"first_pass": 2, "confirmed": True, "events": [{"kind": "shell", "command": command} for command in commands],
-                   "states": [{"index": 2, "sha256": "b" * 64, "files": ["a.py"], "reward": 1.0}], "observations": {1: "x = 1\n", 2: "(no output)"}}
+                   "states": [{"index": 2, "sha256": "b" * 64, "files": ["a.py"], "overwrites": ["a.py"], "reward": 1.0}],
+                   "observations": {1: "x = 1\n", 2: "(no output)"}}
     history = certify.history_of(certificate, ["student", "teacher"])
     report = certify.lesson.compact(history, certificate, {"leaked": False, "noop": False})
-    record = {"task": "a-task", "error": None, "teacher_boundary": 1, "instruction": "Make a.py print three.",
-              "certificate": certificate, "history": report["history"], "lessons": report["lessons"]}
+    record = {"task": "a-task", "error": None, "kind": "handoff", "continued": True, "solver": "teacher", "teacher_boundary": 1,
+              "instruction": "Make a.py print three.", "certificate": certificate, "history": report["history"], "lessons": report["lessons"]}
     assert [(taught["kind"], taught["events"]) for taught in report["lessons"]] == [("localization", ["call-1"]), ("repair", ["call-1", "call-2"])]
-    lines = making.windows_of(record, Chars(), 4096, "handoff", "active")
-    assert [(line["source"], line["labels"] > 0) for line in lines] == [("collector", True), ("handoff", True)]
-    per_line = [[message["tool_calls"][0]["function"]["arguments"]["command"] for message in line["messages"] if message.get("role") == "assistant"]
-                for line in lines]
-    assert per_line == [commands[:1], commands]                 # the student's read alone, then the teacher's edit after it
-    assert lines[0]["messages"][:2] == [{"role": "system", "content": making.SYSTEM}, {"role": "user", "content": "Make a.py print three."}]
-    assert [message["content"] for message in lines[1]["messages"] if message.get("role") == "tool"] == ["x = 1\n"]   # the action ends its window
-    assert all(set(line) == {"schema", "id", "task", "source", "sibling", "labels", "content_sha256", "certified", "messages", "tools"} for line in lines)
-    assert all("edited" not in json.dumps(line["messages"]) and "actor" not in json.dumps(line["messages"]) for line in lines)
-    assert len(selecting.select(lines, "active", selecting.MIXES["first_fork"], 24000, set(), set(), 1)["selected"]) == 2   # what a round reads
+    (line,) = making.lines_of(record, Chars(), 4096, "handoff", "active")
+    assert (line["source"], line["sibling"], line["target"], line["target_event"], line["target_actor"]) == ("handoff", "active", 4, "call-2", "teacher")
+    assert (line["lesson"], line["final"], line["solver"], line["labels"] > 0) == ("repair", True, "teacher", True)
+    taught = [message["tool_calls"][0]["function"]["arguments"]["command"] for message in line["messages"] if message.get("role") == "assistant"]
+    assert taught == commands                                   # the student's read is shown before the teacher's edit, and the edit is last
+    assert line["messages"][:2] == [{"role": "system", "content": making.SYSTEM}, {"role": "user", "content": "Make a.py print three."}]
+    assert [message["content"] for message in line["messages"] if message.get("role") == "tool"] == ["x = 1\n"]
+    assert [tool["function"]["name"] for tool in line["tools"]] == ["shell", "finish"]     # the tools the student is given
+    assert set(line) == {"schema", "id", "task", "source", "sibling", "solver", "target", "target_event", "target_actor", "lesson", "final",
+                         "labels", "content_sha256", "certified", "messages", "tools"}
+    assert all(word not in json.dumps(line["messages"]) for word in ("edited", "actor", "event", "overwrites"))
+    assert len(selecting.select([line], "active", selecting.MIXES["first_fork"], 24000, set(), set(), 1)["selected"]) == 1   # what a round reads
+    alone = making.lines_of({**record, "solver": "student"}, Chars(), 4096, "handoff", "active")
+    assert [entry["source"] for entry in alone] == ["handoff"]            # a teacher did continue: its actions are a handoff's
+    solved = certify.lesson.compact(certify.history_of(certificate, ["student", "student"]), certificate, {"leaked": False, "noop": False})
+    solved_alone = {**record, "kind": "probe", "solver": "student", "teacher_boundary": None,
+                    "history": solved["history"], "lessons": solved["lessons"]}
+    own = making.lines_of(solved_alone, Chars(), 4096, "handoff", "active")
+    assert [(entry["source"], entry["target_actor"], entry["target_event"]) for entry in own] == [
+        ("collector", "student", "call-1"), ("collector", "student", "call-1"), ("collector", "student", "call-2")]
+    fell_back = making.lines_of({**record, "continued": False, "teacher_boundary": None}, Chars(), 4096, "handoff", "active")
+    assert {entry["source"] for entry in fell_back} == {"inherited"} and len(fell_back) == 2   # the teacher started the task itself
     for broken in ({**record, "error": "ValueError: no trial"}, {**record, "lessons": []},
                    {**record, "certificate": {**certificate, "confirmed": False}}):
-        assert making.windows_of(broken, Chars(), 4096, "handoff", "active") == []
-    narrow = making.windows_of(record, Chars(), 150, "handoff", "active")                  # a window too long for the cutoff
-    assert all(len(making.windows.decide(Chars(), line["messages"], line["tools"], 10 ** 6)["windows"][0]["input_ids"]) <= 150 for line in narrow)
+        assert making.lines_of(broken, Chars(), 4096, "handoff", "active") == []
+    assert making.lines_of(record, Chars(), 60, "handoff", "active") == []          # the action does not fit the window: no line
 
 
 def test_actions_come_from_a_transcript_too_and_an_edit_becomes_the_write_it_amounts_to(tmp_path: Path) -> None:
     calls = [{"name": "Bash", "parameters": {"command": "cat a.py"}},
-             {"name": "Read", "parameters": {"file_path": "a.py"}},                         # changes nothing: no event
+             {"name": "Read", "parameters": {"file_path": "a.py"}},                         # shown again, so that what it showed is kept
+             {"name": "Grep", "parameters": {"pattern": "x = ", "path": "pkg", "output_mode": "files_with_matches"}},
+             {"name": "Glob", "parameters": {"pattern": "**/*.py"}},
              {"name": "Edit", "parameters": {"file_path": "/app/a.py", "old_string": "x = 1", "new_string": "x = 3"}},
              {"name": "NotebookEdit", "parameters": {"notebook_path": "nb.ipynb"}, "writes": True}]
     events = certify.events_of(calls)
-    assert [event["kind"] for event in events] == ["shell", "edit", "barrier"] and events[1] == {
-        "kind": "edit", "path": "/app/a.py", "old": "x = 1", "new": "x = 3", "replace_all": False}
+    assert [event["kind"] for event in events] == ["shell", "shell", "shell", "shell", "edit", "barrier"]
+    assert [event["command"] for event in events[:4]] == ["cat a.py", "cat -n a.py", "grep -rn -l -e 'x = ' -- pkg", "find . -name '*.py'"]
+    assert events[4] == {"kind": "edit", "path": "/app/a.py", "old": "x = 1", "new": "x = 3", "replace_all": False}
     box = Box(tmp_path / "box")
     protocol, root = certify.protocol, str(box.root / "app")
     certificate = asyncio.run(protocol.replay(events, box, root, score=None))          # a replay that only follows
     assert certificate["scored"] is False and certificate["first_pass"] is None and len(certificate["states"]) == 1
-    assert certificate["events"][1] == {"kind": "write", "path": "/app/a.py", "content": "x = 3\n"}   # as given: this stand-in's root is elsewhere
+    applied = certificate["events"][4]                                                # as given: this stand-in's root is elsewhere
+    assert applied["kind"] == "write" and applied["path"] == "/app/a.py" and applied["content"] == "x = 3\n"
+    patch = protocol.command_of(applied)
+    assert patch.startswith("patch -p1 <<'LEGOFLOW_") and "-x = 1\n+x = 3" in patch     # the lesson says what changed, never the whole file
+    assert certificate["states"][0]["overwrites"] == ["a.py"]
     assert (protocol.relative("/app", "/app/pkg/a.py"), protocol.relative("/app", "/elsewhere/a.py")) == ("pkg/a.py", "/elsewhere/a.py")
-    assert (box.root / "app" / "a.py").read_text() == "x = 3\n" and certificate["barrier"]["at"] == 3
-    asyncio.run(protocol.reset(box, root))
+    assert (box.root / "app" / "a.py").read_text() == "x = 3\n" and certificate["barrier"]["at"] == 6
+    asyncio.run(protocol.reset(box, root, certificate["base"], certificate["present"]))
     assert (box.root / "app" / "a.py").read_text() == "x = 1\n"                       # back at the base, for the next replay
     wrong = certify.events_of([{"name": "Edit", "parameters": {"file_path": "a.py", "old_string": "x = 9", "new_string": "x = 3"}}])
     refused = asyncio.run(protocol.replay(wrong, box, root, score=None))
