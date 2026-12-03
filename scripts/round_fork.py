@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""One fork of the loop: three children of one parent, what each is trained on, and the one that is promoted.
+
+A round trains three children of the same parent on purpose. Active learns from the collector's own solves and from
+a teacher's continuations out of the collector's states; Frozen from a collector that never changed; Teacher-only
+from the teacher alone. They are comparable only when they come from one parent and their receipts say so. This
+plans the three beside each other and, run again after an interrupt, continues:
+
+- The parent is a verified round receipt. A round already planned from another parent is refused.
+- Each child gets a directory: `mix.json` (which lessons, in the round's shares: `scripts/select_lessons.py`),
+  `lf.json` (one record an action, cut to windows by the Trainer's `decision_windows.py`, so a record teaches its
+  last turn), `request.json` and `train.yaml` (the one-card QLoRA profile, `qlora_config.py`), all naming the
+  parent's adapter as the parent, and `plant.json`, what the run is made of, for the receipt the Trainer writes
+  after it (`round_receipt.py --plant`). What exists is not written again.
+- The mix is 25/50/25 (collector, handoff, inherited) until the ledger holds eight distinct repairs by the student
+  collectors; then it is 50/25/25.
+- A child with a round receipt is `trained` when its receipt verifies and its plant names this round's parent, and
+  `refused` otherwise (trained from another parent, or changed since its receipt was written). Only `trained`
+  children enter the evaluation queue, each with its receipt and the seal's registry.
+- Run again, the same call continues the round: the plan holds the hash of each child's four files, of the lessons
+  and of the seal. A child whose files changed after it was planned, or whose lessons touch a task the seal
+  protects, is refused; other lessons or another seal refuse the round; two trained children with one set of
+  weights (by their bytes: adapters of one shape share the receipt's manifest hash) are refused.
+- Nothing here allocates a purchase or trains: the ledger is read, never written, and the plan records its state.
+- The child that is propagated is Active, and only it.
+
+Usage:
+  python3 scripts/round_fork.py fork --parent-receipt <round_receipt.json> --base <model dir> --seal <seal dir> \\
+      --lessons lessons.jsonl --ledger rollouts.jsonl --out <round dir> --round N --tokenizer <name or path> \\
+      [--students student-S1,student-S2] [--budget 200000]
+  python3 scripts/round_fork.py closing --plan <round dir>/plan.json --closing <evaluator profile> \\
+      [--serving <the request that served the parent>]
+
+`closing` writes each trained child what its closing evaluation needs, beside its request, and prints the variables
+its `closing-eval` and `report` stages take: the child's own checkpoint and its own receipt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import itertools
+import json
+import os
+import sys
+from pathlib import Path
+
+import yaml
+
+SCHEMA = "legoflow.round_fork.v1"
+SUMMARY = "One fork of the loop: three children of one parent, what each is trained on, and the one that is promoted."
+CHILDREN = ("active", "frozen", "teacher_only")
+SECOND_FORK_AFTER = 8            # distinct repairs by the student collectors before the second mix
+SEED, WINDOW, AUDIT = 20261203, 4096, 320    # the lesson draw's seed, the training window, the audit's size
+ROOT = Path(__file__).resolve().parent
+
+
+class Refused(ValueError):
+    """A rule of the round, not a broken input, stands in the way."""
+
+
+def tools(name: str):
+    """A script of this repository by its file name, wherever it lives."""
+    for folder in (ROOT, ROOT.parent / "blocks" / "trainer" / "scripts", ROOT.parent / "blocks" / "evaluator" / "scripts"):
+        if (folder / f"{name}.py").is_file():
+            spec = importlib.util.spec_from_file_location(name, folder / f"{name}.py")
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules.setdefault(name, module)
+            spec.loader.exec_module(module)
+            return module
+    raise FileNotFoundError(name)
+
+
+selector, windows, qlora, plant, seal = (tools(name) for name in ("select_lessons", "decision_windows", "qlora_config",
+                                                                    "receipt_plant", "seal_subsets"))
+TOOL_SCHEMA = [{"type": "function", "function": {"name": "shell", "description": "Run one shell command in the repository.",
+                                                  "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                                                                 "required": ["command"]}}}]
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def named(path: Path) -> str:
+    """A path as the repository names it when it is inside the repository, so that a request planned on one machine
+    is read on the one that trains; any other path as it is."""
+    resolved = path.resolve()
+    return os.path.relpath(resolved, ROOT.parent) if resolved.is_relative_to(ROOT.parent) else str(resolved)
+
+
+def located(name: str) -> Path:
+    """A path as `named` wrote it, where this repository stands."""
+    path = Path(name)
+    return path if path.is_absolute() else ROOT.parent / path
+
+
+CHILD_FILES = ("request.json", "lf.json", "train.yaml", "mix.json", "plant.json")   # what a child's plan is made of
+
+
+def plant_spec(folder: Path, parent: Path, parent_receipt: Path, parent_plant: dict, chosen: dict) -> dict:
+    """What a child's training run is made of, as the Trainer's `receipt_plant.py` names it: the parent's receipt, the
+    parent's adapter, what the parent's plant pinned besides (the base, the tokenizer, the anchors), the child's own
+    mix, and the quantization and the renderer by name. Paths are relative to the child's directory, so the plan
+    reads the same on another machine."""
+    inherited = parent_plant.get("inputs") or {}
+
+    def near(path) -> str:
+        return os.path.relpath(path, folder)
+
+    spec = {"parent_receipt": near(parent_receipt), "adapter": near(parent), "mix": "mix.json",
+            "renderer": "decision_windows.v1", "quantization": "bnb-nf4-4bit",
+            "labels": {"coding": sum(int(window["labels"]) for window in chosen["selected"])}, "steps": None}
+    for name in ("base", "tokenizer_template", "anchors"):
+        if (inherited.get(name) or {}).get("path"):
+            spec[name] = near(inherited[name]["path"])
+    return spec
+
+
+def fresh_repairs(ledger: list[dict], students: set[str]) -> int:
+    """The distinct tasks the student collectors finished a repair on: a purchase marked done and solved."""
+    return len({str(row.get("task")) for row in ledger
+                if row.get("state") == "done" and row.get("solved") is True and row.get("collector") in students})
+
+
+def write_once(path: Path, text: str) -> None:
+    """Write a file once: a round resumed keeps what it already wrote."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def fingerprints(folder: Path) -> dict:
+    """The hashes of what a child's directory holds of its plan; empty before it is planned."""
+    return {name: sha256_file(folder / name) for name in CHILD_FILES if (folder / name).is_file()}
+
+
+def tasks_of(folder: Path) -> list[str]:
+    """The tasks a child's lessons come from, read from its mix."""
+    path = folder / "mix.json"
+    if not path.is_file():
+        return []
+    try:
+        mix = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return sorted({str(lesson.get("task")) for lesson in (mix.get("selected") or []) if isinstance(lesson, dict)})
+
+
+def prepare(out: Path, name: str, mix: str, parent: Path, base: Path, lessons: list[dict], tokenizer, budget: int,
+            protected: set[str], repositories: set[str], round_: int,
+            parent_receipt: Path | None = None, parent_plant: dict | None = None) -> dict:
+    """One child's directory: its lessons as records, its mix, its request, its YAML and its plant."""
+    folder = out / name
+    chosen = selector.select(lessons, name, selector.MIXES[mix], budget, protected, repositories, SEED + round_)
+    records, rejected = [], []
+    for lesson in chosen["selected"]:
+        decision = windows.decide(tokenizer, lesson["messages"], TOOL_SCHEMA, cutoff_len=WINDOW)
+        rejected += [{"lesson": lesson["id"], **item} for item in decision["rejected"]]
+        records += [{"messages": [{key: value for key, value in message.items() if key != "edited"}     # the Trainer's format only
+                                   for message in windows.mapping_arguments(messages_of(window_, lesson["messages"]))],
+                    "tools": TOOL_SCHEMA}
+                    for window_ in decision["windows"]]
+    write_once(folder / "lf.json", "".join(json.dumps(record) + "\n" for record in records))
+    write_once(folder / "mix.json", json.dumps({**chosen, "windows_rejected": rejected, "records": len(records)}, indent=1) + "\n")
+    request = {"base": str(base), "parent_adapter": named(parent), "dataset_file": named(folder / "lf.json"),
+               "dataset_name": f"{name}-round-{round_}", "output_dir": named(folder / "training"), "gpu": 0}
+    write_once(folder / "request.json", json.dumps(request, indent=1) + "\n")
+    if parent_receipt is not None:
+        write_once(folder / "plant.json", json.dumps(plant_spec(folder, parent, parent_receipt, parent_plant or {}, chosen), indent=1) + "\n")
+    if not (folder / "train.yaml").exists():
+        qlora.training_yaml(request, folder)
+    return {"status": "pending", "parent": str(parent), "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
+            "weights_sha256": None, "reason": None, "records": len(records), "request": str(folder / "request.json"),
+            "files": fingerprints(folder)}
+
+
+def messages_of(span: dict, messages: list[dict]) -> list[dict]:
+    """The messages of one window: the task, then the run of messages the window keeps (the first after the task has
+    its own index in the lesson)."""
+    indexes = [entry["index"] for entry in span["spans"] if entry["role"] != "task"]
+    if not indexes:
+        return messages[:1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)]
+    first = min(indexes)
+    if span["spans"][0]["role"] == "task":
+        head = 1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)
+        return messages[:head] + messages[first:max(indexes) + 1]
+    return messages[first:max(indexes) + 1]
+
+
+def child_status(folder: Path, parent: str) -> dict:
+    """`trained`, `refused` or `pending`, from the child's round receipt when it has one: where the Trainer
+    writes it, in the request's output directory."""
+    request = folder / "request.json"
+    receipt_path = folder / "training" / "round_receipt.json"
+    if request.is_file():
+        receipt_path = located(str(json.loads(request.read_text(encoding="utf-8")).get("output_dir") or folder / "training")) / "round_receipt.json"
+    if not receipt_path.is_file():
+        return {"status": "pending", "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
+                "weights_sha256": None, "reason": None}
+    shown = {"receipt": str(receipt_path), "reason": None}
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        problems = plant.verify(receipt, receipt_path.resolve())
+    except (OSError, ValueError, KeyError, TypeError) as failure:
+        return {**shown, "status": "refused", "plant_sha256": None, "checkpoint_sha256": None, "weights_sha256": None,
+                "reason": f"its receipt cannot be read: {failure}"}
+    shown |= {"plant_sha256": receipt.get("plant_sha256"), "checkpoint_sha256": receipt.get("checkpoint_sha256"),
+              "weights_sha256": (receipt.get("weights") or {}).get("sha256")}
+    trained_from = ((receipt.get("plant") or {}).get("inputs") or {}).get("adapter", {}).get("path")
+    if trained_from is None or Path(trained_from).resolve() != Path(located(str(parent))).resolve():
+        return {**shown, "status": "refused",
+                "reason": f"it was trained from {trained_from}, which is not this round's parent {parent}"}
+    return {**shown, "status": "refused" if problems else "trained", "reason": "; ".join(problems) or None}
+
+
+def planned_status(folder: Path, sealed: dict, recorded: dict | None) -> str | None:
+    """Why a child planned earlier is refused when the fork is continued, or None: a file of its plan changed
+    after planning, or its lessons touch a task the seal protects."""
+    for name, pinned in (recorded or {}).items():
+        current = folder / name
+        if not current.is_file() or sha256_file(current) != pinned:
+            return f"its {name} changed after the round was planned"
+    refused = seal.check_training(sealed, tasks_of(folder))
+    if refused:
+        return f"its lessons touch a task the seal protects ({refused[0][0]}{', among others' if len(refused) > 1 else ''})"
+    return None
+
+
+def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_path: Path, ledger_path: Path, tokenizer,
+         round_: int = 2, students: set[str] | None = None, budget: int = 200000) -> dict:
+    """Plan the fork, or continue one already planned: the same call does both."""
+    students = students or set()
+    receipt = json.loads(parent_receipt.read_text(encoding="utf-8"))
+    problems = plant.verify(receipt, parent_receipt.resolve())
+    if problems:
+        raise Refused(f"the parent's receipt does not hold: {'; '.join(problems)}")
+    parent = Path(str(receipt["checkpoint_path"]))
+    sealed = seal.intact(json.loads((seal_dir / "seal.json").read_text(encoding="utf-8")), seal_dir)
+    protected, repositories = set(sealed["protected"]["ids"]), set(sealed["protected"]["repositories"])
+    lessons = selector.load(lessons_path)
+    ledger = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()] if ledger_path.is_file() else []
+    mix = "second_fork" if fresh_repairs(ledger, students) >= SECOND_FORK_AFTER else "first_fork"
+    identity = {"receipt": str(parent_receipt.resolve()), "checkpoint": str(parent), "checkpoint_sha256": receipt["checkpoint_sha256"],
+                "plant_sha256": receipt.get("plant_sha256")}
+    inputs = {"lessons_sha256": sha256_file(lessons_path), "seal_sha256": sha256_file(seal_dir / "seal.json")}
+    plan_path = out / "plan.json"
+    previous = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else None
+    if previous is not None and previous["parent"]["plant_sha256"] != identity["plant_sha256"]:
+        raise Refused(f"{out} was forked from another parent ({previous['parent']['checkpoint']}); give a new --out")
+    if previous is not None and previous.get("inputs") != inputs:
+        named = {"lessons_sha256": "lessons", "seal_sha256": "seal"}
+        changed = [named[key] for key, value in inputs.items() if (previous.get("inputs") or {}).get(key) != value]
+        raise Refused(f"the {' and the '.join(changed)} changed since {out} was planned; the children would no longer "
+                     f"be comparable. Give a new --out")
+    children: dict[str, dict] = {}
+    for name in CHILDREN:
+        folder = out / name
+        if not (folder / "request.json").is_file():
+            children[name] = prepare(out, name, mix, parent, base, lessons, tokenizer, budget, protected, repositories, round_,
+                                     parent_receipt.resolve(), (receipt.get("plant") or {}))
+            continue
+        recorded = ((previous or {}).get("children") or {}).get(name) or {}
+        reason = planned_status(folder, sealed, recorded.get("files"))
+        children[name] = {"status": "pending", "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
+                          "weights_sha256": None, "reason": None, **prepare_shown(folder),
+                          "files": recorded.get("files") or fingerprints(folder)}
+        children[name].update({"status": "refused", "reason": reason} if reason else child_status(folder, str(parent)))
+    for first, second in itertools.combinations(CHILDREN, 2):     # two children with one set of weights
+        one, two = children[first], children[second]
+        if one["status"] == two["status"] == "trained" and one["weights_sha256"] and one["weights_sha256"] == two["weights_sha256"]:
+            for name, other in ((first, second), (second, first)):
+                children[name].update(status="refused", reason=f"its checkpoint has {other}'s weights: two children of one "
+                                                              f"round cannot be the same checkpoint")
+    plan = {"schema": SCHEMA, "round": round_, "mix": mix, "fresh_repairs": fresh_repairs(ledger, students), "parent": identity,
+            "inputs": inputs, "children": children, "promote": "active",
+            "evaluation": [{"child": name, "receipt": children[name]["receipt"],
+                            "checkpoint": str(Path(children[name]["receipt"]).parent) if children[name]["receipt"] else None,
+                            "registry": str(seal_dir / f"registry_{AUDIT}.json")}
+                           for name in CHILDREN if children[name]["status"] == "trained"],
+            "allocation": {"ledger": str(ledger_path), "lines": len(ledger), "sha256": sha256_file(ledger_path) if ledger_path.is_file() else None}}
+    out.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
+    return plan
+
+
+def prepare_shown(folder: Path) -> dict:
+    """What an already prepared child's directory says."""
+    request = folder / "request.json"
+    shown = json.loads(request.read_text(encoding="utf-8")) if request.is_file() else {}
+    mix = folder / "mix.json"
+    return {"parent": shown.get("parent_adapter"), "request": str(request) if request.is_file() else None,
+            "records": json.loads(mix.read_text(encoding="utf-8")).get("records") if mix.is_file() else None,
+            "files": fingerprints(folder)}
+
+
+def closing(plan: dict, profile_path: Path, serving_path: Path | None = None, serving_root: str | None = None) -> list[dict]:
+    """Each trained child's closing evaluation. Its profile is written beside its request, never inside the
+    checkpoint: a file added there changes what its receipt hashed. The profile names the child's checkpoint and,
+    when the round's profile names a job prefix, a prefix of the child's own, so that the jobs of three children
+    are never read as one. From the request that served the parent comes the request that serves the child, its
+    adapter being the child's checkpoint under `serving_root`, the place the repository has on the machine that
+    serves (the checkpoint's own path when that is not given)."""
+    profile = yaml.safe_load(profile_path.read_text(encoding="utf-8")) or {}
+    inputs = (profile.get("runtime_info") or {}).get("input") or {}
+    prefix = (inputs.get("harbor_job") or {}).get("job_name_prefix")
+    written = []
+    for item in plan["evaluation"]:
+        folder = Path(plan["children"][item["child"]]["request"]).parent
+        own = json.loads(json.dumps(profile))                 # a copy at every level: the round's profile stays as it is
+        own_inputs = own.setdefault("runtime_info", {}).setdefault("input", {})
+        own_inputs["local_model_serving"] = {**(inputs.get("local_model_serving") or {}),
+                                             "from_trainer_checkpoint": item["checkpoint"]}
+        if prefix:
+            own_inputs["harbor_job"] = {**inputs["harbor_job"], "job_name_prefix": f"{prefix}-{item['child']}"}
+        (folder / "closing.yaml").write_text(yaml.safe_dump(own, sort_keys=False), encoding="utf-8")
+        row = {"child": item["child"], "checkpoint": item["checkpoint"], "receipt": item["receipt"],
+               "closing": str(folder / "closing.yaml")}
+        if serving_path is not None:
+            request = json.loads(serving_path.read_text(encoding="utf-8"))
+            relative = named(Path(item["checkpoint"]))
+            checkpoint = f"{serving_root}/{relative}" if serving_root and not relative.startswith("/") else item["checkpoint"]
+            request["adapter"] = {"name": (request.get("adapter") or {}).get("name") or "student", "path": checkpoint}
+            (folder / "serving.json").write_text(json.dumps(request, indent=1) + "\n", encoding="utf-8")
+            row["serving"] = str(folder / "serving.json")
+        written.append(row)
+    return written
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=SUMMARY)
+    sub = parser.add_subparsers(dest="command", required=True)
+    planning = sub.add_parser("fork", help="plan the three children, or continue a planned round")
+    planning.add_argument("--parent-receipt", type=Path, required=True)
+    planning.add_argument("--base", type=Path, required=True, help="the parent's base model, for the children's requests")
+    planning.add_argument("--seal", type=Path, required=True)
+    planning.add_argument("--lessons", type=Path, required=True)
+    planning.add_argument("--ledger", type=Path, required=True, help="the rollouts ledger; read, never written")
+    planning.add_argument("--out", type=Path, required=True, help="the round's directory")
+    planning.add_argument("--round", type=int, required=True)
+    planning.add_argument("--tokenizer", help="the student's tokenizer, by name or path (the windows are cut with it)")
+    planning.add_argument("--students", default="", help="comma-separated names of the student collectors in the ledger")
+    planning.add_argument("--budget", type=int, default=200000, help="coding labels a child trains on")
+    queuing = sub.add_parser("closing", help="each trained child's closing profile, and the stages that follow")
+    queuing.add_argument("--plan", type=Path, required=True, help="the round's plan.json")
+    queuing.add_argument("--closing", type=Path, required=True, help="the round's evaluator profile")
+    queuing.add_argument("--serving", type=Path, help="the request that served the parent")
+    queuing.add_argument("--serving-root", default="", help="where the repository stands on the machine that serves the models")
+    return parser.parse_args(argv)
+
+
+def plan_round(args: argparse.Namespace) -> int:
+    if not args.tokenizer:
+        raise ValueError("--tokenizer is needed: without the student's tokenizer no window can be cut to what fits")
+    from transformers import AutoTokenizer  # the student's own tokenizer
+    tokenizer = windows.from_transformers(AutoTokenizer.from_pretrained(args.tokenizer))
+    plan = fork(args.out, args.parent_receipt, args.base, args.seal, args.lessons, args.ledger, tokenizer, args.round,
+                {name.strip() for name in args.students.split(",") if name.strip()}, args.budget)
+    states = {name: child["status"] for name, child in plan["children"].items()}
+    print(f"round {plan['round']} ({plan['mix']}) of {plan['parent']['checkpoint']}: {states}; to evaluate "
+          f"{[item['child'] for item in plan['evaluation']]}; promoted: {plan['promote']}; plan {args.out / 'plan.json'}")
+    return 0
+
+
+def queue_closing(args: argparse.Namespace) -> int:
+    for row in closing(json.loads(args.plan.read_text(encoding="utf-8")), args.closing, args.serving, args.serving_root or None):
+        variables = (f"RSI_EVAL_CLOSING_PROFILE={row['closing']} RSI_EVAL_EXPECTED_CHECKPOINT={row['checkpoint']} "
+                     f"RSI_ROUND_RECEIPT={row['receipt']}")
+        print(f"{row['child']}: EVAL_CONFIG={row['closing']}")
+        if row.get("serving"):
+            print(f"  ON THE GPU HOST: SERVING_REQUEST={row['serving']} bash blocks/evaluator/scripts/serve_local_model.sh")
+        print(f"  THEN: {variables} bash scripts/rsi_round.sh closing-eval")
+        print(f"  THEN: {variables} bash scripts/rsi_round.sh report")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    try:
+        return plan_round(args) if args.command == "fork" else queue_closing(args)
+    except Refused as failure:
+        print(f"ERROR: {failure}", file=sys.stderr)
+        return 3
+    except ImportError as failure:
+        print(f"ERROR: no tokenizer here ({failure}); run where transformers is installed", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, KeyError, TypeError) as failure:
+        print(f"ERROR: {failure}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

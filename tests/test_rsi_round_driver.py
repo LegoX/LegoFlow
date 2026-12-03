@@ -354,6 +354,31 @@ def test_closing_eval_and_report_follow_the_trained_checkpoint(tree):
     assert unfinished.returncode == 1 and "has not finished" in unfinished.stderr
 
 
+def test_closing_eval_and_report_take_a_child_of_a_fork_with_its_own_checkpoint_and_receipt(tree):
+    """What the fork stage prints for a trained child names its checkpoint and its own receipt; with those the two
+    stages need no trainer profile, and a profile that points at another checkpoint is still refused."""
+    tmp_path, run, record = tree
+    child = tmp_path / "blocks" / "trainer" / "artifacts" / "model" / "forks" / "round_002" / "active" / "training"
+    write(child / "round_receipt.json", json.dumps({"round": 2, "checkpoint_sha256": "a" * 64}))
+    closing = profile(tmp_path, "evaluator", "closing-active",
+                      {"local_model_serving": {"from_trainer_checkpoint": str(child)}, "harbor_job": {"job_name_prefix": "closing-active"}})
+    variables = {"RSI_EVAL_CLOSING_PROFILE": closing, "RSI_EVAL_EXPECTED_CHECKPOINT": str(child),
+                 "RSI_ROUND_RECEIPT": str(child / "round_receipt.json")}
+    run("closing-eval", **variables)
+    assert calls(record) == [f"evaluator start.sh EVAL_CONFIG={tmp_path}/blocks/evaluator/{closing} args="]     # no SFT_CONFIG asked for
+    elsewhere = profile(tmp_path, "evaluator", "elsewhere", {"local_model_serving": {"from_trainer_checkpoint": "/elsewhere"}})
+    assert "set local_model_serving.from_trainer_checkpoint" in run("closing-eval", **{**variables, "RSI_EVAL_CLOSING_PROFILE": elsewhere}).stderr
+    without = {key: value for key, value in variables.items() if key != "RSI_ROUND_RECEIPT"}
+    assert "set RSI_ROUND_RECEIPT" in run("report", **without).stderr
+    job = tmp_path / "blocks" / "evaluator" / "artifacts" / "jobs" / "closing-active-20260101000000"
+    write(job / "config.yaml", yaml.safe_dump({"runtime_info": {"input": {"task_source": {"dataset_name": "legoflow-core60"}}}}))
+    write(job / "result.json", json.dumps({"finished_at": "2026-01-01T01:00:00"}))
+    proc = run("report", **variables)
+    assert proc.returncode == 0, proc.stderr
+    call = calls(record)[-1]
+    assert f"--jobs {job} --dataset legoflow-core60" in call and f"--receipt {child}/round_receipt.json" in call
+
+
 def test_report_waits_for_a_repair_pass_of_the_closing_eval(tree):
     """A report is written once per checkpoint and set of jobs; one written while a repair pass
     still runs would be followed by a second, and the curator would read the gap as progress."""

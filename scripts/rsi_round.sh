@@ -10,6 +10,8 @@
 #   sft           merge the round's tracer jobs (every scaffold, repair passes) into one dataset
 #   train         trainer with SFT_CONFIG: real SFT, or the identity checkpoint when
 #                 training.fake_train is true (no GPU needed)
+#   fork          the three children of this round's checkpoint (Active, Frozen, Teacher-only), planned or
+#                 continued after an interrupt; a child trained from another parent is refused
 #   closing-eval  evaluator with RSI_EVAL_CLOSING_PROFILE, pointed at the trained checkpoint
 #   report        weakness report NNN+1 from the closing eval, keyed to the round receipt
 #   close         two-part verdict into the curator's hypothesis ledger
@@ -31,12 +33,19 @@
 #                               records that passed into the merge (tracer admit_sft_records.py)
 #   RSI_AUDIT_NOTE              free-text caveat recorded on the ledger row before closing
 #   RSI_FRONTIER_BANDS          Tracer's task bands for the pool stage (default: its artifacts/pool_feedback/frontier_bands.json)
+#   RSI_SEAL_DIR RSI_LESSONS RSI_ROLLOUT_LEDGER   the fork stage's inputs: the sealed audit, the lessons
+#                               (one lesson a line) and the rollouts ledger; RSI_STUDENT_COLLECTORS and
+#                               RSI_TOKENIZER default to "student" and to the parent's base; RSI_SERVING_REQUEST,
+#                               the request that served the parent, gives each trained child its own
+#   RSI_EVAL_EXPECTED_CHECKPOINT  RSI_ROUND_RECEIPT  a child of a fork for closing-eval and report: its
+#                               checkpoint and its own receipt (the fork stage prints both), in place of the
+#                               round's trained checkpoint
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROUND="${RSI_ROUND:-1}"
 [[ "$ROUND" =~ ^[1-9][0-9]*$ ]] || { echo "rsi_round.sh: RSI_ROUND must be a positive integer (got '$ROUND')" >&2; exit 2; }
-STAGE="${1:?usage: rsi_round.sh <measure|target|pool|rollout|sft|train|closing-eval|report|close|status> [--dry-run]}"
+STAGE="${1:?usage: rsi_round.sh <measure|target|pool|rollout|sft|train|fork|closing-eval|report|close|status> [--dry-run]}"
 shift
 DRY=0
 [[ "${1:-}" != "--dry-run" ]] || DRY=1
@@ -76,6 +85,21 @@ trained() {  # trained <checkpoint|receipt>: echo one path of the trained round,
     if [[ "$1" == "checkpoint" ]]; then echo "$checkpoint"; return 0; fi
     receipt="$(cfg "$sft_profile" "$trainer" runtime_info.output.round_receipt.value)"
     echo "${receipt:-$(dirname "$checkpoint")/round_receipt.json}"
+}
+
+# The checkpoint a closing evaluation scores, and its receipt: a child of a fork (RSI_EVAL_EXPECTED_CHECKPOINT
+# and RSI_ROUND_RECEIPT, as the fork stage prints them), else the round's trained checkpoint.
+evaluated() {  # sets checkpoint and receipt
+    if [[ -n "${RSI_EVAL_EXPECTED_CHECKPOINT:-}" ]]; then
+        checkpoint="$RSI_EVAL_EXPECTED_CHECKPOINT"
+        [[ -n "${RSI_ROUND_RECEIPT:-}" ]] || die "set RSI_ROUND_RECEIPT to the round receipt of $checkpoint"
+        receipt="$RSI_ROUND_RECEIPT"
+        return
+    fi
+    sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG:-}" trainer "$trainer")"
+    checkpoint="$(trained checkpoint)" || die "the trainer has not written checkpoint_path back to $sft_profile (run the train stage)"
+    receipt="$(trained receipt)"
+    need "$receipt" "the round receipt of this training run"
 }
 
 # cfg <profile> <block> <dotted path>: the value of one leaf, empty when unset or null.
@@ -233,11 +257,48 @@ case "$STAGE" in
     fi
     run "$trainer" "SFT_CONFIG=$sft_profile LEGOFLOW_RSI_ROUND=$ROUND" bash scripts/start.sh
     ;;
-  closing-eval)
+  fork)
+    # One fork: the three children of this round's trained checkpoint (Active, Frozen, Teacher-only), each
+    # with its lessons, its request and its training YAML beside the others, or the same plan continued after
+    # an interrupt. The same command does both: what finished is reused, a child trained from another parent
+    # is refused, and nothing is bought or trained a second time (scripts/round_fork.py). Only the children
+    # whose receipts hold get a closing evaluation queued, each bound to its own receipt; the child that is
+    # propagated is Active.
+    #   RSI_SEAL_DIR            the sealed audit (blocks/evaluator/scripts/seal_subsets.py)   [required]
+    #   RSI_LESSONS             lessons.jsonl, one lesson a line (scripts/compact_lesson.py)   [required]
+    #   RSI_ROLLOUT_LEDGER      the rollouts ledger (blocks/tracer/scripts/allocate_rollouts.py) [required]
+    #   RSI_STUDENT_COLLECTORS  the student collectors' names in the ledger, comma-separated (default: student)
+    #   RSI_TOKENIZER           the student's tokenizer (default: the parent's base)
+    #   RSI_SERVING_REQUEST     the request that served the parent; each trained child gets its own from it
+    #   RSI_SERVING_ROOT        where the repository stands on the machine that serves the models, when that is
+    #                           another machine: the child's adapter is named under it in the serving request
+    # After the plan, each child whose receipt holds gets its closing profile (beside its request: inside the
+    # checkpoint it would change what the receipt hashed), its own job prefix, and the printed variables that
+    # `closing-eval` and `report` then take (scripts/round_fork.py closing).
     sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG:-}" trainer "$trainer")"
     checkpoint="$(trained checkpoint)" || die "the trainer has not written checkpoint_path back to $sft_profile (run the train stage)"
     receipt="$(trained receipt)"
-    need "$receipt" "the round receipt of this training run"
+    need "$receipt" "the round receipt of the parent (the training run this fork continues)"
+    base="$(cfg "$sft_profile" "$trainer" runtime_info.input.model.model_name_or_path)"
+    [[ -n "$base" ]] || die "the trainer profile names no model.model_name_or_path (the children's base)"
+    [[ "$base" = /* ]] || base="$trainer/$base"
+    [[ -n "${RSI_SEAL_DIR:-}" ]] || die "set RSI_SEAL_DIR to the sealed audit's directory"
+    [[ -n "${RSI_LESSONS:-}" ]] || die "set RSI_LESSONS to lessons.jsonl"
+    [[ -n "${RSI_ROLLOUT_LEDGER:-}" ]] || die "set RSI_ROLLOUT_LEDGER to the rollouts ledger"
+    fork_dir="$trainer/artifacts/model/forks/round_$pad"
+    run "$ROOT" "" python3 scripts/round_fork.py fork --parent-receipt "$receipt" --base "$base" \
+        --seal "$RSI_SEAL_DIR" --lessons "$RSI_LESSONS" --ledger "$RSI_ROLLOUT_LEDGER" --out "$fork_dir" \
+        --round "$ROUND" --tokenizer "${RSI_TOKENIZER:-$base}" --students "${RSI_STUDENT_COLLECTORS:-student}"
+    [[ -f "$fork_dir/plan.json" ]] || { say "no plan yet: the fork was only shown"; exit 0; }
+    [[ -f "$fork_dir/plan.json" ]] || { say "no plan yet: the fork was only shown"; exit 0; }
+    closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
+    serving="${RSI_SERVING_REQUEST:-}"
+    [[ -z "$serving" || "$serving" = /* ]] || serving="$ROOT/$serving"
+    run "$ROOT" "" python3 scripts/round_fork.py closing --plan "$fork_dir/plan.json" --closing "$closing" \
+        ${serving:+--serving "$serving"} ${RSI_SERVING_ROOT:+--serving-root "$RSI_SERVING_ROOT"}
+    ;;
+  closing-eval)
+    evaluated
     closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
     [[ -f "$closing" ]] || die "closing-eval profile not found: $closing"
     [[ "$(cfg "$closing" "$evaluator" runtime_info.input.local_model_serving.from_trainer_checkpoint)" == "$checkpoint" ]] \
@@ -245,10 +306,7 @@ case "$STAGE" in
     run "$evaluator" "EVAL_CONFIG=$closing" bash scripts/start.sh
     ;;
   report)
-    sft_profile="$(profile SFT_CONFIG "${SFT_CONFIG:-}" trainer "$trainer")"
-    checkpoint="$(trained checkpoint)" || die "the trainer has not written checkpoint_path back to $sft_profile (run the train stage)"
-    receipt="$(trained receipt)"
-    need "$receipt" "the round receipt of this training run"
+    evaluated
     closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
     prefix="$(cfg "$closing" "$evaluator" runtime_info.input.harbor_job.job_name_prefix)"
     if [[ -z "${RSI_EVAL_CLOSING_JOBS:-}" ]]; then
