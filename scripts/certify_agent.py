@@ -128,8 +128,9 @@ def actions_of(trial: Path) -> dict:
     if probe_record.is_file():
         record = json.loads(probe_record.read_text(encoding="utf-8"))
         commands = [event["command"] for event in ran(record)]
-        return {"events": [{"kind": "shell", "command": command} for command in commands], "actors": ["student"] * len(commands),
-                "boundary": None, "commands": commands, "kind": "probe", "continued": False, "solver": "student",
+        actor = str(record.get("actor") or "student")        # a teacher works in the same harness, and says so
+        return {"events": [{"kind": "shell", "command": command} for command in commands], "actors": [actor] * len(commands),
+                "boundary": None, "commands": commands, "kind": "probe", "continued": False, "solver": actor,
                 "workdir": record.get("workdir")}
     events = events_of(progress.calls_with_tokens(trial))
     return {"events": events, "actors": ["teacher"] * len(events), "boundary": None, "commands": None, "kind": "transcript",

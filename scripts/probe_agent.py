@@ -184,7 +184,9 @@ async def source_state(environment, root: str, base: str = "HEAD", present: list
 
 
 class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-type]
-    """Harbor agent that probes a student with a few calls, each one written down."""
+    """Harbor agent that probes a student with a few calls, each one written down. `probe_actor` names who is at
+    work: the same harness puts a teacher to work (`teacher`), so that what the teacher does is already in the
+    student's tools."""
 
     _command_timeout = 600                          # seconds one shell command may take
     _stop_at_edit = False                           # whether the attempt stops at the first real edit
@@ -198,10 +200,11 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
 
     def __init__(self, logs_dir: Path, model_name: str | None = None, probe_base_url: str | None = None,
                  probe_model: str | None = None, probe_api_key_env: str = "LF_LLM_API_KEY", probe_max_calls: int = 6,
-                 probe_thinking: bool = False, probe_stop_at_edit: int = 0, probe_transport=None, **kwargs):
+                 probe_thinking: bool = False, probe_stop_at_edit: int = 0, probe_actor: str = "student",
+                 probe_transport=None, **kwargs):
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self._max_calls, self._stop_at_edit = int(probe_max_calls), bool(int(probe_stop_at_edit))
-        self._actor, self._record_name = "student", Path("probe.json")
+        self._actor, self._record_name = str(probe_actor), Path("probe.json")     # who is at work: the student, or a teacher
         self._transport = probe_transport or http_transport(probe_base_url or "", probe_model or model_name or "",
                                                             os.environ.get(probe_api_key_env), bool(probe_thinking),
                                                             trajectory_route(logs_dir))
@@ -217,7 +220,7 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
         path.write_text(text, encoding="utf-8")
 
     def _record(self) -> dict:
-        return {"task": None, "max_calls": self._max_calls, "calls_left": self._max_calls, "events": [],
+        return {"task": None, "actor": self._actor, "max_calls": self._max_calls, "calls_left": self._max_calls, "events": [],
                 "first_legal_edit": None, "snapshot": None, "solved": None,
                 "cost": {"prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0}, "error": None}
 

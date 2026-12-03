@@ -423,3 +423,15 @@ def test_the_model_goes_on_after_its_first_edit_and_the_snapshot_is_still_the_fi
     made._stop_at_edit = True
     record = run(made, Box(tmp_path / "stopped"))
     assert len(record["events"]) == 1 and record["calls_left"] == 3 and record["first_legal_edit"] == 1
+
+
+def test_a_teacher_works_in_the_same_harness_and_says_so(tmp_path: Path) -> None:
+    """The teacher's own repairs are collected with the student's two tools, so that what the teacher did is
+    already what the student is shown; the record names who was at work."""
+    made, asked = agent_of(tmp_path, [call('{"command": "cat /app/a.py"}', identifier="c1"),
+                                       call('{"command": "printf \\"x = 3\\\\n\\" > /app/a.py"}', identifier="c2")], max_calls=4)
+    made._actor = "teacher"
+    record = run(made, Box(tmp_path))
+    assert record["actor"] == "teacher" and {event["actor"] for event in record["events"]} == {"teacher"}
+    assert record["first_legal_edit"] == 2 and record["events"][-1]["note"] == "finish"       # it used the harness as the student does
+    assert [tool["function"]["name"] for tool in probe.TOOLS] == ["shell", "finish"]   # the two tools the lessons carry

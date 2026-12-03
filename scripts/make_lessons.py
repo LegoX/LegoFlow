@@ -67,16 +67,17 @@ def digest(messages: list[dict]) -> str:
 
 def source_of(record: dict, given: str) -> str:
     """A record's source by what happened in it."""
-    if record.get("solver") == "student" and not record.get("teacher_boundary"):
-        return "collector"                            # the student solved it, or tried to, by itself
+    if record.get("kind") == "probe":
+        return "collector" if record.get("solver") == "student" else "inherited"   # whose work it was, as the record says
     if record.get("kind") == "handoff" and not record.get("continued"):
         return "inherited"                            # the teacher had to start the task itself
     return given
 
 
 def taught_actor(record: dict) -> str:
-    """Whose actions a record teaches: the teacher's when a teacher continued the student, else the student's."""
-    return "teacher" if record.get("teacher_boundary") else "student"
+    """Whose actions a record teaches: the teacher's when a teacher continued the student, else whoever the record
+    says did the work."""
+    return "teacher" if record.get("teacher_boundary") else str(record.get("solver") or "student")
 
 
 def shown(messages: list[dict]) -> list[dict]:

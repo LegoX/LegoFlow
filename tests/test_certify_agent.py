@@ -161,7 +161,7 @@ def test_a_line_is_one_action_to_teach_and_it_is_the_last_message_of_the_line() 
     assert [(entry["source"], entry["target_actor"], entry["target_event"]) for entry in own] == [
         ("collector", "student", "call-1"), ("collector", "student", "call-1"), ("collector", "student", "call-2")]
     fell_back = making.lines_of({**record, "continued": False, "teacher_boundary": None}, Chars(), 4096, "handoff", "active")
-    assert {entry["source"] for entry in fell_back} == {"inherited"} and len(fell_back) == 2   # the teacher started the task itself
+    assert [(entry["source"], entry["target_event"]) for entry in fell_back] == [("inherited", "call-2")]   # the teacher started it
     for broken in ({**record, "error": "ValueError: no trial"}, {**record, "lessons": []},
                    {**record, "certificate": {**certificate, "confirmed": False}}):
         assert making.lines_of(broken, Chars(), 4096, "handoff", "active") == []
