@@ -1,10 +1,9 @@
 """scripts/qualify_agent.py: the Harbor agent that qualifies a task on the host that will evaluate it.
 
-A task can judge an agent on a host only if its untouched base fails the task's own tests and the tree with the
-reference solution passes them. The agent runs the tests on both trees, in the container Harbor starts for the
-trial, and writes `agent/qualification.json`. These tests run it against a stand-in for Harbor's environment on a
-temporary directory: a sound task, a reference solution that does not pass, a solution script that fails, tests that
-do not finish, a container that fails midway, and the task's name.
+A benchmark score means something on a host only for the tasks whose untouched base fails the task's own tests and
+whose tree with the reference solution passes them. The agent runs the tests twice in the container Harbor starts
+for the trial: on the untouched base, in isolation, and on the tree with the reference solution applied as Harbor's
+own oracle applies it. These tests run it against a stand-in for the environment.
 """
 
 from __future__ import annotations
@@ -12,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,16 +27,16 @@ spec.loader.exec_module(qualify)
 
 
 class LocalEnvironment:
-    """Stands in for Harbor's environment on one temporary directory: `/app`, `/tests`, `/logs` and `/solution`
-    live under its root and a command has those paths mapped into it. `fail_on` makes a command that holds that
-    text raise, as Harbor's environment does when a command runs out of time; `die_on` makes one fail outright."""
+    """Stands in for Harbor's environment on one temporary directory: `/app`, `/tests`, `/logs`, `/solution` and
+    `/tmp` live under its root and a command has those paths mapped into it. `fail_on` makes a command that holds
+    that text raise, as Harbor's environment does when a command runs out of time; `die_on` makes one fail outright."""
 
     def __init__(self, root: Path, fail_on: str | None = None, die_on: str | None = None) -> None:
         self.root = root
         self.fail_on, self.die_on = fail_on, die_on
         self.is_mounted = True
         self.commands: list[str] = []
-        for name in ("app", "tests", "logs/verifier", "logs/agent", "solution"):
+        for name in ("app", "tests", "logs/verifier", "logs/agent", "solution", "tmp"):
             (root / name).mkdir(parents=True)
 
     def _local(self, path: str) -> Path:
@@ -57,10 +58,11 @@ class LocalEnvironment:
             raise RuntimeError("the container is gone")
         if self.fail_on and self.fail_on in command:
             raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
-        for name in ("app", "tests", "logs", "solution"):
-            command = command.replace(f"/{name}/", f"{self.root / name}/").replace(f"/{name} ", f"{self.root / name} ")
-        proc = await asyncio.create_subprocess_shell(
-            command, cwd=self._local(cwd) if cwd else None,
+        if command.strip() == "pwd":                  # it answers as the container would, in the container's own names
+            return SimpleNamespace(return_code=0, stdout="/app\n", stderr="")
+        command = PLACES.sub(lambda match: str(self.root / match.group(1)), command)   # the container's places, not a tail
+        proc = await asyncio.create_subprocess_shell(     # a command starts where the image's does: never outside the box
+            command, cwd=self._local(cwd) if cwd else self._local("/app"),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout_sec or 120)
@@ -70,6 +72,10 @@ class LocalEnvironment:
             raise
         return SimpleNamespace(stdout=out.decode(errors="replace"), stderr=err.decode(errors="replace"),
                                return_code=proc.returncode)
+
+
+PLACES = re.compile(r"(?<![\w./-])/(app|tests|logs|solution|tmp)(?=/|\s|$|['\"])")     # the container's places, not a path's tail
+GIT = ["git", "-c", "user.name=qualify", "-c", "user.email=qualify@example.invalid", "-c", "commit.gpgsign=false"]
 
 
 def trial_of(root: Path, solve: str, test: str | None = None, name: str = "a-task__AbC123",
@@ -84,6 +90,8 @@ def trial_of(root: Path, solve: str, test: str | None = None, name: str = "a-tas
     reward = box / "logs" / "verifier" / "reward.txt"
     source = box / "app" / "a.py"
     source.write_text("x = 1\n")
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):    # as Harbor does: a repository over the task's files
+        subprocess.run([*GIT, "-C", str(box / "app"), *args], check=True, capture_output=True)
     (task / "tests" / "test.sh").write_text(
         test.replace("/logs/", f"{box / 'logs'}/").replace("/app/", f"{box / 'app'}/") if test else
         f'#!/bin/bash\n[ "$(cat {source})" = "x = 3" ] && echo 1 > {reward} || echo 0 > {reward}\n')
@@ -148,3 +156,51 @@ def test_the_task_is_named_from_the_trial_directory_and_an_untouched_base_that_p
     passes_for_nothing = '#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n'
     record = run(LocalEnvironment(tmp_path / "box"), trial_of(tmp_path, FIXES, passes_for_nothing, name="b-task__Zx9QwE"))
     assert (record["task"], record["base"]["reward"], record["reference"]["reward"]) == ("b-task", 1.0, 1.0)
+
+
+def test_a_task_from_a_repository_is_found_where_harbor_downloaded_it(monkeypatch, tmp_path: Path) -> None:
+    """A benchmark's task is downloaded into Harbor's cache when its trial starts; the trial's configuration keeps
+    the repository's relative path. The task is asked of Harbor's client, not looked up under that path."""
+    import types
+
+    asked: list = []
+
+    class TaskConfig:
+        def __init__(self, **fields: object) -> None:
+            self.__dict__.update(fields)
+
+        @classmethod
+        def model_validate(cls, value: dict) -> "TaskConfig":
+            return cls(**value)
+
+        def get_task_id(self) -> str:
+            return f"{self.git_url}#{self.git_commit_id}:{self.path}"
+
+    class TaskClient:
+        async def download_tasks(self, task_ids: list, overwrite: bool = False, output_dir=None):
+            asked.append((task_ids, overwrite, output_dir))
+            return SimpleNamespace(paths=[tmp_path / "cache" / "datasets" / "verified" / "x__y-1"])
+
+    for name in ("harbor", "harbor.models", "harbor.models.trial", "harbor.models.trial.config", "harbor.tasks", "harbor.tasks.client"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules["harbor.models.trial.config"].TaskConfig = TaskConfig       # type: ignore[attr-defined]
+    sys.modules["harbor.tasks.client"].TaskClient = TaskClient               # type: ignore[attr-defined]
+    config = {"task": {"path": "datasets/verified/x__y-1", "git_url": "https://example.invalid/datasets.git",
+                       "git_commit_id": "86723674", "download_dir": None, "overwrite": False}}
+    found = asyncio.run(qualify.task_directory(config))
+    assert found == tmp_path / "cache" / "datasets" / "verified" / "x__y-1"
+    assert asked == [(["https://example.invalid/datasets.git#86723674:datasets/verified/x__y-1"], False, None)]
+    local = tmp_path / "pool" / "z__w-2"
+    assert asyncio.run(qualify.task_directory({"task": {"path": str(local)}})) == local      # a local task: where it says
+
+
+def test_what_the_base_run_of_the_tests_left_behind_is_undone_before_the_reference_is_scored(tmp_path: Path) -> None:
+    """A test suite that leaves a marker behind would fail its own second run for nothing; the base is scored in
+    isolation, so the reference tests start from the tree a trial would start from."""
+    marks = ('#!/bin/bash\nif [ -f /app/.ran ]; then echo 0 > /logs/verifier/reward.txt; exit 0; fi\n'
+             'echo built > /app/made-by-tests.txt && touch /app/.ran && echo changed >> /app/a.py\n'
+             '[ "$(head -n 1 /app/a.py)" = "x = 3" ] && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n')
+    environment = LocalEnvironment(tmp_path / "box")
+    record = run(environment, trial_of(tmp_path, FIXES, marks))
+    assert (record["error"], record["base"]["reward"], record["reference"]["reward"]) == (None, 0.0, 1.0)   # sound, as it is
+    assert environment.root.joinpath("app", "a.py").read_text().splitlines()[0] == "x = 3"   # the solution's, then its own tests'
