@@ -18,8 +18,8 @@ eight distinct repairs came from the student itself.
   the ones both hold, the same task and the same content. A sibling's own solves and the continuations out of its
   own states cannot be another sibling's lesson (each collector worked on its own tasks), so there each keeps as
   many tasks as the other holds. What was dropped is listed as unused supply.
-- The first training, the bootstrap, is teacher repairs alone: 32 distinct tasks where the supply allows, and at
-  least 16 over 8 repositories or nothing is selected.
+- The first training, the bootstrap, is teacher repairs alone: the action that reached the first passing state
+  of 32 distinct tasks where the supply allows, and at least 16 over 8 repositories or nothing is selected.
 
 Usage:
   python3 scripts/select_lessons.py select --lessons lessons.jsonl --sibling active --mix first_fork --budget 200000 \
@@ -183,12 +183,13 @@ def compare(selections: dict[str, dict]) -> dict:
 def bootstrap(lessons: list[dict], protected: set[str], repositories: set[str], seed: int) -> dict:
     """The first training's lessons: distinct teacher repairs, 32 where the supply allows, and at least 16 over
     8 repositories."""
-    teacher = [window for window in lessons if window["sibling"] == "teacher" and window["source"] == "inherited"
+    teacher = [window for window in lessons if window["sibling"] == "teacher_only" and window["source"] == "inherited"
                and window.get("certified") and int(window.get("labels") or 0) > 0
                and window["task"] not in protected and repository_of(window["task"]) not in repositories]
     by_task: dict[str, dict] = {}
     for window in teacher:
-        by_task.setdefault(window["task"], window)       # a task counts once, whatever windows it has
+        if window.get("lesson") == "repair" and window.get("final"):
+            by_task.setdefault(window["task"], window)   # the action that reached the first passing state, once a task
     tasks = sorted(by_task)
     repos = {repository_of(task) for task in tasks}
     if len(tasks) < BOOTSTRAP["min_tasks"] or len(repos) < BOOTSTRAP["min_repos"]:

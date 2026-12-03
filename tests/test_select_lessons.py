@@ -108,14 +108,18 @@ def test_inherited_lessons_are_matched_as_lessons_and_a_sibling_s_own_work_by_ta
 
 
 def test_the_bootstrap_needs_sixteen_teacher_repairs_over_eight_repositories() -> None:
-    teacher = [lesson(f"o__r{index % 8}-{index // 8 + 1}", "inherited", "teacher") for index in range(20)]
+    repair = lambda task: dict(lesson(task, "inherited", "teacher_only"), lesson="repair", final=True)   # noqa: E731
+    teacher = [repair(f"o__r{index % 8}-{index // 8 + 1}") for index in range(20)] + [
+        lesson(f"o__r{index % 8}-{index // 8 + 1}", "inherited", "teacher_only") for index in range(20)]   # reads and other slices
     boot = select.bootstrap(teacher, set(), set(), 1)
     assert boot["ok"] and not boot["target_met"] and len({w["task"] for w in boot["selected"]}) == 20
-    assert select.bootstrap(teacher + [lesson(f"o__r0-{n}", "inherited", "teacher") for n in range(2, 16)], set(), set(), 1)["target_met"]
+    assert select.bootstrap(teacher + [repair(f"o__r0-{n}") for n in range(2, 16)], set(), set(), 1)["target_met"]
     with pytest.raises(ValueError, match="16"):
         select.bootstrap(teacher[:15], set(), set(), 1)
     with pytest.raises(ValueError, match="8 repositories"):
-        select.bootstrap([lesson(f"o__r0-{n}", "inherited", "teacher") for n in range(20)], set(), set(), 1)
+        select.bootstrap([repair(f"o__r0-{n}") for n in range(20)], set(), set(), 1)
+    with pytest.raises(ValueError, match="16"):                                        # a repair that never reached the passing state
+        select.bootstrap([lesson(f"o__r{n}-{n}", "inherited", "teacher_only") for n in range(20)], set(), set(), 1)
 
 
 def test_main_selects_compares_and_bootstraps(tmp_path: Path) -> None:

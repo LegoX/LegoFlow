@@ -8,7 +8,8 @@ lesson mix, the anchors, the renderer and the quantization. A plant file names t
 
   {"parent_receipt": "<round_receipt.json>", "base": "<serving profile.json>", "adapter": "<adapter directory>",
    "collector": "<serving profile.json>", "tokenizer_template": "<file or directory>", "mix": "<lessons.jsonl>",
-   "anchors": "<anchors.json>", "renderer": "<version>", "quantization": "<name>",
+   "anchors": "<anchors.json>", "records": "<lf.json>", "config": "<train.yaml>",
+   "renderer": "<version>", "quantization": "<name>",
    "labels": {"student": 12000, "teacher": 34000}, "steps": 310}
 
 Paths are relative to the plant file. `round_receipt.py --plant <file>` hashes every input into the receipt
@@ -40,7 +41,7 @@ from pathlib import Path
 
 SCHEMA = "legoflow.training_plant.v1"
 SUMMARY = "Everything a training run was made of, each part pinned by its bytes, and the check that none moved."
-INPUTS = ("parent_receipt", "base", "adapter", "collector", "tokenizer_template", "mix", "anchors")
+INPUTS = ("parent_receipt", "base", "adapter", "collector", "tokenizer_template", "mix", "anchors", "records", "config")
 STRINGS = ("renderer", "quantization")
 _RECEIPT = importlib.util.spec_from_file_location("round_receipt", Path(__file__).with_name("round_receipt.py"))
 assert _RECEIPT is not None and _RECEIPT.loader is not None
