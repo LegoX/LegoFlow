@@ -58,6 +58,9 @@ def test_the_seal_is_deterministic_and_nested_and_refuses_training_on_its_tasks_
     a, b = (json.loads((path / "seal.json").read_text()) for path in (first, second))
     assert a == b and len(a["seal_sha256"]) == 64
     nested = a["subsets"]
+    assert nested == {"6": ["o__alpha-1", "o__alpha-3", "o__alpha-4", "o__alpha-5", "o__beta-2", "o__gamma-2"],   # seed 3's draw
+                     "3": ["o__alpha-1", "o__alpha-4", "o__beta-2"], "2": ["o__alpha-4", "o__beta-2"]}
+    assert a["reserves"] == {"o__alpha": ["o__alpha-2"], "o__beta": ["o__beta-3"], "o__gamma": ["o__gamma-1"]}
     assert [len(nested[size]) for size in ("6", "3", "2")] == [6, 3, 2]
     assert set(nested["2"]) <= set(nested["3"]) <= set(nested["6"])
     reserves = {task for rest in a["reserves"].values() for task in rest}
@@ -146,6 +149,47 @@ def test_the_sizes_are_shared_between_benchmarks_and_each_task_keeps_its_own_reg
     (entry,) = json.loads((out / "registry_4.json").read_text())
     assert entry["name"] == "legoflow-audit-4" and len(entry["tasks"]) == 4
     assert all(task["path"].startswith(str(tmp_path / ("one" if "alpha" in task["name"] else "two"))) for task in entry["tasks"])
+
+
+def test_an_alias_of_an_alias_a_pro_instance_and_a_seal_changed_by_hand(tmp_path: Path, capsys) -> None:
+    """An issue reached through two names is still refused; SWE-bench Pro's instance names share a repository; a
+    reserve steps in only on a manifest that names the task as failing; a seal edited by hand is not trusted."""
+    assert (seal.repository_of("instance_acme__my-repo-" + "a" * 40),                        # with and without a base commit
+            seal.repository_of("instance_flipt-io__flipt-" + "b" * 40),
+            seal.repository_of("instance_element-hq__element-web-" + "c" * 40 + "-vnan"),
+            seal.repository_of("o__r-12"), seal.repository_of("terminal-task")) == (
+        "acme__my-repo", "flipt-io__flipt", "element-hq__element-web", "o__r", "terminal-task")
+    chained = {"tasks": {"o__r-7": {}, "a1": {}}, "aliases": {"a2": "a1", "a1": "o__r-7"}, "inputs": {},
+                              "seed": 1, "sizes": [1], "reserve_ratio": 0.25, "draw": {}}
+    assert set(seal.finish(chained)["protected"]["ids"]) == {"o__r-7", "a1", "a2"}         # an alias of an alias too
+    sealed = {"aliases": {"a2": "a1", "a1": "o__r-7"}, "protected": {"ids": ["o__r-7"], "repositories": ["o__r"]}}
+    assert [name for name, _ in seal.check_training(sealed, ["a2", "a1", "o__r-9"])] == ["a2", "a1", "o__r-9"]
+    registry, qualification = source(tmp_path, "a", "bench", {"alpha": 4})
+    out = tmp_path / "seal"
+    args = ["seal", "--source", f"{registry}:bench@1.0:{qualification}", "--sizes", "4,2", "--out", str(out)]
+    assert seal.main([*args, "--reserve-ratio", "-1"]) == 2 and not out.exists()
+    assert seal.main([*args, "--reserve-ratio", "inf"]) == 2 and not out.exists()
+    assert seal.main([*args, "--seed", "2"]) == 0
+    task = json.loads((out / "seal.json").read_text())["subsets"]["2"][0]
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(json.dumps({"tasks": {"some-other-task": "unpassable"}}))
+    assert seal.main(["substitute", "--seal", str(out), "--task", task, "--qualification", str(elsewhere)]) == 3
+    sealed = json.loads((out / "seal.json").read_text())
+    assert set(sealed["files"]) == {"audit_4.txt", "audit_2.txt", "registry_4.json", "registry_2.json",
+                                    "audit_slice.txt", "protected_ids.txt"}          # what Harbor runs is part of the seal
+    candidates = tmp_path / "candidates.txt"
+    candidates.write_text("o__delta-1\n")
+    registry = out / "registry_2.json"
+    kept = registry.read_text()
+    registry.write_text(kept.replace(task, "o__alpha-9"))                            # pointed at another task by hand
+    assert seal.main(["check-training", "--seal", str(out), "--candidates", str(candidates)]) == 2
+    registry.write_text(kept)
+    assert seal.main(["check-training", "--seal", str(out), "--candidates", str(candidates)]) == 0
+    sealed["subsets"]["2"].remove(task)
+    (out / "seal.json").write_text(json.dumps(sealed))
+    assert seal.main(["check-training", "--seal", str(out), "--candidates", str(candidates)]) == 2
+    shown = capsys.readouterr().err
+    assert "is not the file the seal wrote" in shown and "changed after it was written" in shown
 
 
 def test_a_source_that_cannot_fill_its_share_refuses_to_seal_a_smaller_audit(tmp_path: Path, capsys) -> None:
