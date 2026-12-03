@@ -15,7 +15,8 @@ begin with (`scripts/compact_lesson.py` leaves it out).
 - A window is rendered on its own, as the trainer renders a record: the task (everything up to and including its
   first user turn, which a chat template needs) and then the longest run of messages that leads to the action and
   fits `cutoff_len` with it. The action's tokens, its end-of-turn terminator included, are labelled; everything
-  else is -100. The run is found by rendering candidate windows, never a slice that does not start with the task.
+  else is -100. The run is found by rendering candidate windows, never a slice that does not start with the task,
+  and it opens on a call: a tool result whose call fell out of the window is left out with it.
   A span's `index` is the message's place in the conversation the window was cut from, whatever the window left out.
 - An action that does not fit beside the task is rejected (`TOO_LONG`). So is one whose evidence fell out
   (`NO_EVIDENCE`): a file the action overwrites must have been shown by a call whose result is in the window, and
@@ -194,7 +195,8 @@ def decide(tokenizer, messages: list[dict], tools: list[dict], cutoff_len: int, 
         while low < high:                            # a longer run never renders shorter, so a search works
             middle = (low + high) // 2
             low, high = (low, middle) if fits(task + messages[middle:index + 1]) else (middle + 1, high)
-        window = task + messages[low:index + 1]
+        low = next((place for place in range(low, index + 1) if messages[place].get("role") == "assistant"), index + 1)
+        window = task + messages[low:index + 1]      # a run opens on a call: a result alone is an answer before any question
         overwritten = set(overwritten_by(message))
         missing = [path for path in edited_by(message)
                    if not named(window, len(window) - 1, path) and (path in overwritten or not in_task(task, path))]

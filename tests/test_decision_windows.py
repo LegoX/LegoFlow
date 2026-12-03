@@ -105,6 +105,30 @@ def test_a_window_whose_evidence_fell_out_is_rejected_and_padding_is_taught_noth
         len(windows.decide(tokenizer, lesson(), TOOLS, 4096, boundary=4)["windows"][0]["labels"])  # no boundary: the student's call is taught too
 
 
+def test_a_window_starts_with_a_call_never_with_a_result_whose_call_was_cut_out() -> None:
+    """The longest run that fits may begin on a tool result whose call fell out. A chat template renders that as an
+    answer before any call, so the run begins at the next call instead, and the result goes with its call."""
+    tokenizer = Chars()
+    messages = [{"role": "system", "content": "Fix the repository."},
+                {"role": "user", "content": "a.py adds wrongly."},
+                call("shell", {"command": "cat a.py"}, "s1"), tool("s1", "x = 1\n" + "noise " * 560),   # the long read
+                call("shell", {"command": "cat a.py"}, "s2"), tool("s2", "x = 1\n"),                    # the short one
+                {**call("write_file", {"path": "a.py", "content": "x = 3\n"}, "t1"), "overwrites": ["a.py"]}]
+    task, boundary = messages[:2], 6                                               # only the edit is taught
+    with_call = len(tokenizer.encode(tokenizer.render(task + messages[2:])))       # both reads fit
+    report = windows.decide(tokenizer, messages, [], cutoff_len=with_call, boundary=boundary)
+    (window,) = report["windows"]
+    assert report["rejected"] == [] and [(s["index"], s["role"]) for s in window["spans"]] == [
+        (0, "task"), (2, "assistant"), (3, "tool"), (4, "assistant"), (5, "tool"), (6, "assistant")]
+    one_shorter = len(tokenizer.encode(tokenizer.render(task + messages[3:])))     # the long call fell out: its result is first
+    report = windows.decide(tokenizer, messages, [], cutoff_len=one_shorter, boundary=boundary)
+    (window,) = report["windows"]
+    spans = window["spans"]
+    assert report["rejected"] == [] and spans[1]["role"] == "assistant" and spans[1]["index"] == 4   # opens on a call
+    assert [(s["index"], s["role"]) for s in spans] == [(0, "task"), (4, "assistant"), (5, "tool"), (6, "assistant")]
+    assert len(window["input_ids"]) <= one_shorter and windows.target_of(window) == 6
+
+
 def test_what_an_action_writes_is_taken_from_the_lesson_or_read_from_the_command() -> None:
     assert windows.edited_by(call("shell", {"command": "printf x > a.py && echo y >> b.txt && tee c.log <<< z"}, "c")) == [
         "a.py", "b.txt", "c.log"]
