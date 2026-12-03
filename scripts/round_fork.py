@@ -229,7 +229,7 @@ def child_status(folder: Path, parent: str) -> dict:
     shown |= {"plant_sha256": receipt.get("plant_sha256"), "checkpoint_sha256": receipt.get("checkpoint_sha256"),
               "weights_sha256": (receipt.get("weights") or {}).get("sha256")}
     trained_from = ((receipt.get("plant") or {}).get("inputs") or {}).get("adapter", {}).get("path")
-    if trained_from is None or Path(trained_from).resolve() != Path(located(str(parent))).resolve():
+    if trained_from is None or located(str(trained_from)).resolve() != Path(located(str(parent))).resolve():
         return {**shown, "status": "refused",
                 "reason": f"it was trained from {trained_from}, which is not this round's parent {parent}"}
     return {**shown, "status": "refused" if problems else "trained", "reason": "; ".join(problems) or None}
@@ -256,7 +256,7 @@ def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_pa
     problems = plant.verify(receipt, parent_receipt.resolve())
     if problems:
         raise Refused(f"the parent's receipt does not hold: {'; '.join(problems)}")
-    parent = Path(str(receipt["checkpoint_path"]))
+    parent = located(str(receipt["checkpoint_path"]))
     sealed = seal.intact(json.loads((seal_dir / "seal.json").read_text(encoding="utf-8")), seal_dir)
     protected, repositories = set(sealed["protected"]["ids"]), set(sealed["protected"]["repositories"])
     lessons = selector.load(lessons_path)

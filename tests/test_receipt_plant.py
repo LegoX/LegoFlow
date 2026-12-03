@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -135,3 +136,30 @@ def test_verification_covers_the_checkpoint_and_a_receipt_changed_by_hand(tmp_pa
     assert plant_tools.main(["verify", "--receipt", str(receipt_path)]) == 3
     assert "changed by hand" in capsys.readouterr().out
     assert plant_tools.main(["show", "--plant", str(plant.parent / "absent.json")]) == 2
+
+
+def test_a_receipt_written_where_the_training_ran_is_read_where_the_next_round_is_planned(tmp_path: Path, monkeypatch) -> None:
+    """The card is on one machine and the plan is made on another. A path inside the repository is written as the
+    repository names it, and is found again wherever the repository stands; the weights' hash is the weights'."""
+    plant, adapter, mix = run_at(tmp_path / "machine-a" / "repo")
+    checkpoint = plant.parent / "checkpoint"
+    (checkpoint / "adapter_model.safetensors").write_bytes(b"the adapter's weights")
+    (checkpoint / "training_args.bin").write_bytes(b"how this run was configured")
+    monkeypatch.setattr(plant_tools, "ROOT", tmp_path / "machine-a" / "repo")
+    grown = plant_tools.plant_of(plant)
+    assert grown["inputs"]["adapter"]["path"] == "run/parent-adapter" and grown["inputs"]["mix"]["path"] == "run/mix.jsonl"
+    assert plant_tools.portable(checkpoint) == "run/checkpoint" and plant_tools.portable(Path("/elsewhere")) == "/elsewhere"
+    (tmp_path / "machine-b").mkdir()
+    shutil.move(str(tmp_path / "machine-a" / "repo"), str(tmp_path / "machine-b" / "repo"))
+    monkeypatch.setattr(plant_tools, "ROOT", tmp_path / "machine-b" / "repo")
+    assert plant_tools.moved(grown) == []                                # nothing moved: the repository did
+    (tmp_path / "machine-b" / "repo" / "run" / "parent-adapter" / "adapter_model.safetensors").write_bytes(b"another adapter")
+    assert plant_tools.moved(grown) == ["adapter: run/parent-adapter changed since the receipt was written"]
+    twins = [tmp_path / "one", tmp_path / "two"]
+    for index, folder in enumerate(twins):
+        folder.mkdir()
+        (folder / "adapter_model.safetensors").write_bytes(b"the same weights")
+        (folder / "adapter_config.json").write_text('{"r": 16}\n')
+        (folder / "training_args.bin").write_bytes(f"configured differently {index}".encode())
+    assert plant_tools.weights_of(twins[0]) == plant_tools.weights_of(twins[1]) == {"sha256": plant_tools.weights_of(twins[0])["sha256"], "files": 1}
+    assert plant_tools.located("run/checkpoint") == tmp_path / "machine-b" / "repo" / "run" / "checkpoint"

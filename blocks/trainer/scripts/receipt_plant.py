@@ -12,7 +12,8 @@ lesson mix, the anchors, the renderer and the quantization. A plant file names t
    "renderer": "<version>", "quantization": "<name>",
    "labels": {"student": 12000, "teacher": 34000}, "steps": 310}
 
-Paths are relative to the plant file. `round_receipt.py --plant <file>` hashes every input into the receipt
+Paths are relative to the plant file, and a path inside the repository is written as the repository names it,
+so that a receipt written on the machine that trains is verified on the machine that plans the next round. `round_receipt.py --plant <file>` hashes every input into the receipt
 (`plant` and `plant_sha256`); a file by its content, a directory by a manifest that hashes each of its files. Before
 an evaluation trusts a receipt, `verify` hashes them again and refuses the receipt when any moved:
 
@@ -43,6 +44,7 @@ SCHEMA = "legoflow.training_plant.v1"
 SUMMARY = "Everything a training run was made of, each part pinned by its bytes, and the check that none moved."
 INPUTS = ("parent_receipt", "base", "adapter", "collector", "tokenizer_template", "mix", "anchors", "records", "config")
 STRINGS = ("renderer", "quantization")
+ROOT = Path(__file__).resolve().parents[3]          # the repository this script is in: blocks/trainer/scripts -> its root
 _RECEIPT = importlib.util.spec_from_file_location("round_receipt", Path(__file__).with_name("round_receipt.py"))
 assert _RECEIPT is not None and _RECEIPT.loader is not None
 receipt_tools = importlib.util.module_from_spec(_RECEIPT)
@@ -72,14 +74,31 @@ def identity(path: Path) -> dict:
     raise FileNotFoundError(f"nothing at {path}")
 
 
-WEIGHTS = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
+def is_weight(path: Path) -> bool:
+    """Whether a file holds weights: a tensor file, or a model's or an adapter's own binary. What a trainer leaves
+    beside them (its arguments, its state) is not a weight, and two adapters with the same weights are the same
+    adapter however their runs were configured."""
+    return path.is_file() and (path.suffix == ".safetensors" or (
+        path.name.startswith(("pytorch_model", "adapter_model")) and path.suffix in (".bin", ".pt", ".pth", ".gguf")))
 
 
 def weights_of(checkpoint: Path) -> dict:
     """A checkpoint's weight files by their bytes, whatever their size (see the module docstring)."""
-    files = sorted(path for path in checkpoint.rglob("*") if path.is_file() and path.suffix in WEIGHTS)
+    files = sorted(path for path in checkpoint.rglob("*") if is_weight(path))
     manifest = "".join(f"{path.relative_to(checkpoint).as_posix()}\t{sha256_file(path)}\n" for path in files)
     return {"sha256": hashlib.sha256(manifest.encode()).hexdigest(), "files": len(files)}
+
+
+def portable(path: Path) -> str:
+    """A path as the repository names it when it is inside the repository; any other path as it is."""
+    resolved = path.resolve()
+    return resolved.relative_to(ROOT).as_posix() if resolved.is_relative_to(ROOT) else str(resolved)
+
+
+def located(name: str) -> Path:
+    """A path as `portable` wrote it, where this repository stands."""
+    path = Path(name)
+    return path if path.is_absolute() else ROOT / path
 
 
 def plant_of(spec: Path) -> dict:
@@ -92,8 +111,8 @@ def plant_of(spec: Path) -> dict:
     for name in INPUTS:
         if described.get(name):
             path = Path(str(described[name]))
-            inputs[name] = {"path": str((path if path.is_absolute() else folder / path).resolve()),
-                            **identity(path if path.is_absolute() else folder / path)}
+            found = (path if path.is_absolute() else folder / path).resolve()
+            inputs[name] = {"path": portable(found), **identity(found)}
     return {"schema": SCHEMA, "inputs": inputs,
             "strings": {name: str(described[name]) for name in STRINGS if described.get(name) is not None},
             "labels": {str(key): int(value) for key, value in (described.get("labels") or {}).items()},
@@ -105,7 +124,7 @@ def moved(plant: dict) -> list[str]:
     problems = []
     for name, pinned in plant.get("inputs", {}).items():
         try:
-            now = identity(Path(pinned["path"]))
+            now = identity(located(pinned["path"]))
         except OSError:
             problems.append(f"{name}: {pinned['path']} is gone")
             continue
@@ -123,7 +142,7 @@ def verify(receipt: dict, receipt_path: Path, skip_checkpoint: bool = False) -> 
         return ["plant: the receipt's plant was changed by hand"]
     problems = moved(plant)
     if not skip_checkpoint:
-        checkpoint = Path(str(receipt.get("checkpoint_path")))
+        checkpoint = located(str(receipt.get("checkpoint_path")))
         if not checkpoint.is_dir():
             problems.append(f"checkpoint: {checkpoint} is gone")
         elif receipt_tools.checkpoint_manifest_sha256(checkpoint, exclude=receipt_path)[0] != receipt.get("checkpoint_sha256"):

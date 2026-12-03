@@ -44,7 +44,12 @@ def test_the_yaml_is_llama_factory_s_qlora_with_the_planned_settings(tmp_path: P
     assert (config["finetuning_type"], config["lora_rank"], config["lora_alpha"], config["lora_target"]) == ("lora", 16, 32, "all")
     assert (config["cutoff_len"], config["enable_thinking"], config["template"]) == (4096, False, "qwen3_5")
     assert (config["per_device_train_batch_size"], config["gradient_accumulation_steps"], config["gradient_checkpointing"]) == (1, 16, True)
-    assert config["tensor_parallel_size"] == 1 and config["max_steps"] == 310 and "num_train_epochs" not in config
+    assert config["max_steps"] == 310 and "num_train_epochs" not in config
+    assert "tensor_parallel_size" not in config and config["flash_attn"] == "sdpa"   # not the trainer's to take; no flash build
+    assert qlora.known_to_trainer("lora_rank") and qlora.known_to_trainer("bf16") and not qlora.known_to_trainer("tensor_parallel_size")
+    assert all(qlora.known_to_trainer(key) for key in config), sorted(key for key in config if not qlora.known_to_trainer(key))
+    assert set(made["dataset_info"]["round2"]["tags"]) == {"role_tag", "content_tag", "user_tag", "assistant_tag", "observation_tag",
+                                               "system_tag", "function_tag"}                 # a tag left out reads as none
     assert config["mask_history"] is True and config["train_on_prompt"] is False       # a window teaches its last action
     assert config["adapter_name_or_path"] == str(parent) and "create_new_adapter" not in config   # the child continues it
     assert config["upcast_layernorm"] is True
@@ -52,8 +57,8 @@ def test_the_yaml_is_llama_factory_s_qlora_with_the_planned_settings(tmp_path: P
     info = made["dataset_info"]["round2"]                                                # the trainer's OpenAI reader, tools included
     assert (info["formatting"], info["columns"], info["file_name"]) == (
         "openai", {"messages": "messages", "tools": "tools"}, str(tmp_path / "mix.json"))
-    assert info["tags"] == {"role_tag": "role", "content_tag": "content", "user_tag": "user",
-                           "assistant_tag": "assistant", "observation_tag": "tool"}
+    assert info["tags"] == {"role_tag": "role", "content_tag": "content", "user_tag": "user", "assistant_tag": "assistant",
+                           "observation_tag": "tool", "system_tag": "system", "function_tag": "function"}
     assert "upcast_layernorm" not in yaml.safe_load(qlora.training_yaml(request(tmp_path), tmp_path / "run")["yaml"])
     fresh = yaml.safe_load(qlora.training_yaml(request(tmp_path), tmp_path / "run")["yaml"])
     assert "adapter_name_or_path" not in fresh and fresh["num_train_epochs"] == 1.0 and "max_steps" not in fresh
@@ -95,7 +100,7 @@ def test_the_launcher_s_plan_names_every_step_and_needs_the_card_only_to_run(tmp
     done = launch()
     assert done.returncode == 0, done.stderr + done.stdout
     plan = done.stdout
-    for step in ("uv venv", "uv pip install", "llamafactory-cli train", "train.yaml", "peak_vram", "trainer_state"):
+    for step in ("build", "bitsandbytes", "check_records.py", "llamafactory-cli train", "train.yaml", "peak_vram", "trainer_state"):
         assert step in plan, step
     assert (run / "train.yaml").is_file() and (run / "dataset_info.json").is_file() and not (tmp_path / "env").exists()
     assert not list(run.glob("*.log"))

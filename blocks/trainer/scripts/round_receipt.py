@@ -283,11 +283,16 @@ def build_receipt(args: argparse.Namespace) -> dict[str, Any]:
         receipt["base_model"] = _identity_base_model(identity)
     if getattr(args, "plant", None) is not None:      # everything the run was made of, each input hashed
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from receipt_plant import digest, plant_of  # beside this script
+        from receipt_plant import digest, plant_of, portable, weights_of  # beside this script
         receipt["plant"] = plant_of(args.plant)
         receipt["plant_sha256"] = digest(receipt["plant"])
+        receipt["checkpoint_path"] = portable(checkpoint)   # read again on another machine, where the repository stands
+        state = checkpoint / "trainer_state.json"           # how far the run got, as the trainer counted it
+        try:
+            receipt["steps"] = int(json.loads(state.read_text(encoding="utf-8")).get("global_step")) if state.is_file() else None
+        except (OSError, ValueError, AttributeError):
+            receipt["steps"] = None
         if not identity.is_file():                 # an identity checkpoint is the base by design: its children are alike
-            from receipt_plant import weights_of
             receipt["weights"] = weights_of(checkpoint)
     return receipt
 

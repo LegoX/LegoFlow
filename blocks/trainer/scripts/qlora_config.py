@@ -13,10 +13,10 @@ Usage, from blocks/trainer:
 A request (JSON) and its defaults:
   {"base": "<model directory or Hub id>", "parent_adapter": null,       # the adapter a child is trained over
    "dataset_file": "<LF json>", "dataset_name": "round2", "output_dir": "<run dir>",
-   "template": "qwen3_5", "cutoff_len": 4096, "enable_thinking": false,
+   "template": "qwen3_5", "cutoff_len": 4096, "enable_thinking": false, "flash_attn": "sdpa",
    "lora": {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0},
    "batch": {"per_device": 1, "accumulation": 16}, "learning_rate": 1e-4, "epochs": 1.0, "steps": null,
-   "warmup_ratio": 0.1, "max_grad_norm": 1.0, "seed": 42, "double_quantization": true, "flash_attn": "auto",
+   "warmup_ratio": 0.1, "max_grad_norm": 1.0, "seed": 42, "double_quantization": true,
    "logging_steps": 5, "save_steps": 100, "gpu": 0}
 
 `steps` set replaces `epochs`. The training sequence is not packed, does not train on the prompt, and trains only
@@ -29,6 +29,7 @@ trainer whose loss it can change, and is left for the first real run to justify.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import re
 import sys
@@ -40,6 +41,7 @@ SCHEMA = "legoflow.qlora_config.v1"
 SUMMARY = "The one-card training profile: a request into LLaMA-Factory's YAML, and what is wrong with a request."
 LORA = {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0}
 BATCH = {"per_device": 1, "accumulation": 16}
+REPO = Path(__file__).resolve().parents[1] / "repos" / "LLaMA-Factory"     # the pinned trainer, read for the settings it names
 
 
 def whole(value: object, low: int, high: int | None = None) -> bool:
@@ -80,6 +82,20 @@ def problems(request: dict) -> list[str]:
     return found
 
 
+def known_to_trainer(key: str) -> bool:
+    """Whether the pinned LLaMA-Factory names a setting: one of its own argument fields, or of the training
+    arguments it inherits from Transformers. The pin refuses any other key of a YAML."""
+    fields: set[str] = set()
+    for path in sorted((REPO / "src" / "llamafactory" / "hparams").glob("*.py")):
+        fields |= set(re.findall(r"^\s{4}([a-z][a-z0-9_]*)\s*:\s*[^=\n]+=", path.read_text(encoding="utf-8"), re.M))
+    try:
+        from transformers import TrainingArguments  # the trainer's training arguments
+        fields |= {field.name for field in dataclasses.fields(TrainingArguments)}
+    except ImportError:                                 # a host without Transformers checks the pin's own fields only
+        fields |= set()
+    return key in fields
+
+
 def training_yaml(request: dict, out: Path) -> dict:
     """LLaMA-Factory's YAML for the request, with the dataset registered beside it, and the settings that count."""
     wrong = problems(request)
@@ -103,9 +119,13 @@ def training_yaml(request: dict, out: Path) -> dict:
         "per_device_train_batch_size": batch["per_device"], "gradient_accumulation_steps": batch["accumulation"],
         "gradient_checkpointing": True, "learning_rate": request.get("learning_rate", 1e-4),
         "lr_scheduler_type": "cosine", "warmup_ratio": request.get("warmup_ratio", 0.1),
-        "max_grad_norm": request.get("max_grad_norm", 1.0), "bf16": True, "flash_attn": request.get("flash_attn", "auto"),
-        "seed": request.get("seed", 42), "tensor_parallel_size": 1,
+        "max_grad_norm": request.get("max_grad_norm", 1.0), "bf16": True,
+        "flash_attn": request.get("flash_attn", "sdpa"),      # the block's own default; a hybrid model needs no flash build
+        "seed": request.get("seed", 42),
     }
+    unknown = sorted(key for key in config if not known_to_trainer(key))
+    if unknown:
+        raise ValueError(f"the pinned trainer refuses these settings: {', '.join(unknown)}")
     if request.get("steps") is not None:
         config["max_steps"] = int(request["steps"])
     else:
@@ -118,7 +138,8 @@ def training_yaml(request: dict, out: Path) -> dict:
     info = {dataset: {"file_name": str(Path(str(request["dataset_file"])).resolve()), "formatting": "openai",
                       "columns": {"messages": "messages", "tools": "tools"},
                       "tags": {"role_tag": "role", "content_tag": "content", "user_tag": "user",
-                               "assistant_tag": "assistant", "observation_tag": "tool"}}}
+                               "assistant_tag": "assistant", "observation_tag": "tool", "system_tag": "system",
+                               "function_tag": "function"}}}    # a tag left out reads as none, and a system turn is lost
     (out / "dataset_info.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
     effective = {key: config[key] for key in ("model_name_or_path", "lora_rank", "cutoff_len")} | {
         "max_steps": config.get("max_steps"), "parent_adapter": config.get("adapter_name_or_path"),

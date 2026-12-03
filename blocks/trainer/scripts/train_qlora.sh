@@ -78,16 +78,32 @@ if (( USED > TOTAL / 4 )); then
 fi
 
 # ------------------------------------------------------------------------------
-# 3. An isolated environment from the pinned, read-only LLaMA-Factory. It is built
-#    once; the versions it resolved are written down beside the run.
+# 3. An isolated environment from the pinned, read-only LLaMA-Factory: its own
+#    dependencies at the versions the block pins (scripts/install_env.sh), the
+#    trainer from a copy of its source so that nothing is written into the
+#    checkout, and bitsandbytes for the 4-bit base. It is built once; the
+#    versions it resolved are written down beside the run.
 # ------------------------------------------------------------------------------
-INSTALL=("uv" "pip" "install" "--python" "$ENV_DIR/bin/python" "$FACTORY[torch,metrics,bitsandbytes]")
-BUILD=()
-[[ -x "$ENV_DIR/bin/llamafactory-cli" ]] || BUILD=("uv" "venv" "$ENV_DIR" "--python" "3.12" "${INSTALL[@]}")
+SOURCE="${ENV_DIR}-llamafactory"       # the trainer's source, copied: the checkout stays as it is
+build_environment() {
+  local pins pip
+  pins="$(grep -E '^(TORCH_INDEX|TORCH_VERSION|TORCHVISION_VERSION|TORCHAUDIO_VERSION|TRANSFORMERS_VERSION|FLA_VERSION|FSSPEC_VERSION|TILELANG_VERSION)=' "$BLOCK_DIR/scripts/install_env.sh")"
+  eval "$pins"
+  pip=(uv pip install --python "$ENV_DIR/bin/python")
+  uv venv "$ENV_DIR" --python 3.12
+  "${pip[@]}" "torch==$TORCH_VERSION" "torchvision==$TORCHVISION_VERSION" "torchaudio==$TORCHAUDIO_VERSION" --index-url "$TORCH_INDEX"
+  mkdir -p "$SOURCE"
+  rsync -a --delete --exclude .git "$FACTORY/" "$SOURCE/"
+  "${pip[@]}" "$SOURCE" bitsandbytes
+  "${pip[@]}" --no-deps --upgrade "flash-linear-attention==$FLA_VERSION" "fla-core==$FLA_VERSION" \
+      "transformers==$TRANSFORMERS_VERSION" "fsspec==$FSSPEC_VERSION"
+  "${pip[@]}" "tilelang==$TILELANG_VERSION"
+}
 
 echo "plan for $REQUEST:"
 echo "  card:        $GPU ($USED of $TOTAL MiB taken)"
-[[ ${#BUILD[@]} -gt 0 ]] && echo "  environment: ${BUILD[*]}"
+[[ -x "$ENV_DIR/bin/llamafactory-cli" ]] || echo "  environment: build $ENV_DIR from $FACTORY with bitsandbytes (one card, 4-bit)"
+echo "  check:       $ENV_DIR/bin/python $BLOCK_DIR/scripts/check_records.py --yaml $RUN_DIR/train.yaml"
 echo "  training:    $ENV_DIR/bin/llamafactory-cli train $RUN_DIR/train.yaml"
 echo "  recorded:    $RUN_DIR/env_versions.txt, $RUN_DIR/peak_vram.txt, $RUN_DIR/trainer_state.json"
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -95,10 +111,12 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
-if [[ ${#BUILD[@]} -gt 0 ]]; then
-  "${BUILD[@]}"
-fi
+[[ -x "$ENV_DIR/bin/llamafactory-cli" ]] || build_environment
 ENV_DIR="$ENV_DIR" "$ENV_DIR/bin/python" -m pip freeze > "$RUN_DIR/env_versions.txt" 2>/dev/null || uv pip freeze --python "$ENV_DIR/bin/python" > "$RUN_DIR/env_versions.txt"
+# The card is bound by name: the check and the training see this one card and no other.
+export CUDA_VISIBLE_DEVICES="$GPU"
+# What the trainer will read, read by the trainer itself: its parser, its reader, its processor.
+"$ENV_DIR/bin/python" "$BLOCK_DIR/scripts/check_records.py" --yaml "$RUN_DIR/train.yaml" || exit 2
 
 # ------------------------------------------------------------------------------
 # 4. Training in the foreground; the card's peak memory sampled beside it.
