@@ -1,0 +1,404 @@
+"""scripts/probe_agent.py: the Harbor agent that probes a student with a few calls, each one written down.
+
+Before a small model is trusted inside a harness it has to learn from, it is asked to make a real edit through the
+same proxy, with one shell tool and a finish, for a few calls. Every call is written down as attempted, then
+whether it parsed and ran and whether it changed the source; the first real edit is kept as a snapshot a teacher
+can continue from; and nothing of the grader enters the public history. These tests run the agent against a
+stand-in for Harbor's environment on a small git repository and a scripted model.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("probe_agent", ROOT / "scripts" / "probe_agent.py")
+assert spec is not None and spec.loader is not None
+probe = importlib.util.module_from_spec(spec)
+sys.modules.setdefault(spec.name, probe)
+spec.loader.exec_module(probe)
+handoff_spec = importlib.util.spec_from_file_location("handoff_agent", ROOT / "scripts" / "handoff_agent.py")
+assert handoff_spec is not None and handoff_spec.loader is not None
+handoff = importlib.util.module_from_spec(handoff_spec)
+sys.modules.setdefault(handoff_spec.name, handoff)
+handoff_spec.loader.exec_module(handoff)
+
+GIT = ["git", "-c", "user.name=probe", "-c", "user.email=probe@example.invalid", "-c", "commit.gpgsign=false"]
+PLACES = ("app", "tests", "logs", "tmp")
+PATHS = re.compile(r"(?<![\w./-])/(app|tests|logs|tmp)(?=/|\s|$|'|\")")    # the container's places, not the tail of a mapped path
+
+
+class Box:
+    """Stands in for Harbor's environment: `/app` is a git repository with one committed file, under a temporary
+    root, beside `/tests`, `/logs` and `/tmp`; a command has those places mapped into it and runs through a shell,
+    as Harbor's Docker environment runs it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.is_mounted = True
+        self.commands: list[str] = []
+        (root / "app").mkdir(parents=True)
+        (root / "app" / "a.py").write_text("x = 1\n")
+        for name in ("tests", "logs/verifier", "logs/agent", "tmp"):
+            (root / name).mkdir(parents=True)
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+            subprocess.run([*GIT, "-C", str(root / "app"), *args], check=True, capture_output=True)
+
+    def _mapped(self, text: str) -> str:
+        return PATHS.sub(lambda match: str(self.root / match.group(1)), text)
+
+    async def upload_dir(self, source_dir, target_dir) -> None:
+        """Copy a directory in, as Harbor mounts it; a script's own container paths are mapped like a command's."""
+        copied = Path(self._mapped(str(target_dir)))
+        shutil.copytree(source_dir, copied, dirs_exist_ok=True)
+        for file in copied.rglob("*"):
+            if file.is_file():
+                file.write_text(self._mapped(file.read_text(errors="replace")))
+
+    async def upload_file(self, source_path, target_path) -> None:
+        shutil.copy(source_path, self._mapped(target_path))
+
+    async def exec(self, command: str, cwd: str | None = None, env: dict | None = None, timeout_sec: float | None = None,
+                   user: str | None = None) -> SimpleNamespace:
+        self.commands.append(command)
+        proc = await asyncio.create_subprocess_shell(self._mapped(command), cwd=self.root / "app",   # as the image's working directory
+                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout_sec or 60)
+        except TimeoutError:                      # Harbor's environment raises RuntimeError when a command runs out of time
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(f"Command timed out after {timeout_sec} seconds") from None
+        return SimpleNamespace(return_code=proc.returncode, stdout=out.decode(errors="replace"), stderr=err.decode(errors="replace"))
+
+
+def call(arguments: str, name: str = "shell", identifier: str = "c1") -> dict:
+    """What a model answers: one tool call."""
+    return {"role": "assistant", "content": None, "_usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            "tool_calls": [{"id": identifier, "type": "function", "function": {"name": name, "arguments": arguments}}]}
+
+
+def scripted(replies: list[dict]):
+    """A model that answers the calls in order, then finishes; it also records what it was asked."""
+    asked: list[list[dict]] = []
+
+    async def transport(messages: list[dict], tools: list[dict]) -> dict:
+        asked.append([dict(message) for message in messages])
+        return replies[len(asked) - 1] if len(asked) <= len(replies) else call("{}", name="finish")
+    return transport, asked
+
+
+def agent_of(root: Path, replies: list[dict], max_calls: int = 6) -> tuple[object, list[list[dict]]]:
+    transport, asked = scripted(replies)
+    made = object.__new__(probe.ProbeAgent)
+    made.logs_dir = root / "trial" / "agent"
+    made._max_calls, made._transport, made._actor, made._record_name = max_calls, transport, "student", Path("probe.json")
+    return made, asked
+
+
+def run(made: object, box: Box) -> dict:
+    asyncio.run(made.run("Make a.py print three.", box, None))
+    return json.loads((made.logs_dir / made._record_name).read_text())
+
+
+def teacher_of(root: Path, replies: list[dict], mapping: Path) -> tuple[object, list[list[dict]]]:
+    """A handoff agent made without Harbor's constructor, continuing what the map names."""
+    transport, asked = scripted(replies)
+    made = object.__new__(handoff.HandoffAgent)
+    made.logs_dir = root / "trial" / "agent"
+    made._max_calls, made._transport, made._actor, made._record_name = 8, transport, "teacher", Path("handoff.json")
+    made._map_path, made._map_error, made._trials = str(mapping), None, json.loads(mapping.read_text())
+    return made, asked
+
+
+def student_snapshot(tmp_path: Path, edit: str) -> tuple[Path, Path]:
+    """A student's probe that made `edit` its one call; returns its trial directory and the map that names it."""
+    home = tmp_path / "student"
+    box = Box(home)
+    (home / "trial" / "agent").mkdir(parents=True)
+    (home / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(tmp_path / "tasks" / "a-task")}}))
+    made, _ = agent_of(home, [call(edit)], max_calls=1)
+    assert run(made, box)["first_legal_edit"] == 1
+    mapping = tmp_path / "handoff_map.json"
+    mapping.write_text(json.dumps({"a-task": "trial"}))                # a path in the map may be relative to it
+    mapping.write_text(json.dumps({"a-task": str(home / "trial")}))
+    return home, mapping
+
+
+def task_at(tmp_path: Path, fresh: Box, passes_when: str | None) -> Path:
+    """A task whose one test passes when a.py reads `passes_when`, never when it is None."""
+    task = tmp_path / "tasks" / "a-task"
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text("[verifier]\ntimeout_sec = 60\n")
+    reward, source = "/logs/verifier/reward.txt", "/app/a.py"                 # the container's paths, as a task names them
+    verdict = f'[ "$(cat {source})" = "{passes_when}" ] && echo 1 > {reward} || echo 0 > {reward}' if passes_when \
+        else f"echo 0 > {reward}"
+    (task / "tests" / "test.sh").write_text(f"#!/bin/bash\n{verdict}\n")
+    (fresh.root / "trial" / "agent").mkdir(parents=True)
+    (fresh.root / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(task)}}))
+    return task
+
+
+def test_a_teacher_continues_from_a_students_snapshot_in_a_fresh_container(tmp_path: Path) -> None:
+    _, mapping = student_snapshot(tmp_path, '{"command": "mkdir -p /app/tools && printf \\"ok\\\\n\\" > /app/tools/helper.py"}')
+    fresh = Box(tmp_path / "fresh")
+    task_at(tmp_path, fresh, passes_when=None)
+    made, asked = teacher_of(fresh.root, [call('{"command": "cat tools/helper.py"}')], mapping)
+    record = run(made, fresh)
+    assert (record["task"], record["restored"], record["continued"], record["error"]) == ("a-task", True, True, None)
+    (first, last) = record["events"]
+    assert (first["actor"], first["observation"]) == ("teacher", "ok\n(exit status 0)")      # byte for byte what the student wrote
+    assert last["note"] == "finish" and record["cost"] == {"prompt_tokens": 200, "completion_tokens": 20, "seconds": 0.0}
+    history = json.loads((tmp_path / "student" / "trial" / "agent" / "snapshot" / "history.json").read_text())
+    assert record["teacher_boundary"] == len(history) and asked[0][:len(history)] == history   # the student's prefix, unchanged
+    patch = (tmp_path / "student" / "trial" / "agent" / "snapshot" / "call-1.patch").read_text()
+    assert record["snapshot"]["patch_sha256"] == handoff.sha256_text(patch)
+    assert (record["prefix_reward"], record["repair_credit"]) == (0.0, None)                 # not the teacher's yet
+    assert (fresh.root / "app" / "tools" / "helper.py").read_text() == "ok\n"
+
+
+def test_a_prefix_that_already_passes_earns_the_teacher_no_repair_credit_and_an_unrestorable_one_is_refused(tmp_path: Path) -> None:
+    _, mapping = student_snapshot(tmp_path, '{"command": "printf \\"x = 3\\\\n\\" > /app/a.py"}')
+    passing = Box(tmp_path / "passing")
+    task_at(tmp_path / "first", passing, passes_when="x = 3")
+    made, asked = teacher_of(passing.root, [call('{"command": "ls"}')], mapping)
+    record = run(made, passing)
+    assert (record["restored"], record["prefix_reward"], record["repair_credit"]) == (True, 1.0, 0)
+    assert record["events"] == [] and asked == []                                              # nothing left to repair: no teacher call
+    moved = Box(tmp_path / "moved")
+    (moved.root / "app" / "a.py").write_text("x = 9\n")                                         # a tree the snapshot was not made on
+    subprocess.run([*GIT, "-C", str(moved.root / "app"), "commit", "-qam", "elsewhere"], check=True, capture_output=True)
+    task_at(tmp_path / "second", moved, passes_when=None)
+    made, asked = teacher_of(moved.root, [call('{"command": "ls"}')], mapping)
+    with pytest.raises(RuntimeError, match="does not apply"):
+        asyncio.run(made.run("Fix it.", moved, None))
+    record = json.loads((moved.root / "trial" / "agent" / "handoff.json").read_text())
+    assert (record["restored"], record["continued"], asked) == (False, False, [])            # refused, and nothing was asked
+    assert "does not apply" in record["error"]
+
+
+def test_four_calls_are_counted_and_the_first_real_edit_is_kept_as_a_snapshot(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, asked = agent_of(tmp_path, [
+        call("{not json"), call('{"command": "cat /app/a.py"}'), call('{"command": "ls /app"}'),
+        call('{"command": "printf \\"x = 3\\\\n\\" > /app/a.py"}')], max_calls=4)
+    record = run(made, box)
+    events = record["events"]
+    assert (record["task"], record["error"], record["solved"]) == (None, None, None)      # no Harbor config in the stand-in
+    assert len(events) == 4 and all(event["attempted"] for event in events)
+    assert [(event["parsed"], event["executed"], event["legal_edit"]) for event in events] == [
+        (False, False, False), (True, True, False), (True, True, False), (True, True, True)]
+    assert "not JSON" in events[0]["note"] and "x = 1" in asked[2][-1]["content"]        # what it read is shown back
+    assert record["first_legal_edit"] == 4 and record["snapshot"] == {"call": 4, "patch": "call-4.patch"}
+    snapshot = made.logs_dir / "snapshot"
+    history = json.loads((snapshot / "history.json").read_text())
+    assert [message["role"] for message in history] == ["system", "user"] + ["assistant", "tool"] * 4
+    assert "reward" not in (snapshot / "history.json").read_text() and record["cost"] == {"prompt_tokens": 400, "completion_tokens": 40, "seconds": 0.0}
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (fresh / "a.py").write_text("x = 1\n")
+    applied = subprocess.run(["patch", "-p1", "-d", str(fresh), "-i", str(snapshot / "call-4.patch")],
+                             capture_output=True, text=True, check=False)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert (fresh / "a.py").read_text() == "x = 3\n"                                      # restorable on a fresh tree
+
+
+def test_a_new_file_in_a_subdirectory_is_part_of_the_edit_and_a_failed_command_is_not_one(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, _ = agent_of(tmp_path, [call('{"command": "python missing.py"}'),
+                                  call('{"command": "mkdir -p /app/tools && printf \\"ok\\\\n\\" > /app/tools/helper.py"}')],
+                       max_calls=2)
+    record = run(made, box)
+    first, second = record["events"]
+    assert (first["parsed"], first["executed"], first["legal_edit"], first["note"]) == (True, True, False, None)
+    assert (second["legal_edit"], second["files"], record["first_legal_edit"]) == (True, ["tools/helper.py"], 2)
+    patch = (made.logs_dir / "snapshot" / "call-2.patch").read_text()
+    assert "new file" in patch and "+ok" in patch
+
+
+def test_a_finish_ends_the_probe_and_a_model_that_cannot_be_reached_is_one_attempt(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, _ = agent_of(tmp_path, [call('{"summary": "done"}', name="finish"), call('{"command": "ls"}')], max_calls=6)
+    record = run(made, box)
+    assert len(record["events"]) == 1 and record["events"][0]["note"] == "finish"
+    assert record["first_legal_edit"] is None and record["snapshot"] is None
+
+    async def unreachable(messages: list[dict], tools: list[dict]) -> dict:
+        raise ConnectionRefusedError("the proxy is down")
+
+    made, _ = agent_of(tmp_path, [])
+    made._transport = unreachable
+    record = run(made, box)
+    assert len(record["events"]) == 1 and record["events"][0]["attempted"] and not record["events"][0]["parsed"]
+    assert "ConnectionRefusedError" in record["error"]
+
+
+def test_what_running_code_leaves_behind_is_no_edit_and_the_calls_left_stay_right_when_a_command_raises(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, _ = agent_of(tmp_path, [call('{"command": "mkdir -p /app/pkg/__pycache__ /app/.pytest_cache /app/tools/node_modules/jq && '
+                                             'touch /app/pkg/__pycache__/m.cpython-312.pyc /app/.pytest_cache/state /app/a.pyo '
+                                             '/app/tools/node_modules/jq/left.js"}')], max_calls=3)
+    record = run(made, box)
+    assert (record["events"][0]["executed"], record["events"][0]["legal_edit"], record["events"][0]["files"]) == (True, False, [])
+    assert (record["first_legal_edit"], record["calls_left"]) == (None, 1)           # no edit: the probe went on, and the model finished
+    assert [event["note"] for event in record["events"][1:]] == ["finish"]
+    assert [probe.is_source(name) for name in ("a.py", "src/b.py", "pkg/__pycache__/m.cpython-312.pyc", "x.pyc", "tools/node_modules/jq/i.js",
+                                               "tests/t.py", "logs/agent/x", "pkg/node_modules.json", ".pytest_cache.ini")] == [
+        True, True, False, False, False, True, True, True, True]                  # the repository's own tests are source; a name that merely looks like one is too
+
+    original = Box.exec
+
+    async def gone(self, command: str, **kwargs):
+        if command.endswith("&& true"):                       # only the agent's own command, not git's
+            raise OSError("the container is gone")
+        return await original(self, command, **kwargs)
+
+    made, _ = agent_of(tmp_path / "gone", [call('{"command": "true"}')], max_calls=4)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(Box, "exec", gone)
+        record = run(made, Box(tmp_path / "gone"))
+    assert len(record["events"]) == 1 and record["error"].startswith("OSError") and record["calls_left"] == 3
+
+
+def test_a_task_whose_student_probe_kept_no_snapshot_is_started_fresh_by_the_teacher(tmp_path: Path) -> None:
+    home = tmp_path / "student"
+    box = Box(home)
+    (home / "trial" / "agent").mkdir(parents=True)
+    (home / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(tmp_path / "tasks" / "a-task")}}))
+    made, _ = agent_of(home, [call('{"command": "cat /app/a.py"}')], max_calls=1)            # it read, and never edited
+    assert run(made, box)["snapshot"] is None
+    mapping = tmp_path / "handoff_map.json"
+    mapping.write_text(json.dumps({"a-task": str(home / "trial")}))
+    fresh = Box(tmp_path / "fresh")
+    task_at(tmp_path, fresh, passes_when=None)
+    made, asked = teacher_of(fresh.root, [call('{"command": "cat /app/a.py"}')], mapping)
+    record = run(made, fresh)
+    assert (record["continued"], record["restored"], record["teacher_boundary"], record["error"]) == (False, False, None, None)
+    assert [message["role"] for message in asked[0]] == ["system", "user"]                  # a fresh start: the teacher's own repair
+    assert "kept no snapshot" in record["snapshot_note"] and record["events"][0]["actor"] == "teacher"
+
+
+def test_observations_are_bounded(tmp_path: Path) -> None:
+    assert probe.bounded("x" * (probe.OUTPUT_CAP + 500)).startswith("x" * 10)
+    assert len(probe.bounded("x" * (probe.OUTPUT_CAP + 500))) < probe.OUTPUT_CAP + 200
+    assert probe.bounded("") == "(no output)" and probe.bounded("short") == "short"
+
+
+def applies_on_a_fresh_tree(tmp_path: Path, snapshot: Path, name: str) -> Box:
+    fresh = Box(tmp_path / f"fresh-{name}")
+    subprocess.run(["git", "-C", str(fresh.root / "app"), "apply", "--whitespace=nowarn", str(snapshot)],
+                   check=True, capture_output=True)
+    return fresh
+
+
+def test_what_the_student_staged_or_committed_is_still_seen_and_carries_in_the_snapshot(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, _ = agent_of(tmp_path, [call('{"command": "printf \\"x = 3\\\\n\\" > /app/a.py && git -C /app add -A"}')], max_calls=4)
+    record = run(made, box)
+    assert (record["events"][0]["legal_edit"], record["events"][0]["files"]) == (True, ["a.py"])   # staged, not left in the tree
+    fresh = applies_on_a_fresh_tree(tmp_path, made.logs_dir / "snapshot" / "call-1.patch", "staged")
+    assert (fresh.root / "app" / "a.py").read_text() == "x = 3\n"
+    committed = Box(tmp_path / "committed")
+    made, _ = agent_of(tmp_path / "committed", [call('{"command": "printf \\"x = 3\\\\n\\" > /app/a.py && git -C /app add -A '
+                                                     '&& git -C /app commit -qm fix"}')], max_calls=4)
+    made.logs_dir = tmp_path / "committed" / "trial" / "agent"
+    record = run(made, committed)
+    assert record["events"][0]["legal_edit"] and len(record["base_commit"]) == 40      # from where the tree started
+    fresh = applies_on_a_fresh_tree(tmp_path, made.logs_dir / "snapshot" / "call-1.patch", "committed")
+    assert (fresh.root / "app" / "a.py").read_text() == "x = 3\n"
+
+
+def test_a_name_git_quotes_and_a_binary_edit_are_carried_whole(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, _ = agent_of(tmp_path, [call('{"command": "printf ok > \\"/app/new caf\\u00e9.py\\""}')], max_calls=2)
+    record = run(made, box)
+    assert record["events"][0]["files"] == ["new café.py"]
+    fresh = applies_on_a_fresh_tree(tmp_path, made.logs_dir / "snapshot" / "call-1.patch", "odd")
+    assert (fresh.root / "app" / "new café.py").read_text() == "ok"
+    other = Box(tmp_path / "binary")
+    made, _ = agent_of(tmp_path / "binary", [call('{"command": "printf \\"CA\\\\000\\\\377\\" > /app/bin.dat && echo t > /app/b.txt"}')],
+                       max_calls=2)
+    made.logs_dir = tmp_path / "binary" / "trial" / "agent"
+    record = run(made, other)
+    assert sorted(record["events"][0]["files"]) == ["b.txt", "bin.dat"]
+    assert "GIT binary patch" in (made.logs_dir / "snapshot" / "call-1.patch").read_text()
+    fresh = applies_on_a_fresh_tree(tmp_path, made.logs_dir / "snapshot" / "call-1.patch", "binary")
+    assert (fresh.root / "app" / "bin.dat").read_bytes() == b"CA\x00\xff" and (fresh.root / "app" / "b.txt").read_text() == "t\n"
+
+
+def test_several_calls_reasoning_and_a_command_that_runs_out_of_time(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    twice = call('{"command": "cat /app/a.py"}', identifier="c1")
+    twice["tool_calls"].append({"id": "c2", "type": "function", "function": {"name": "shell", "arguments": '{"command": "ls"}'}})
+    twice["content"] = "<think>which file? a.py</think>Reading the file first."
+    made, asked = agent_of(tmp_path, [twice, call('{"command": "sleep 5"}', identifier="c3"), call('{"command": "true"}', identifier="c4")],
+                           max_calls=6)
+    made._command_timeout = 1
+    record = run(made, box)
+    first, second, third, fourth = record["events"]
+    assert (first["executed"], first["note"]) == (True, "only the first of 2 calls was run")
+    assert "x = 1" in first["observation"]
+    assert (second["executed"], second["note"]) == (False, "the command did not finish: Command timed out after 1 seconds")
+    assert (third["executed"], third["note"], fourth["note"]) == (True, None, "finish")       # the probe went on
+    echoed = asked[1][-2]
+    assert echoed["content"] == "Reading the file first." and len(echoed["tool_calls"]) == 1   # no reasoning, the one call answered
+    assert [message["role"] for message in asked[1]] == ["system", "user", "assistant", "tool"]
+    assert "<think>" not in json.dumps(asked)
+
+
+def test_without_an_edit_the_probe_ends_at_its_last_call(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, asked = agent_of(tmp_path, [call('{"command": "ls"}', identifier=f"c{n}") for n in range(4)], max_calls=4)
+    record = run(made, box)
+    assert len(record["events"]) == 4 and len(asked) == 4 and record["calls_left"] == 0
+    assert (record["first_legal_edit"], record["snapshot"]) == (None, None)
+
+
+def test_a_task_the_map_does_not_name_starts_fresh_and_a_test_that_rewrites_source_cannot_reach_the_teacher(tmp_path: Path) -> None:
+    fresh = Box(tmp_path / "fresh")
+    task_at(tmp_path / "elsewhere", fresh, passes_when=None)
+    empty = tmp_path / "empty-map.json"
+    empty.write_text("{}")
+    made, asked = teacher_of(fresh.root, [call('{"command": "cat /app/a.py"}')], empty)
+    record = run(made, fresh)
+    assert (record["continued"], record["restored"], record["teacher_boundary"], record["error"]) == (False, False, None, None)
+    assert [message["role"] for message in asked[0]] == ["system", "user"] and "x = 1" in record["events"][0]["observation"]
+
+    _, mapping = student_snapshot(tmp_path, '{"command": "printf \\"x = 3\\\\n\\" > /app/a.py"}')
+    rewriting = Box(tmp_path / "rewriting")
+    task = tmp_path / "tasks2" / "a-task"
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text("[verifier]\ntimeout_sec = 60\n")
+    reward, source = rewriting.root / "logs" / "verifier" / "reward.txt", rewriting.root / "app" / "a.py"
+    (task / "tests" / "test.sh").write_text(                       # a formatter among the tests rewrites what it tests
+        f'#!/bin/bash\necho "x = 99" > {source}\nmkdir -p {rewriting.root / "app" / ".venv"} && echo x > {rewriting.root / "app" / ".venv" / "left"}\n'
+        f'echo 0 > {reward}\n')
+    (rewriting.root / "app" / ".gitignore").write_text(".venv/\n")
+    subprocess.run([*GIT, "-C", str(rewriting.root / "app"), "add", ".gitignore"], check=True, capture_output=True)
+    subprocess.run([*GIT, "-C", str(rewriting.root / "app"), "commit", "-qm", "ignore"], check=True, capture_output=True)
+    (rewriting.root / "app" / "shipped-untracked.txt").write_text("left by the image, never committed\n")
+    (rewriting.root / "trial" / "agent").mkdir(parents=True)
+    (rewriting.root / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(task)}}))
+    made, _ = teacher_of(rewriting.root, [call('{"command": "cat /app/a.py"}')], mapping)
+    record = run(made, rewriting)
+    assert (record["restored"], record["tree_after_prefix"], record["prefix_reward"]) == (True, True, 0.0)
+    assert record["events"][0]["observation"] == "x = 3\n(exit status 0)"           # the student's tree, not the tests' doing
+    assert not (rewriting.root / "app" / ".venv" / "left").exists()
+    assert (rewriting.root / "app" / "shipped-untracked.txt").is_file()       # the image's own file is left alone
+    (task / "tests" / "test.sh").unlink()
+    bare = Box(tmp_path / "bare")                                                  # a fresh container, a task without tests
+    (bare.root / "trial" / "agent").mkdir(parents=True)
+    (bare.root / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(task)}}))
+    made, _ = teacher_of(bare.root, [call('{"command": "true"}')], mapping)
+    record = run(made, bare)
+    assert (record["prefix_reward"], record["prefix_note"]) == (None, "the task has no tests to score the prefix with")
