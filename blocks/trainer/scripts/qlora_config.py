@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""The one-card training profile: a request into the YAML LLaMA-Factory takes, and what is wrong with a request.
+
+The plan is validated on a single 24 GB card with a quantized model of at most 9B. That is QLoRA: the base loaded
+in 4 bits (bitsandbytes, NF4, quantized once more) and a LoRA adapter trained on it, one sequence at a time, 4,096
+tokens a sequence, gradient checkpointing on. A child of a round's parent names the parent's adapter, and the
+training continues it: the child's adapter starts from the parent's weights. The trainer in use refuses to make a
+new adapter over a quantized base, so a child can only continue its parent.
+
+Usage, from blocks/trainer:
+  python3 scripts/qlora_config.py --request run.json --out <run dir>          # writes train.yaml and dataset_info.json
+
+A request (JSON) and its defaults:
+  {"base": "<model directory or Hub id>", "parent_adapter": null,       # the adapter a child is trained over
+   "dataset_file": "<LF json>", "dataset_name": "round2", "output_dir": "<run dir>",
+   "template": "qwen3_5", "cutoff_len": 4096, "enable_thinking": false,
+   "lora": {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0},
+   "batch": {"per_device": 1, "accumulation": 16}, "learning_rate": 1e-4, "epochs": 1.0, "steps": null,
+   "warmup_ratio": 0.1, "max_grad_norm": 1.0, "seed": 42, "double_quantization": true, "flash_attn": "auto",
+   "logging_steps": 5, "save_steps": 100, "gpu": 0}
+
+`steps` set replaces `epochs`. The training sequence is not packed, does not train on the prompt, and trains only
+on its last turn (`mask_history`): a lesson's window holds one action to teach, at its end (`decision_windows.py`),
+which is why this path is not judged by the admission view that models whole-trajectory records. shortcut: the anchor term of
+`anchor_loss.py` is defined and tested there, but nothing adds it to LLaMA-Factory's loss yet; that needs a
+trainer whose loss it can change, and is left for the first real run to justify.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+SCHEMA = "legoflow.qlora_config.v1"
+SUMMARY = "The one-card training profile: a request into LLaMA-Factory's YAML, and what is wrong with a request."
+LORA = {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0}
+BATCH = {"per_device": 1, "accumulation": 16}
+
+
+def whole(value: object, low: int, high: int | None = None) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= low and (high is None or value <= high)
+
+
+def problems(request: dict) -> list[str]:
+    """Why a request cannot run, each reason in a line; empty when it can."""
+    found = []
+    base = Path(str(request.get("base") or ""))
+    hub_id = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", str(request.get("base") or ""))
+    if not request.get("base") or (not base.is_dir() and not hub_id):
+        found.append("base: a model directory that exists, or a Hub id")
+    elif base.is_dir() and not any(base.glob("*.safetensors")):
+        found.append("base: the directory holds no weight file")
+    if request.get("parent_adapter") and not (Path(str(request["parent_adapter"])) / "adapter_config.json").is_file():
+        found.append("parent_adapter: no adapter_config.json there")
+    if not (Path(str(request.get("dataset_file") or ""))).is_file():
+        found.append("dataset_file: no such file")
+    if not str(request.get("dataset_name") or "").strip():
+        found.append("dataset_name: empty")
+    lora, batch = {**LORA, **(request.get("lora") or {})}, {**BATCH, **(request.get("batch") or {})}
+    if not whole(lora["rank"], 1, 512):
+        found.append(f"lora.rank: a whole number from 1 to 512, not {lora['rank']!r}")
+    if not whole(batch["per_device"], 1) or not whole(batch["accumulation"], 1):
+        found.append("batch: per_device and accumulation are whole numbers from 1")
+    if not whole(request.get("cutoff_len", 4096), 256):
+        found.append(f"cutoff_len: a whole number of tokens, not {request.get('cutoff_len')!r}")
+    steps, epochs = request.get("steps"), request.get("epochs", 1.0)
+    if steps is not None and not whole(steps, 1):
+        found.append(f"steps: a whole number from 1, or null to train by epochs, not {steps!r}")
+    if steps is None and not (isinstance(epochs, (int, float)) and epochs > 0):
+        found.append(f"epochs: a number above 0, not {epochs!r}")
+    if not whole(request.get("gpu", 0), 0, 15):
+        found.append(f"gpu: the card's index, not {request.get('gpu')!r}")
+    if not isinstance(request.get("learning_rate", 1e-4), (int, float)) or request.get("learning_rate", 1e-4) <= 0:
+        found.append("learning_rate: a number above 0")
+    return found
+
+
+def training_yaml(request: dict, out: Path) -> dict:
+    """LLaMA-Factory's YAML for the request, with the dataset registered beside it, and the settings that count."""
+    wrong = problems(request)
+    if wrong:
+        raise ValueError("the request cannot run: " + "; ".join(wrong))
+    out.mkdir(parents=True, exist_ok=True)
+    lora, batch = {**LORA, **(request.get("lora") or {})}, {**BATCH, **(request.get("batch") or {})}
+    dataset = str(request["dataset_name"]).strip()
+    config = {
+        "model_name_or_path": str(request["base"]), "trust_remote_code": True,
+        "quantization_bit": 4, "quantization_method": "bnb", "double_quantization": bool(request.get("double_quantization", True)),
+        "stage": "sft", "do_train": True, "finetuning_type": "lora",
+        "lora_rank": lora["rank"], "lora_alpha": lora["alpha"], "lora_target": lora["target"], "lora_dropout": lora["dropout"],
+        "dataset_dir": str(out), "dataset": dataset, "template": request.get("template", "qwen3_5"),
+        "cutoff_len": request.get("cutoff_len", 4096), "enable_thinking": request.get("enable_thinking", False),
+        "preprocessing_num_workers": 8, "dataloader_num_workers": 0, "packing": False, "train_on_prompt": False,
+        "mask_history": True,             # a lesson's window teaches its last action only (decision_windows.py)
+        "output_dir": str(request["output_dir"]), "logging_steps": request.get("logging_steps", 5),
+        "save_steps": request.get("save_steps", 100), "save_only_model": True, "overwrite_output_dir": False,
+        "plot_loss": True, "report_to": "none",
+        "per_device_train_batch_size": batch["per_device"], "gradient_accumulation_steps": batch["accumulation"],
+        "gradient_checkpointing": True, "learning_rate": request.get("learning_rate", 1e-4),
+        "lr_scheduler_type": "cosine", "warmup_ratio": request.get("warmup_ratio", 0.1),
+        "max_grad_norm": request.get("max_grad_norm", 1.0), "bf16": True, "flash_attn": request.get("flash_attn", "auto"),
+        "seed": request.get("seed", 42), "tensor_parallel_size": 1,
+    }
+    if request.get("steps") is not None:
+        config["max_steps"] = int(request["steps"])
+    else:
+        config["num_train_epochs"] = float(request.get("epochs", 1.0))
+    if request.get("parent_adapter"):
+        config["adapter_name_or_path"] = str(request["parent_adapter"])
+        config["upcast_layernorm"] = True             # the trainer asks for it with bf16 on a quantized base
+    (out / "train.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    # The trainer's OpenAI reader: a record is {"messages": [{role, content, tool_calls}], "tools": [...]}.
+    info = {dataset: {"file_name": str(Path(str(request["dataset_file"])).resolve()), "formatting": "openai",
+                      "columns": {"messages": "messages", "tools": "tools"},
+                      "tags": {"role_tag": "role", "content_tag": "content", "user_tag": "user",
+                               "assistant_tag": "assistant", "observation_tag": "tool"}}}
+    (out / "dataset_info.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
+    effective = {key: config[key] for key in ("model_name_or_path", "lora_rank", "cutoff_len")} | {
+        "max_steps": config.get("max_steps"), "parent_adapter": config.get("adapter_name_or_path"),
+        "quantization": "bnb-4bit-nf4"}
+    (out / "effective.json").write_text(json.dumps({"schema": SCHEMA, **effective}, indent=1) + "\n", encoding="utf-8")
+    return {"schema": SCHEMA, "yaml": (out / "train.yaml").read_text(encoding="utf-8"), "dataset_info": info, "effective": effective}
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=SUMMARY)
+    parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--out", type=Path, help="the run directory: train.yaml and dataset_info.json go here")
+    parser.add_argument("--check", action="store_true", help="only say what is wrong with the request")
+    args = parser.parse_args(argv)
+    if not args.check and args.out is None:
+        parser.error("--out is needed unless --check is given")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    try:
+        request = json.loads(args.request.read_text(encoding="utf-8"))
+        if not isinstance(request, dict):
+            raise ValueError(f"{args.request} is not a request")
+    except (OSError, ValueError) as failure:
+        print(f"ERROR: {failure}", file=sys.stderr)
+        return 2
+    wrong = problems(request)
+    if wrong:
+        print("ERROR: the request cannot run: " + "; ".join(wrong), file=sys.stderr)
+        return 2
+    if args.check:
+        print("the request can run")
+        return 0
+    made = training_yaml(request, args.out)
+    print(f"wrote {args.out / 'train.yaml'}: {made['effective']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
