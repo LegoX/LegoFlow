@@ -1,0 +1,181 @@
+"""scripts/certify_agent.py and scripts/make_lessons.py: a solved rollout certified again and cut into lessons.
+
+A solved rollout is long and a trial gives one verdict at its end. The certifying agent applies a trial's actions
+again in a container of the task's image, names the first state that passed, applies the actions up to there once
+more, cuts everything after, and drops a read nothing later needed when what remains still shows the same and
+reaches the same passing state. The lessons are then rendered with the student's tokenizer, one line a window.
+These tests run the agent against a stand-in for Harbor's environment on a small git repository.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from test_decision_windows import Chars  # noqa: E402  (a tokenizer that makes one token a character)
+from test_probe_agent import Box  # noqa: E402  (the same stand-in the probe and handoff tests use)
+
+
+def load(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+certify, making, selecting = load("certify_agent"), load("make_lessons"), load("select_lessons")
+
+
+def event(call: int, command: str, actor: str = "student", executed: bool = True, edit: bool = False) -> dict:
+    return {"call": call, "actor": actor, "attempted": True, "parsed": True, "executed": executed, "legal_edit": edit,
+            "command": command, "observation": "(as the trial showed it)", "files": ["a.py"] if edit else []}
+
+
+def trial_at(root: Path, name: str, events: list[dict], kind: str = "probe") -> Path:
+    """A finished trial as the probe or the handoff leaves it, with the result and the patch Harbor records."""
+    trial = root / "jobs" / f"{name}__A1"
+    (trial / "agent").mkdir(parents=True)
+    (trial / "artifacts").mkdir()
+    record = {"task": name, "events": events, "error": None}
+    if kind == "handoff":
+        record |= {"continued": True, "teacher_boundary": 2, "snapshot": {"trial": str(root / "jobs" / f"{name}__P1")}}
+    (trial / "agent" / f"{kind}.json").write_text(json.dumps(record))
+    (trial / "result.json").write_text(json.dumps({"task_name": name, "verifier_result": {"rewards": {"reward": 1.0}}}))
+    (trial / "artifacts" / "predict_patch.diff").write_text("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n")
+    return trial
+
+
+def task_at(tmp_path: Path, box: Box, runs: Path) -> Path:
+    """A task whose one test passes when a.py reads `x = 3`; every run of the tests leaves a line in `runs`."""
+    task = tmp_path / "tasks" / "a-task"
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text("[verifier]\ntimeout_sec = 60\n")
+    (task / "tests" / "test.sh").write_text(
+        f'#!/bin/bash\necho run >> {runs}\n[ "$(cat /app/a.py)" = "x = 3" ] && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n')
+    (box.root / "trial" / "agent").mkdir(parents=True)
+    (box.root / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(task)}, "timeout_multiplier": 1}))
+    return task
+
+
+def certify_trial(tmp_path: Path, trial: Path, name: str = "a-task", cut: bool = True) -> tuple[dict, Path]:
+    box = Box(tmp_path / "box")
+    runs = box.root / "tmp" / "test-runs"
+    task_at(tmp_path, box, runs)
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps({name: str(trial)}))
+    made = object.__new__(certify.CertifyAgent)
+    made.logs_dir, made._cut, made._map_path, made._map_error = box.root / "trial" / "agent", cut, str(mapping), None
+    made._trials = {name: str(trial)}
+    asyncio.run(made.run("Make a.py print three.", box, None))
+    return json.loads((made.logs_dir / "lesson.json").read_text()), runs
+
+
+def test_a_solved_trial_is_certified_to_its_first_pass_confirmed_again_and_cut(tmp_path: Path) -> None:
+    commands = ["cat a.py", "cat notes.txt", 'printf "x = 3\\n" > a.py', "cat a.py"]
+    trial = trial_at(tmp_path, "a-task", [event(1, commands[0]), event(2, commands[1]), event(3, commands[2], edit=True), event(4, commands[3])])
+    record, runs = certify_trial(tmp_path, trial)
+    assert (record["task"], record["error"]) == ("a-task", None)
+    certificate = record["certificate"]
+    assert certificate["first_pass"] == 3 and certificate["certified_up_to"] == 4 and certificate["barrier"] is None
+    assert certificate["confirmed"] is True and certificate["confirmation_from"] == "the same container, its tree put back to the base"
+    assert len(runs.read_text().splitlines()) == 2              # scored once in the replay and once more from the base: a cut is only followed
+    assert [state["reward"] for state in certificate["states"]] == [1.0] and record["provenance"]["problems"] == []
+    assert "notes.txt" in certificate["observations"]["2"] and certificate["observations"]["1"] == "x = 1"
+    assert record["dropped"] == [{"id": "call-2", "why": "a read nothing later needed"}, {"id": "call-4", "why": "after the first pass"}]
+    assert [(lesson["kind"], lesson["events"]) for lesson in record["lessons"]] == [("localization", ["call-1"]), ("repair", ["call-1", "call-3"])]
+    assert (box_tree(tmp_path), record["kept"]) == ("x = 1\n", ["call-1", "call-3"])       # left at the base: a certification is never scored
+    assert [message["role"] for message in record["history"]] == ["assistant", "tool"] * 2       # what was kept, in the student's tools
+    assert record["history"][0]["tool_calls"][0]["function"]["arguments"] == {"command": "cat a.py"}
+    assert record["history"][2]["edited"] == ["a.py"] and "edited" not in record["history"][1]
+    without = certify_trial(tmp_path / "uncut", trial, cut=False)[0]                             # the same trial, nothing dropped in between
+    assert without["kept"] == ["call-1", "call-2", "call-3"] and without["dropped"] == [{"id": "call-4", "why": "after the first pass"}]
+
+
+def box_tree(tmp_path: Path) -> str:
+    return (tmp_path / "box" / "app" / "a.py").read_text()
+
+
+def test_an_unneeded_read_stays_when_what_remains_shows_something_else_and_a_taken_fix_teaches_nothing(tmp_path: Path) -> None:
+    """A read whose output a later action needs is kept: dropping it changes what the later one shows."""
+    trial = trial_at(tmp_path / "other", "a-task", [event(1, "cat a.py"), event(2, 'printf "x = 3\\n" > a.py', edit=True), event(3, "cat a.py")])
+    record, _ = certify_trial(tmp_path / "other", trial)
+    assert record["dropped"] == [{"id": "call-3", "why": "after the first pass"}] and record["provenance"]["leaked"] is False
+    (trial / "agent" / "probe.json").write_text(json.dumps({
+        "task": "a-task", "events": [event(1, "git diff 1a2b3c4d 5e6f7a8b > /tmp/fix.patch; git apply /tmp/fix.patch 2>/dev/null; "
+                                             "printf 'x = 3\\n' > a.py", edit=True)],
+        "error": None}))
+    (trial / "artifacts" / "predict_patch.diff").write_text("diff --git a/a.py b/a.py\nindex 1111111..2222222 100644\n")
+    record, _ = certify_trial(tmp_path / "taken", trial)
+    assert record["reason"] == "the fix was taken, not written: nothing to teach" and record["lessons"] == []
+
+
+def test_lessons_are_rendered_with_the_students_tokenizer_and_only_the_teacher_s_actions_are_taught() -> None:
+    commands = ["cat a.py", 'printf "x = 3\\n" > a.py']
+    certificate = {"first_pass": 2, "confirmed": True, "events": [{"kind": "shell", "command": command} for command in commands],
+                   "states": [{"index": 2, "sha256": "b" * 64, "files": ["a.py"], "reward": 1.0}], "observations": {1: "x = 1\n", 2: "(no output)"}}
+    history = certify.history_of(certificate, ["student", "teacher"])
+    report = certify.lesson.compact(history, certificate, {"leaked": False, "noop": False})
+    record = {"task": "a-task", "error": None, "teacher_boundary": 1, "instruction": "Make a.py print three.",
+              "certificate": certificate, "history": report["history"], "lessons": report["lessons"]}
+    assert [(taught["kind"], taught["events"]) for taught in report["lessons"]] == [("localization", ["call-1"]), ("repair", ["call-1", "call-2"])]
+    lines = making.windows_of(record, Chars(), 4096, "handoff", "active")
+    assert [(line["source"], line["labels"] > 0) for line in lines] == [("collector", True), ("handoff", True)]
+    per_line = [[message["tool_calls"][0]["function"]["arguments"]["command"] for message in line["messages"] if message.get("role") == "assistant"]
+                for line in lines]
+    assert per_line == [commands[:1], commands]                 # the student's read alone, then the teacher's edit after it
+    assert lines[0]["messages"][:2] == [{"role": "system", "content": making.SYSTEM}, {"role": "user", "content": "Make a.py print three."}]
+    assert [message["content"] for message in lines[1]["messages"] if message.get("role") == "tool"] == ["x = 1\n"]   # the action ends its window
+    assert all(set(line) == {"schema", "id", "task", "source", "sibling", "labels", "content_sha256", "certified", "messages", "tools"} for line in lines)
+    assert all("edited" not in json.dumps(line["messages"]) and "actor" not in json.dumps(line["messages"]) for line in lines)
+    assert len(selecting.select(lines, "active", selecting.MIXES["first_fork"], 24000, set(), set(), 1)["selected"]) == 2   # what a round reads
+    for broken in ({**record, "error": "ValueError: no trial"}, {**record, "lessons": []},
+                   {**record, "certificate": {**certificate, "confirmed": False}}):
+        assert making.windows_of(broken, Chars(), 4096, "handoff", "active") == []
+    narrow = making.windows_of(record, Chars(), 150, "handoff", "active")                  # a window too long for the cutoff
+    assert all(len(making.windows.decide(Chars(), line["messages"], line["tools"], 10 ** 6)["windows"][0]["input_ids"]) <= 150 for line in narrow)
+
+
+def test_actions_come_from_a_transcript_too_and_an_edit_becomes_the_write_it_amounts_to(tmp_path: Path) -> None:
+    calls = [{"name": "Bash", "parameters": {"command": "cat a.py"}},
+             {"name": "Read", "parameters": {"file_path": "a.py"}},                         # changes nothing: no event
+             {"name": "Edit", "parameters": {"file_path": "/app/a.py", "old_string": "x = 1", "new_string": "x = 3"}},
+             {"name": "NotebookEdit", "parameters": {"notebook_path": "nb.ipynb"}, "writes": True}]
+    events = certify.events_of(calls)
+    assert [event["kind"] for event in events] == ["shell", "edit", "barrier"] and events[1] == {
+        "kind": "edit", "path": "/app/a.py", "old": "x = 1", "new": "x = 3", "replace_all": False}
+    box = Box(tmp_path / "box")
+    protocol, root = certify.protocol, str(box.root / "app")
+    certificate = asyncio.run(protocol.replay(events, box, root, score=None))          # a replay that only follows
+    assert certificate["scored"] is False and certificate["first_pass"] is None and len(certificate["states"]) == 1
+    assert certificate["events"][1] == {"kind": "write", "path": "/app/a.py", "content": "x = 3\n"}   # as given: this stand-in's root is elsewhere
+    assert (protocol.relative("/app", "/app/pkg/a.py"), protocol.relative("/app", "/elsewhere/a.py")) == ("pkg/a.py", "/elsewhere/a.py")
+    assert (box.root / "app" / "a.py").read_text() == "x = 3\n" and certificate["barrier"]["at"] == 3
+    asyncio.run(protocol.reset(box, root))
+    assert (box.root / "app" / "a.py").read_text() == "x = 1\n"                       # back at the base, for the next replay
+    wrong = certify.events_of([{"name": "Edit", "parameters": {"file_path": "a.py", "old_string": "x = 9", "new_string": "x = 3"}}])
+    refused = asyncio.run(protocol.replay(wrong, box, root, score=None))
+    assert refused["barrier"] == {"at": 1, "reason": "the text the edit replaces is not in 'a.py'"} and refused["events"] == []
+
+
+def test_main_reads_a_certification_job_and_needs_a_tokenizer(tmp_path: Path, monkeypatch) -> None:
+    events = [event(1, "cat a.py"), event(2, 'printf "x = 3\\n" > a.py', edit=True)]
+    trial = trial_at(tmp_path, "a-task", events)
+    record, _ = certify_trial(tmp_path, trial)
+    job = tmp_path / "certified" / "certify-20260101000000"
+    (job / "a-task__C1" / "agent").mkdir(parents=True)
+    (job / "a-task__C1" / "agent" / "lesson.json").write_text(json.dumps(record))
+    import transformers
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name: None)
+    monkeypatch.setattr(making.windows, "from_transformers", lambda tokenizer: Chars())
+    out = tmp_path / "lessons.jsonl"
+    assert making.main(["--job", str(job), "--source", "collector", "--sibling", "active", "--tokenizer", "student", "--out", str(out)]) == 0
+    lines = [json.loads(line) for line in out.read_text().splitlines()]
+    assert lines and {line["source"] for line in lines} == {"collector"} and all(line["sibling"] == "active" for line in lines)
+    assert making.main(["--job", str(tmp_path / "empty"), "--source", "collector", "--sibling", "active", "--tokenizer", "t"]) == 2
