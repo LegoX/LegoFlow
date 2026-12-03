@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""What the student is shown of a lesson, and what it is taught to say.
+
+A lesson is a conversation: the task, what was read, an edit, what it showed. The Trainer sees token ids and, at
+each position, whether the model should have produced that token. Only the action a window ends with is to be
+produced. The system prompt, the tool schema, every tool result, another actor's earlier part (a student's prefix
+before a teacher continued it) and the padding are input and nothing else. Private reasoning is not in a lesson to
+begin with (`scripts/compact_lesson.py` leaves it out).
+
+    decide(tokenizer, messages, tools, cutoff_len, boundary=None) -> {windows, rejected}
+
+- `tokenizer.render(messages, tools, add_generation_prompt)` and `tokenizer.encode(text)` stand for the student's
+  chat template and tokenizer (`from_transformers` adapts a Hugging Face tokenizer).
+- `boundary` is the index of the first message of the part being taught; before it nothing is a target.
+- A window is rendered on its own, as the trainer renders a record: the task (everything up to and including its
+  first user turn, which a chat template needs) and then the longest run of messages that leads to the action and
+  fits `cutoff_len` with it. The action's tokens, its end-of-turn terminator included, are labelled; everything
+  else is -100. The run is found by rendering candidate windows, never a slice that does not start with the task.
+- An action that does not fit beside the task is rejected (`TOO_LONG`). So is one whose evidence fell out: a file
+  an action writes must have been shown, or named by a call, inside the window (`NO_EVIDENCE`). What an action
+  writes is taken from the `edited` list a lesson's history carries beside the call, else from a `write_file`
+  call, else from the redirects of a shell command. shortcut: a command that edits without a redirect (a
+  stream editor, a copy, a move, a patch) is not read as writing; such an action skips the evidence check.
+
+`collate(windows, pad_id)` pads windows to one length; padding is masked and labelled -100.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+SCHEMA = "legoflow.decision_window.v1"
+TOO_LONG = "the action does not fit the window"
+NO_EVIDENCE = "the window lost the evidence the action needs"
+IGNORE = -100
+
+
+def mapping_arguments(messages: list[dict]) -> list[dict]:
+    """The messages with every tool call's arguments as a mapping. The student's chat template reads them as one
+    (`arguments|items`), so an argument given as a JSON string, the shape an API answers in, could not be rendered:
+    each is parsed; one that is neither a mapping nor JSON is refused."""
+    copied = []
+    for message in messages:
+        calls = message.get("tool_calls") or []
+        if calls:
+            message = {**message, "tool_calls": [{**call, "function": {**(call.get("function") or {}), "arguments": _mapping(call)}}
+                                                 for call in calls if isinstance(call, dict)]}
+        copied.append(message)
+    return copied
+
+
+def _mapping(call: dict):
+    arguments = (call.get("function") or {}).get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments or "{}")
+        except ValueError as failure:
+            raise ValueError(f"a tool call's arguments are neither a mapping nor JSON: {arguments[:80]!r}") from failure
+    if not isinstance(arguments, dict):
+        raise ValueError(f"a tool call's arguments are neither a mapping nor JSON: {arguments!r}")
+    return arguments
+
+
+def from_transformers(tokenizer):
+    """The student's own template and tokenizer, as Hugging Face gives them."""
+    class Rendered:
+        pad_id = getattr(tokenizer, "pad_token_id", None) or tokenizer.eos_token_id
+
+        def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = False) -> str:
+            return tokenizer.apply_chat_template(mapping_arguments(messages), tools=tools, tokenize=False,
+                                                 add_generation_prompt=add_generation_prompt)
+
+        def encode(self, text: str) -> list[int]:
+            return list(tokenizer.encode(text, add_special_tokens=False))
+
+    return Rendered()
+
+
+def event_of(message: dict) -> str:
+    """The name a lesson gives a message: its tool call's id, else its position's tool id, else a dash."""
+    calls = message.get("tool_calls") or []
+    return str((calls[0].get("id") if calls and isinstance(calls[0], dict) else None) or message.get("tool_call_id") or "-")
+
+
+def targets_of(message: dict) -> list[dict]:
+    return [call.get("function") or {} for call in message.get("tool_calls") or [] if isinstance(call, dict)]
+
+
+REDIRECTS = re.compile(r"(?:^|[\s;&|])(?:>>|>)\s*([^\s;&|<>]+)")     # `> file`, `>> file`; never `2>&1`
+TEE = re.compile(r"\btee\s+(?:-a\s+)?([^\s;&|]+)")
+
+
+def edited_by(message: dict) -> list[str]:
+    """The files an action writes: said beside the call (`edited`, as a lesson's history says it), else read from a
+    `write_file` call or from the shell redirects of a `shell` call. A redirect into a device is no file."""
+    said = message.get("edited")
+    if isinstance(said, list):
+        return sorted({str(path) for path in said})
+    paths = []
+    for function in targets_of(message):
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments or "{}")
+            except ValueError:
+                arguments = {}
+        if not isinstance(arguments, dict):
+            continue
+        if function.get("name") == "write_file" and arguments.get("path"):
+            paths.append(str(arguments["path"]))
+        if function.get("name") == "shell" and arguments.get("command"):
+            command = str(arguments["command"])
+            paths += REDIRECTS.findall(command) + TEE.findall(command)
+    return sorted({path for path in paths if not path.startswith("/dev/")})
+
+
+def named(window: list[dict], before: int, path: str) -> bool:
+    """Whether a message of the window before the target showed or named a path."""
+    for message in window[:before]:
+        if path in str(message.get("content") or "") or any(path in str(function.get("arguments") or "")
+                                                           for function in targets_of(message)):
+            return True
+    return False
+
+
+def opening(messages: list[dict]) -> list[dict]:
+    """The task as the student is shown it: everything up to and including the first user turn."""
+    end = next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)
+    return messages[:end + 1]
+
+
+def build(tokenizer, window: list[dict], tools: list[dict]) -> dict:
+    """Token ids, labels and the message-to-token spans of one window, rendered on its own. The task is one span: a
+    chat template renders the system prompt and the first user turn together or not at all."""
+    head = len(opening(window))
+    lengths = [0] * (len(window) + 1)
+    for count in range(head, len(window) + 1):
+        lengths[count] = len(tokenizer.encode(tokenizer.render(window[:count], tools)))
+    input_ids = tokenizer.encode(tokenizer.render(window, tools))
+    spans = [{"index": 0, "role": "task", "start": 0, "end": lengths[head], "event": "task", "supervised": False}]
+    spans += [{"index": index, "role": str(message.get("role")), "start": lengths[index], "end": lengths[index + 1],
+               "event": event_of(message), "supervised": index == len(window) - 1}   # a window teaches its one action
+              for index, message in enumerate(window) if index >= head]
+    labels = [IGNORE] * len(input_ids)
+    for span in spans:
+        if span["supervised"]:
+            labels[span["start"]:span["end"]] = input_ids[span["start"]:span["end"]]
+    return {"schema": SCHEMA, "input_ids": input_ids, "labels": labels, "spans": spans}
+
+
+def decide(tokenizer, messages: list[dict], tools: list[dict], cutoff_len: int, boundary: int | None = None) -> dict:
+    """A window for every action of the part being taught, or the reason it was refused."""
+    windows_, rejected = [], []
+    task = opening(messages)
+
+    def fits(candidate: list[dict]) -> bool:
+        return len(tokenizer.encode(tokenizer.render(candidate, tools))) <= cutoff_len
+
+    for index, message in enumerate(messages):
+        if message.get("role") != "assistant" or index < len(task) or (boundary is not None and index < boundary):
+            continue
+        if not fits(task + [message]):
+            rejected.append({"event": event_of(message), "reason": TOO_LONG})
+            continue
+        low, high = len(task), index                  # the earliest message that still fits with the action
+        while low < high:                            # a longer run never renders shorter, so a search works
+            middle = (low + high) // 2
+            low, high = (low, middle) if fits(task + messages[middle:index + 1]) else (middle + 1, high)
+        window = task + messages[low:index + 1]
+        missing = [path for path in edited_by(message) if not named(window, len(window) - 1, path)]
+        if missing:
+            rejected.append({"event": event_of(message), "reason": NO_EVIDENCE, "paths": missing})
+            continue
+        windows_.append(build(tokenizer, window, tools))
+    return {"schema": SCHEMA, "windows": windows_, "rejected": rejected}
+
+
+def collate(windows_: list[dict], pad_id: int) -> list[dict]:
+    """Windows padded to one length; the padding is masked and labelled -100."""
+    width = max((len(window["input_ids"]) for window in windows_), default=0)
+    return [{"input_ids": window["input_ids"] + [pad_id] * (width - len(window["input_ids"])),
+             "labels": window["labels"] + [IGNORE] * (width - len(window["labels"])),
+             "attention_mask": [1] * len(window["input_ids"]) + [0] * (width - len(window["input_ids"]))}
+            for window in windows_]

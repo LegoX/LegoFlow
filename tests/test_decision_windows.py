@@ -1,0 +1,150 @@
+"""blocks/trainer/scripts/decision_windows.py: what the student is shown of a lesson, and what it is taught to say.
+
+A lesson is a conversation; the Trainer sees token ids and, at each position, whether the model should have
+produced that token. Only the teacher's actions are to be produced: the task, the tool results, the student's own
+earlier part and the padding are input and nothing else. A window that would cut an action in half, or train an
+edit without the evidence that led to it, is refused by name. These tests use a tokenizer that makes one token a
+character.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "blocks" / "trainer" / "scripts" / "decision_windows.py"
+spec = importlib.util.spec_from_file_location("decision_windows", SCRIPT)
+assert spec is not None and spec.loader is not None
+windows = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(windows)
+
+TOOLS = [{"type": "function", "function": {"name": "write_file", "parameters": {"path": "string", "content": "string"}}}]
+
+
+class Chars:
+    """A tokenizer and a chat template in one: a token is a character, and a message is one block of text."""
+
+    pad_id = 0
+
+    def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = False) -> str:
+        if not messages:                      # as the real template refuses what it cannot render
+            raise ValueError("Cannot apply chat template to an empty conversation")
+        if not any(message.get("role") == "user" for message in messages):
+            raise ValueError("No user query found in messages")
+        text = f"TOOLS:{json.dumps(tools)}\n" if tools else ""
+        for message in messages:
+            body = json.dumps(message.get("tool_calls") if message.get("tool_calls") else message.get("content"))
+            text += f"{message['role'][0].upper()}:{body}\n" + ("<|im_end|>\n" if message["role"] == "assistant" else "")
+        return text + "A:" if add_generation_prompt else text
+
+    def encode(self, text: str) -> list[int]:
+        return [ord(character) for character in text]
+
+
+def call(name: str, arguments: dict, identifier: str) -> dict:
+    return {"role": "assistant", "content": None,
+            "tool_calls": [{"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+def tool(identifier: str, content: str) -> dict:
+    return {"role": "tool", "tool_call_id": identifier, "content": content}
+
+
+def lesson(content: str = "x = 3\n") -> list[dict]:
+    """The task, the student's read, and the teacher's edit of what was read."""
+    return [{"role": "system", "content": "Fix the repository."},
+            {"role": "user", "content": "a.py adds wrongly."},
+            call("shell", {"command": "cat a.py"}, "s1"), tool("s1", "x = 1\n"),                       # the student's part: 0 to 3
+            call("write_file", {"path": "a.py", "content": content}, "t1"), tool("t1", "(no output)"),   # the teacher's: 4 to 5
+            call("finish", {"summary": "done"}, "t2"), tool("t2", "")]
+
+
+def test_the_teachers_actions_and_their_terminators_are_labelled_and_nothing_else() -> None:
+    tokenizer = Chars()
+    report = windows.decide(tokenizer, lesson(), TOOLS, cutoff_len=4096, boundary=4)
+    assert report["rejected"] == [] and len(report["windows"]) == 2           # one window for each of the teacher's two actions
+    first, second = report["windows"]
+    assert len(first["input_ids"]) <= 4096
+    assert [(span["index"], span["event"]) for span in first["spans"] if span["supervised"]] == [(4, "t1")]
+    (edit,) = [span for span in first["spans"] if span["event"] == "t1"]
+    labelled = list(range(edit["start"], edit["end"]))
+    assert all(first["labels"][token] >= 0 for token in labelled)
+    taught = "".join(chr(first["input_ids"][token]) for token in labelled)
+    assert taught.startswith("A:") and taught.endswith("<|im_end|>\n") and "write_file" in taught   # the action and its terminator
+    assert first["labels"].count(-100) == edit["start"]                       # the task, the tools and the student's part are input
+    assert [span["event"] for span in second["spans"] if span["supervised"]] == ["t2"]
+    (collated,) = windows.collate([first], pad_id=0)
+    assert collated["labels"] == first["labels"] and collated["attention_mask"] == [1] * len(first["labels"])
+
+
+def test_an_edit_too_long_for_the_window_is_rejected_by_name() -> None:
+    tokenizer = Chars()
+    report = windows.decide(tokenizer, lesson(content="y" * 5000), TOOLS, cutoff_len=4096, boundary=4)
+    assert [(item["event"], item["reason"]) for item in report["rejected"]] == [("t1", windows.TOO_LONG)]
+    assert [span["event"] for window in report["windows"] for span in window["spans"] if span["supervised"]] == ["t2"]  # the finish still fits
+    assert all(len(window["input_ids"]) <= 4096 for window in report["windows"])
+
+
+def test_a_window_whose_evidence_fell_out_is_rejected_and_padding_is_taught_nothing() -> None:
+    tokenizer = Chars()
+    messages = lesson()
+    messages[1] = {"role": "user", "content": "The calculator adds wrongly."}      # the task names no file
+    messages[3] = tool("s1", "x = 1\n" + "noise " * 900)                       # the student's read is long, and is the evidence
+    report = windows.decide(tokenizer, messages, TOOLS, cutoff_len=4096, boundary=4)
+    reasons = {item["event"]: item["reason"] for item in report["rejected"]}
+    assert reasons.get("t1") == windows.NO_EVIDENCE                         # what showed a.py no longer fits before the edit
+    assert [span["event"] for span in report["windows"][0]["spans"] if span["supervised"]] == ["t2"]   # the finish still has its window
+    packed = windows.collate([{"input_ids": [65, 66], "labels": [65, -100], "spans": []},
+                              {"input_ids": [67], "labels": [67], "spans": []}], pad_id=0)
+    assert packed[0]["input_ids"] == [65, 66] and packed[1]["input_ids"] == [67, 0]
+    assert packed[1]["labels"] == [67, -100] and packed[1]["attention_mask"] == [1, 0]
+    assert windows.decide(tokenizer, lesson(), TOOLS, 4096, boundary=None)["windows"][0]["labels"].count(-100) < \
+        len(windows.decide(tokenizer, lesson(), TOOLS, 4096, boundary=4)["windows"][0]["labels"])  # no boundary: the student's call is taught too
+
+
+def test_what_an_action_writes_is_taken_from_the_lesson_or_read_from_the_command() -> None:
+    assert windows.edited_by(call("shell", {"command": "printf x > a.py && echo y >> b.txt && tee c.log <<< z"}, "c")) == [
+        "a.py", "b.txt", "c.log"]
+    assert windows.edited_by(call("shell", {"command": "pytest -q 2>&1 | tail -n 5"}, "c")) == []      # no redirect to a file
+    assert windows.edited_by({**call("shell", {"command": "python fix.py"}, "c"), "edited": ["src/x.py", "README"]}) == [
+        "README", "src/x.py"]
+    messages = lesson()
+    messages[4] = {**call("shell", {"command": "printf 'x = 3' > a.py"}, "t1"), "edited": ["a.py"]}
+    report = windows.decide(Chars(), messages, [], cutoff_len=4096, boundary=4)
+    assert report["rejected"] == [] and windows.edited_by(messages[4]) == ["a.py"]
+    messages[1] = {"role": "user", "content": "The calculator adds wrongly."}       # the task names no file
+    messages[2], messages[3] = call("shell", {"command": "ls"}, "s1"), tool("s1", "Makefile\n")   # a.py is named nowhere
+    assert {item["event"] for item in windows.decide(Chars(), messages, [], 4096, 4)["rejected"]} == {"t1"}   # its evidence is gone
+
+
+def test_arguments_given_as_a_json_string_are_read_as_the_mapping_they_encode() -> None:
+    """The student's chat template reads a call's arguments as a mapping; a lesson that carries them as the JSON
+    string an API answers in is still rendered, and one that is neither is refused by name."""
+    string = call("shell", {"command": "cat a.py"}, "c")
+    (message,) = windows.mapping_arguments([string])
+    assert message["tool_calls"][0]["function"]["arguments"] == {"command": "cat a.py"} and message["role"] == "assistant"
+    assert string["tool_calls"][0]["function"]["arguments"] == '{"command": "cat a.py"}'     # the lesson is left as it was
+    broken = {"role": "assistant", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "shell", "arguments": "cat a.py"}}]}
+    for arguments in ("cat a.py", ["cat a.py"]):
+        with pytest.raises(ValueError, match="neither a mapping nor JSON"):
+            windows.mapping_arguments([{**broken, "tool_calls": [{**broken["tool_calls"][0], "function": {
+                "name": "shell", "arguments": arguments}}]}])
+    assert windows.mapping_arguments([{"role": "tool", "tool_call_id": "c", "content": "x = 1"}]) == [
+        {"role": "tool", "tool_call_id": "c", "content": "x = 1"}]
+
+
+def test_a_window_that_is_only_the_task_and_the_action_and_a_device_redirect() -> None:
+    """A long earlier message is left out rather than making the window start without the task, and a command that
+    redirects into a device is not read as writing a file."""
+    messages = lesson()
+    messages[3] = tool("s1", "x = 1\n" + "noise " * 900)
+    report = windows.decide(Chars(), messages, TOOLS, cutoff_len=4096, boundary=4)
+    window = report["windows"][0]
+    assert [span["role"] for span in window["spans"]] == ["task", "assistant"]     # the task, then the action
+    assert window["spans"][1]["event"] == "t1" and report["rejected"] == []
+    assert windows.edited_by(call("shell", {"command": "cat a.py > /dev/null; echo x 2> /dev/stderr"}, "c")) == []
+    assert windows.edited_by({**call("shell", {"command": "true"}, "c"), "tool_calls": [{"id": "c", "type": "function", "function": {
+        "name": "shell", "arguments": {"command": "printf x > b.py"}}}]}) == ["b.py"]                # arguments as a mapping
