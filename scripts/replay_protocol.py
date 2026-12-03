@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""A sequence of actions replayed again, each changed state scored, and a certificate that stops where the replay
+can no longer follow.
+
+A lesson is cut out of what a rollout did, and a cut is only allowed where a replay shows that the rest still
+works the same. The protocol takes neutral events, applies them again in a container of the task's image, and
+scores every state that changed with the task's own tests. The scoring is isolated: the actor's tree is put back
+after the tests ran, so no file the tests leave behind is ever seen by the next action. The first state that
+passed is named, and when a fresh container is given it is confirmed there again from the base. An event the
+replay cannot run stops it with a reason, and nothing after that point is certified; a command that ran and
+failed is no barrier, since the actor went on from whatever it left.
+
+    replay(events, environment, root, score, freshen=None) -> certificate (legoflow.replay_certificate.v1)
+
+An event is `{"kind": "shell", "command": "..."}` or `{"kind": "write", "path": "...", "content": "..."}`; anything
+else is a barrier. `score(environment)` returns the reward the task's tests give the tree as it stands, and None
+when they wrote none. A write with an absolute path or a `..` lands outside the repository, as the actor's would. `scripts/replay_agent.py` runs a finished Harbor trial in a container; this module is what
+`scripts/compact_lesson.py` calls to test a cut. It has no command of its own: it runs inside a container.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+
+SCHEMA = "legoflow.replay_certificate.v1"
+STATE_PATCH = "/tmp/legoflow-replay-state.patch"
+STASH = "/tmp/legoflow-replay-image"                  # where a copy of the image's own files is kept during a scoring
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+probe = _load("probe_agent")                  # the same tree-as-a-patch the probe's snapshots are made of
+tools = _load("replay_agent")                 # the task's tests, run where Harbor's verifier runs them
+
+
+def command_of(event: dict) -> str:
+    """The shell command an event runs in the repository, or a ValueError saying why it cannot."""
+    if event.get("kind") == "shell" and str(event.get("command") or "").strip():
+        return str(event["command"]).strip()
+    if event.get("kind") == "write" and str(event.get("path") or "").strip():
+        folder = str(Path(str(event["path"])).parent)
+        make = f"mkdir -p {shlex.quote(folder)} && " if folder not in (".", "") else ""
+        target = shlex.quote(str(event["path"]))
+        content = str(event.get("content") or "")
+        marker = "LEGOFLOW_" + hashlib.sha256(content.encode("utf-8")).hexdigest()[:8].upper()
+        if "\r" not in content and content.endswith("\n") and f"\n{marker}\n" not in "\n" + content:
+            return f"{make}cat > {target} <<'{marker}'\n{content}{marker}"     # the command a person writes a file with
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")     # no final newline, or a carriage return
+        return f"{make}printf %s {shlex.quote(encoded)} | base64 -d > {target}"
+    raise ValueError(f"no way to replay an event of kind {event.get('kind')!r}")
+
+
+async def git(environment, root: str, *parts: str) -> tuple[int, str, str]:
+    """A git command in the repository with names printed as they are: its status, output and errors."""
+    shown = await environment.exec(command=f"git -C {shlex.quote(root)} -c core.quotePath=false "
+                                           f"{' '.join(shlex.quote(part) for part in parts)}", user="root")
+    return shown.return_code, shown.stdout or "", shown.stderr or ""
+
+
+def names(text: str) -> list[str]:
+    """The names in a `git -z` listing."""
+    return [name for name in text.split("\0") if name]
+
+
+async def put(environment, target: str, text: str) -> None:
+    """Write a file into the container from the host, as Harbor's environments let one."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".tmp", delete=False) as handle:
+        handle.write(text)
+        name = handle.name
+    try:
+        await environment.upload_file(source_path=Path(name), target_path=target)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+async def stash(environment, root: str, kept: list[str]) -> str:
+    """Copy the files that must outlive a scoring (`kept`) into an archive without moving them: the tests may still
+    need them where they are. Say where the archive is."""
+    if not kept:
+        return ""
+    listing, archive = f"{STASH}.list", f"{STASH}.tar"
+    await put(environment, listing, "".join(f"{name}\0" for name in kept))      # one a line will not do: a name may hold a newline
+    await environment.exec(command=f"tar -C {shlex.quote(root)} -cf {archive} --null -T {listing} 2>/dev/null || true", user="root")
+    await environment.exec(command=f"rm -f {shlex.quote(listing)}", user="root")
+    return archive
+
+
+async def isolated_score(environment, root: str, score, patch: str, present: list[str] | None = None) -> tuple[float | None, str | None]:
+    """Score the tree as it stands, then put the actor's tree back: the tests may change tracked files and leave
+    files of their own, and none of it may reach the next action. What was there before and git keeps no record of
+    is copied aside first and put back as it was afterwards: the files the image left untracked (`present`), and
+    every file git ignores, which the tests may rewrite or delete. What the tests left that was not there is
+    removed. The copy is the price of a scoring: a tree with much that git ignores takes the longer."""
+    async def listing(*flags: str) -> set[str]:
+        return set(names((await git(environment, root, "ls-files", "--others", "-z", *flags))[1]))
+
+    async def empty_directories() -> list[str]:
+        """The repository's empty directories, git's own aside: an empty directory the actor made is kept by no
+        patch and removed by `clean`, so they are noted and made again."""
+        shown = await environment.exec(command=f"find {shlex.quote(root)} -mindepth 1 -type d -empty -not -path '*/.git/*'",
+                                       user="root")
+        return [line for line in (shown.stdout or "").splitlines() if line.strip()]
+
+    async def exists(name: str) -> bool:
+        return (await environment.exec(command=f"test -e {shlex.quote(str(Path(root) / name))}", user="root")).return_code == 0
+
+    ignored, emptied = await listing("--ignored", "--exclude-standard"), await empty_directories()
+    kept = [name for name in sorted(set(present or ()) | ignored) if await exists(name)]
+    archive = await stash(environment, root, kept)
+    reward, note = await score(environment)
+    for name in sorted(await listing("--ignored", "--exclude-standard") - ignored):   # what the tests made that git ignores
+        await environment.exec(command=f"rm -f {shlex.quote(str(Path(root) / name))}", user="root")
+    await git(environment, root, "checkout", "-q", "--", ".")
+    await git(environment, root, "clean", "-fdq")
+    await environment.exec(command=f"find {shlex.quote(root)} -mindepth 1 -type d -empty -not -path '*/.git/*' -delete",
+                           user="root")                           # and the directories the tests left behind
+    for name in emptied:
+        await environment.exec(command=f"mkdir -p {shlex.quote(name)}", user="root")
+    if archive:
+        await environment.exec(command=f"tar -C {shlex.quote(root)} -xf {archive} && rm -f {archive}", user="root")
+    if patch.strip():
+        await put(environment, STATE_PATCH, patch)
+        code, _, text = await git(environment, root, "apply", "--whitespace=nowarn", STATE_PATCH)
+        if code != 0:
+            raise RuntimeError(f"the actor's tree could not be put back: {text.strip()[:200]}")
+    return reward, note
+
+
+async def reset(environment, root: str) -> None:
+    """Put the tree back to its base commit, what was tracked and what was left untracked and not ignored. A replay
+    that only follows starts from whatever tree the container holds, so it is reset first."""
+    await git(environment, root, "checkout", "-q", "--", ".")
+    await git(environment, root, "clean", "-fdq")
+
+
+def relative(root: str, path: str) -> str:
+    """A path inside the repository as the repository names it (a scaffold gives `/app/a.py`; a lesson says `a.py`);
+    any other path as it was given."""
+    try:
+        return str(Path(str(path)).relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+async def as_write(environment, root: str, event: dict) -> dict:
+    """An edit as the write it amounts to. The file is read, `old` is replaced by `new` in it, and the whole result
+    is written back, so that an edit needs nothing of the image but its file; the record keeps the write, which a
+    replay can follow with a shell and nothing else."""
+    shown = await environment.exec(command=f"base64 < {shlex.quote(str(Path(root) / event['path']))}", user="root")
+    if shown.return_code != 0:
+        raise ValueError(f"the edit's file {event['path']!r} cannot be read")
+    try:
+        text = base64.b64decode(shown.stdout or "").decode("utf-8")
+    except ValueError as failure:
+        raise ValueError(f"the edit's file {event['path']!r} is not UTF-8 text") from failure
+    edited = tools.progress.edit_text(text, str(event.get("old") or ""), str(event.get("new") or ""), bool(event.get("replace_all")))
+    if edited is None:
+        raise ValueError(f"the text the edit replaces is not in {event['path']!r}")
+    write = {"kind": "write", "path": relative(root, str(event["path"])), "content": edited}
+    await put(environment, str(Path(root) / event["path"]), edited)
+    return write
+
+
+async def replay(events: list[dict], environment, root: str, score, freshen=None) -> dict:
+    """Apply the events again, score each state that changed in isolation, name the first that passed (confirmed
+    on a fresh base when `freshen` gives one: it returns a new container's environment and its repository's root),
+    and stop with a barrier at an event that cannot run. The replay starts from the tree's base commit, and the
+    files the image left untracked there are kept out of every state. With `score` None the replay only follows:
+    the tree's states are named by their hash and never scored (`scored` is False), which is what a cut is checked
+    with. `events` in the certificate are the events as they were applied, an edit as the write it became."""
+    certificate: dict = {"schema": SCHEMA, "states": [], "first_pass": None, "certified_up_to": 0, "scored": score is not None,
+                         "barrier": None, "confirmed": None, "confirmation": None, "observations": {}, "events": []}
+    present = await probe.untracked(environment, root)
+    previous: str | None = None
+    for index, event in enumerate(events, start=1):
+        try:
+            event = await as_write(environment, root, event) if event.get("kind") == "edit" else event
+            if event.get("kind") == "write":
+                event = {**event, "path": relative(root, str(event["path"]))}
+            command = command_of(event)
+        except ValueError as failure:
+            certificate["barrier"] = {"at": index, "reason": str(failure)}
+            break
+        certificate["events"].append(event)
+        shown = await environment.exec(command=f"cd {shlex.quote(root)} && {command}", user="root", timeout_sec=600)
+        certificate["certified_up_to"] = index
+        certificate["observations"][index] = probe.bounded((shown.stdout or "") + (shown.stderr or ""))
+        state = await probe.source_state(environment, root, "HEAD", present)
+        if not state["changed"]:
+            continue                               # nothing new in the tree: no state to score
+        fingerprint = hashlib.sha256(state["patch"].encode("utf-8")).hexdigest()
+        if fingerprint == previous:
+            continue                               # the tree is one already scored
+        reward, note = (None, None) if score is None else await isolated_score(environment, root, score, state["patch"], present)
+        certificate["states"].append({"index": index, "sha256": fingerprint, "files": state["files"],
+                                      "reward": reward, "note": note})
+        previous = fingerprint
+        if reward == 1.0 and certificate["first_pass"] is None:
+            certificate["first_pass"] = index
+    certificate["confirmation_note"] = None
+    if certificate["first_pass"] is not None and freshen is not None:
+        try:
+            fresh, fresh_root = freshen()         # a fresh container of the image: its environment and its repository
+            again = await replay(events[:certificate["first_pass"]], fresh, fresh_root, score)
+            certificate["confirmation"] = next((row["reward"] for row in again["states"]
+                                                if row["index"] == certificate["first_pass"]), None)
+        except Exception as failure:              # noqa: BLE001  (no fresh container: the confirmation is lost, not the certificate)
+            certificate["confirmation_note"] = f"{type(failure).__name__}: {failure}"[:200]
+        certificate["confirmed"] = None if certificate["confirmation"] is None else certificate["confirmation"] == 1.0
+    return certificate
