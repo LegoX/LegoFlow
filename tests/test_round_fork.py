@@ -383,6 +383,24 @@ def test_the_round_driver_s_fork_stage_shows_its_command_and_refuses_what_is_mis
     assert f"DRY-RUN: (cd {ROOT}) && python3 scripts/round_fork.py fork --parent-receipt {w['receipt']}" in shown.stdout
     assert f"--out {ROOT / 'blocks' / 'trainer' / 'artifacts' / 'model' / 'forks' / 'round_002'}" in shown.stdout
     assert "--round 2 --tokenizer" in shown.stdout and "--students student" in shown.stdout
+    assert "--gpu 0" in shown.stdout                                                # the card, unless the round names another
+    hub = tmp_path / "hub.yaml"
+    hub.write_text(yaml.safe_dump({"runtime_info": {
+        "input": {"model": {"model_name_or_path": "Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"}},
+        "output": {"checkpoint_path": {"value": str(w["parent"])}, "round_receipt": {"value": str(w["receipt"])}}}}))
+    on_card = subprocess.run(["bash", str(driver), "fork", "--dry-run"], env={**environment, "SFT_CONFIG": str(hub), "RSI_GPU": "2"},
+                             capture_output=True, text=True, check=False)
+    assert on_card.returncode == 0, on_card.stderr
+    assert "--base Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a --seal" in on_card.stdout \
+        and "--tokenizer Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a " in on_card.stdout \
+        and "--gpu 2" in on_card.stdout                                           # a Hub id at a revision is not a path under the block
+    local = tmp_path / "local.yaml"                                                 # a relative path that is there is the block's
+    local.write_text(yaml.safe_dump({"runtime_info": {
+        "input": {"model": {"model_name_or_path": "scripts"}},
+        "output": {"checkpoint_path": {"value": str(w["parent"])}, "round_receipt": {"value": str(w["receipt"])}}}}))
+    block_path = subprocess.run(["bash", str(driver), "fork", "--dry-run"], env={**environment, "SFT_CONFIG": str(local)},
+                                capture_output=True, text=True, check=False)
+    assert f"--base {ROOT / 'blocks' / 'trainer' / 'scripts'} --seal" in block_path.stdout
     assert "no plan yet" in shown.stdout and not (trainer / "artifacts").exists()   # a dry run plans nothing
     for name in ("RSI_SEAL_DIR", "RSI_LESSONS", "RSI_ROLLOUT_LEDGER"):
         without = {key: value for key, value in environment.items() if key != name}

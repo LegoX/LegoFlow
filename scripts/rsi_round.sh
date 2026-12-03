@@ -272,6 +272,7 @@ case "$STAGE" in
     #   RSI_SERVING_REQUEST     the request that served the parent; each trained child gets its own from it
     #   RSI_SERVING_ROOT        where the repository stands on the machine that serves the models, when that is
     #                           another machine: the child's adapter is named under it in the serving request
+    #   RSI_GPU                 the card every child trains on, as the host numbers it (default: 0)
     # After the plan, each child whose receipt holds gets its closing profile (beside its request: inside the
     # checkpoint it would change what the receipt hashed), its own job prefix, and the printed variables that
     # `closing-eval` and `report` then take (scripts/round_fork.py closing).
@@ -281,14 +282,16 @@ case "$STAGE" in
     need "$receipt" "the round receipt of the parent (the training run this fork continues)"
     base="$(cfg "$sft_profile" "$trainer" runtime_info.input.model.model_name_or_path)"
     [[ -n "$base" ]] || die "the trainer profile names no model.model_name_or_path (the children's base)"
-    [[ "$base" = /* ]] || base="$trainer/$base"
+    if [[ "$base" != /* && -e "$trainer/$base" ]]; then
+      base="$trainer/$base"                  # a relative path is the block's; a Hub id at a revision is left as it is
+    fi
     [[ -n "${RSI_SEAL_DIR:-}" ]] || die "set RSI_SEAL_DIR to the sealed audit's directory"
     [[ -n "${RSI_LESSONS:-}" ]] || die "set RSI_LESSONS to lessons.jsonl"
     [[ -n "${RSI_ROLLOUT_LEDGER:-}" ]] || die "set RSI_ROLLOUT_LEDGER to the rollouts ledger"
     fork_dir="$trainer/artifacts/model/forks/round_$pad"
     run "$ROOT" "" python3 scripts/round_fork.py fork --parent-receipt "$receipt" --base "$base" \
         --seal "$RSI_SEAL_DIR" --lessons "$RSI_LESSONS" --ledger "$RSI_ROLLOUT_LEDGER" --out "$fork_dir" \
-        --round "$ROUND" --tokenizer "${RSI_TOKENIZER:-$base}" --students "${RSI_STUDENT_COLLECTORS:-student}"
+        --round "$ROUND" --tokenizer "${RSI_TOKENIZER:-$base}" --students "${RSI_STUDENT_COLLECTORS:-student}" --gpu "${RSI_GPU:-0}"
     [[ -f "$fork_dir/plan.json" ]] || { say "no plan yet: the fork was only shown"; exit 0; }
     [[ -f "$fork_dir/plan.json" ]] || { say "no plan yet: the fork was only shown"; exit 0; }
     closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
