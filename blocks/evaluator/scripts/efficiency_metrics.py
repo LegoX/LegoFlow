@@ -18,7 +18,10 @@ a request to the model) into one row, and sums the rows three ways: in total, pe
   can exceed the clock. `busy_seconds` is the time during which at least one was being answered, which is the least
   of the card the assignment occupied, and `card_hours` is that in hours. `wall_seconds` is the agent's running time.
 - `missing_usage` marks an assignment where the model answered and the proxy recorded no usage: its tokens are
-  then too low, and the report says how many rows are marked.
+  then too low, and the report says how many rows are marked. The command exits with 3 when any is marked, since a
+  report with tokens missing can make its model look cheaper; `--allow-missing-usage` takes the report all the same.
+- `occupied_hours` is the clock from the first trial's start to the last trial's end over the jobs given, and
+  `throughput` the assignments that measured the model per that hour: what a budget of card-hours buys.
 
 Usage, from blocks/evaluator:
   python3 scripts/efficiency_metrics.py --job <job dir> [--job <its repair pass> ...] --out metrics.json
@@ -149,6 +152,14 @@ def trajectory_of(trial: Path, total: dict) -> bool:
     return missing
 
 
+def moment(text: object) -> datetime | None:
+    """A timestamp as Harbor writes it, or None."""
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
 def seconds_between(start: object, end: object) -> float:
     """Seconds from one timestamp to the next; 0 when either is missing."""
     try:
@@ -184,6 +195,7 @@ def reward_of(result: dict) -> float | None:
 def measure(jobs: list[Path]) -> dict:
     """One row an assignment over the jobs given, and the totals and rates over the rows."""
     rows: dict[tuple[str, str], dict] = {}
+    moments: list[datetime] = []
     repeats = {family: number for number, family in enumerate(sorted({family_of(job.name) for job in jobs}), start=1)}
     for job in jobs:
         family = family_of(job.name)
@@ -204,6 +216,7 @@ def measure(jobs: list[Path]) -> dict:
             row["missing_usage"] = trajectory_of(path.parent, row) or row["missing_usage"]
             execution = result.get("agent_execution") or result
             add(row, "wall_seconds", seconds_between(execution.get("started_at"), execution.get("finished_at")))
+            moments += [found for found in (moment(execution.get("started_at")), moment(execution.get("finished_at"))) if found]
             state = status.trial_state(path.parent, 1, max_turns)
             if state not in UNMEASURED:                      # the last pass's trial that measured the model decides
                 row["_state"] = max(row["_state"], (pass_number(job.name), len(row["trials"]), state))
@@ -221,9 +234,12 @@ def measure(jobs: list[Path]) -> dict:
     for row in ordered:
         for key in RESOURCES:
             add(totals, key, row[key])
+    measured = sum(1 for row in ordered if row["state"] not in UNMEASURED)
+    hours = (max(moments) - min(moments)).total_seconds() / 3600 if len(moments) > 1 else 0.0
     return {"schema": SCHEMA, "jobs": [job.name for job in jobs], "rows": ordered, "totals": totals,
             "per_solve": rate(totals, sum(1 for row in ordered if row["solved"])),
-            "per_assignment": rate(totals, sum(1 for row in ordered if row["state"] not in UNMEASURED)),
+            "per_assignment": rate(totals, measured), "measured": measured,
+            "occupied_hours": round(hours, 4), "throughput": measured / hours if hours > 0 else None,
             "rows_with_missing_usage": sum(1 for row in ordered if row["missing_usage"])}
 
 
@@ -238,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=SUMMARY)
     parser.add_argument("--job", type=Path, action="append", required=True, help="a job directory; repeat for its repair passes")
     parser.add_argument("--out", type=Path, help="where the report is written as JSON")
+    parser.add_argument("--allow-missing-usage", action="store_true",
+                        help="take the report although the proxy recorded no usage for some assignment")
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     for job in args.job:
         if not job.is_dir():
@@ -251,8 +269,14 @@ def main(argv: list[str] | None = None) -> int:
         args.out.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     solved = sum(1 for row in report["rows"] if row["solved"])
     measured = report["per_assignment"]["assignments"] if report["per_assignment"] else 0
+    rate_hour = f"{report['throughput']:.2f} measured assignments an hour" if report["throughput"] else "no clock to read"
     print(f"{len(report['rows'])} assignments over {len(report['jobs'])} job(s): {solved} solved of {measured} measured, "
-          f"{report['totals']['turns']} turns, {report['rows_with_missing_usage']} with usage missing")
+          f"{report['totals']['turns']} turns, {report['rows_with_missing_usage']} with usage missing; "
+          f"{report['occupied_hours']} hours occupied, {rate_hour}")
+    if report["rows_with_missing_usage"] and not args.allow_missing_usage:
+        print("ERROR: the proxy recorded no usage for some assignment, so its tokens are too low to compare; "
+              "pass --allow-missing-usage to take the report all the same", file=sys.stderr)
+        return 3
     return 0
 
 

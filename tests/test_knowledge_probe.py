@@ -67,12 +67,16 @@ def test_a_request_that_fails_is_retried_and_then_counts_as_wrong(tmp_path: Path
     assert knowledge.main(["--items", str(items), "--base-url", "http://127.0.0.1:8100/v1/", "--model", "student", "--out", str(out)]) == 0
     assert json.loads(out.read_text()) == [1, 1, 0]                                     # the first was asked again and answered
     written = json.loads((tmp_path / "student.answers.json").read_text())
-    assert written["answers"][0] == {"id": "mmlu/a/1", "subject": "a", "answer": "B", "said": "B", "correct": True}
+    assert written["answers"][0] == {"id": "mmlu/a/1", "subject": "a", "answer": "B", "said": "B", "correct": True,
+                                     "unavailable": False}
+    assert (written["items"], written["asked"], written["correct"], written["unanswered"]) == (3, 3, 2, 0)
     assert "a-key-of-the-server" not in out.read_text() and "RETRIES" not in capsys.readouterr().out
     gone = iter([urllib.error.URLError("down")] * knowledge.RETRIES)
     monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout: next(gone))
     report = knowledge.probe(ITEMS[:1], lambda item: knowledge.ask("http://127.0.0.1:8100/v1", "student", item, None, False))
-    assert report["correct"] == 0 and "could not be asked after" in capsys.readouterr().err
+    assert report["answers"][0]["unavailable"] is True and report["answers"][0]["correct"] is False
+    assert (report["asked"], report["unanswered"], report["accuracy"]) == (0, 1, None)        # not a wrong answer: no reading
+    assert "could not be asked after" in capsys.readouterr().err
 
 
 def test_items_that_are_not_items_are_refused_and_the_body_asks_for_no_reasoning(tmp_path: Path, monkeypatch) -> None:

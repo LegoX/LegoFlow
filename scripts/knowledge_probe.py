@@ -9,10 +9,11 @@ benchmark's, drawn once with a fixed seed (`items.jsonl`, one item a line: id, s
     python3 scripts/knowledge_probe.py --items items.jsonl --base-url http://127.0.0.1:8100/v1 --model student \\
         [--key-env SERVING_API_KEY] [--thinking] [--out student.json]
 
-The output (`--out`) is a JSON list with one number an item, in the items' order: 1 when the reply names the
-answer, 0 when it names another option, no option, or when the request failed after its retries. Beside it
-(`<out>.answers.json`) is every reply's letter, for looking into a difference. `scripts/paired_audit.py
---knowledge` compares two such lists item by item. The key is read from the environment and never written.
+The output (`--out`) is a JSON list with one value an item, in the items' order: 1 when the reply names the
+answer, 0 when it names another option or none, and null when the request failed after its retries, which says
+nothing about what the model knows. Beside it (`<out>.answers.json`) is every reply's letter and whether the item
+could be asked, for looking into a difference. `scripts/paired_audit.py --knowledge` compares two such files item
+by item. The key is read from the environment and never written.
 """
 
 from __future__ import annotations
@@ -72,7 +73,7 @@ def load(path: Path) -> list[dict]:
 
 
 def ask(base_url: str, model: str, item: dict, key: str | None, thinking: bool) -> str:
-    """What the model answered to one item; empty when the endpoint failed after its retries."""
+    """What the model answered to one item; None when the endpoint failed after its retries."""
     body = {"model": model, "temperature": 0.0, "max_tokens": 8, "messages": [
         {"role": "system", "content": SYSTEM}, {"role": "user", "content": question_of(item)}],
         **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}})}
@@ -88,19 +89,24 @@ def ask(base_url: str, model: str, item: dict, key: str | None, thinking: bool) 
             if attempt == RETRIES:
                 print(f"WARNING: {item['id']} could not be asked after {RETRIES} tries ({type(failure).__name__}: {failure}); "
                       "it counts as wrong", file=sys.stderr)
-                return ""
+                return None
             time.sleep(WAIT * attempt)
-    return ""
+    return None
 
 
 def probe(items: list[dict], asker) -> dict:
     """Every item's letter and whether it is the answer, in the items' order."""
-    rows = [{"id": item["id"], "subject": item.get("subject"), "answer": item["answer"], "said": letter_of(asker(item))}
-            for item in items]
+    rows = []
+    for item in items:
+        reply = asker(item)
+        rows.append({"id": item["id"], "subject": item.get("subject"), "answer": item["answer"],
+                     "said": None if reply is None else letter_of(reply), "unavailable": reply is None})
     for row in rows:
-        row["correct"] = row["said"] == row["answer"]
-    return {"schema": SCHEMA, "items": len(rows), "correct": sum(row["correct"] for row in rows),
-            "accuracy": sum(row["correct"] for row in rows) / len(rows), "answers": rows}
+        row["correct"] = not row["unavailable"] and row["said"] == row["answer"]
+    asked = [row for row in rows if not row["unavailable"]]
+    right = sum(row["correct"] for row in rows)
+    return {"schema": SCHEMA, "items": len(rows), "asked": len(asked), "correct": right, "unanswered": len(rows) - len(asked),
+            "accuracy": right / len(asked) if asked else None, "answers": rows}     # over what could be asked
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -121,11 +127,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps([int(row["correct"]) for row in report["answers"]]) + "\n", encoding="utf-8")
+        args.out.write_text(json.dumps([None if row["unavailable"] else int(row["correct"]) for row in report["answers"]]) + "\n",
+                             encoding="utf-8")
         args.out.with_name(f"{args.out.stem}.answers{args.out.suffix}").write_text(
             json.dumps({key: value for key, value in report.items() if key != "answers"} | {"answers": report["answers"]},
                        indent=1) + "\n", encoding="utf-8")
-    print(f"{report['correct']} of {report['items']} items right ({report['accuracy']:.3f})")
+    print(f"{report['correct']} of {report['items']} items right ({report['accuracy']:.3f} of the {report['asked']} asked; "
+          f"{report['unanswered']} could not be asked)")
     return 0
 
 

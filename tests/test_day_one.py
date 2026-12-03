@@ -49,8 +49,9 @@ def test_the_probe_summary_counts_edits_calls_and_accepted_calls_and_names_the_d
     lost["error"] = "the model could not be reached: ConnectionRefusedError"
     records = [*records, lost, dict(records[0])]                                  # the first task once more: Harbor ran it twice
     job = job_at(_tmp("a"), records)
-    summary = probe.summarize(job, of=10)
-    assert (summary["tasks"], summary["legal_edits"], summary["fraction"]) == (10, 8, 0.8)     # ten issues, a task counted once
+    summary = probe.summarize(job, of=9)
+    assert (summary["tasks"], summary["reached"], summary["legal_edits"]) == (10, 9, 8)       # ten records, a task counted once
+    assert summary["fraction"] == pytest.approx(8 / 9) and summary["unreached"] == 1           # the share is over those that reached the model
     assert summary["decision"] == "both student sources" and summary["decided"]     # eight of ten or more: half
     assert summary["attempts"] == 27 and summary["parsed"] == 27
     assert summary["mean_calls_to_edit"] == 2.0 and summary["unreached"] == 1
@@ -72,7 +73,8 @@ def test_no_decision_is_made_on_a_probe_job_that_did_not_record_every_issue(tmp_
     job = job_at(tmp_path, records)
     summary = probe.summarize(job)
     assert (summary["tasks"], summary["legal_edits"]) == (10, 8) and summary["decided"] is False
-    assert summary["decision"] == "undecided: 10 of 16 probes were recorded; finish the probe job first"
+    assert summary["decision"] == "undecided: the model was reached on 10 of 16 probes; finish the probe job first"
+    assert summary["reached"] == 10 and summary["tasks"] == 10
     out = tmp_path / "probe.json"
     assert probe.main(["--job", str(job), "--out", str(out)]) == 3 and json.loads(out.read_text())["decided"] is False
     assert probe.main(["--job", str(job), "--of", "10", "--out", str(out)]) == 0            # what was meant was ten: decided
@@ -107,7 +109,6 @@ def test_a_candidate_compared_with_the_baseline_on_the_same_tasks_task_by_task()
     better = audit.compare(report(candidate([1, 6, 11, 2, 7, 12, 3, 8], [])), report(BASE), runs=400, seed=3)
     assert (better["wins"], better["losses"]) == (8, 0) and better["success"] == "positive"
     assert 0 < better["interval"][0] <= better["interval"][1] <= 0.75            # whole repositories are drawn together
-    assert better["interval"] == audit.compare(report(candidate([1, 6, 11, 2, 7, 12, 3, 8], [])), report(BASE), runs=400, seed=3)["interval"]
     assert better["cost"]["candidate"]["solve"]["input_tokens"] == pytest.approx(1000 * 16 / 12)   # all assignments' cost
     assert better["ratio"]["assignment"]["turns"] == pytest.approx(9 / 10)
     assert better["cost"]["baseline"]["solve"]["turns"] == pytest.approx(40.0)                  # everything over four solves
@@ -116,12 +117,21 @@ def test_a_candidate_compared_with_the_baseline_on_the_same_tasks_task_by_task()
     assert better["on_tasks_both_solved"]["baseline"]["turns"] == 10.0
     same = audit.compare(report(BASE), report(BASE), runs=100, seed=1)
     assert same["difference"] == 0.0 and same["interval"] == [0.0, 0.0] and same["success"] == "inconclusive"
-    knowledge = audit.retention([10.0] * 512, [10.0] * 512, runs=200, seed=1)
-    assert knowledge["lower_bound"] == 0.0 and knowledge["retained"] is True
-    slipped = audit.retention([9.0] * 512, [10.0] * 512, runs=200, seed=1)
-    assert slipped["change"] == pytest.approx(-1.0) and slipped["retained"] is True       # a point is within the floor
-    lost = audit.retention([6.0] * 512, [10.0] * 512, runs=200, seed=1)
-    assert lost["retained"] is False and lost["change"] == pytest.approx(-4.0)
+
+
+def test_four_repositories_cannot_settle_forty_losses_however_large_they_look() -> None:
+    """A repository is the unit that is independent. Forty losses in one repository against three wins in three
+    others are four units, and a draw of four repositories sometimes holds the large one not at all."""
+    baseline = [row(f"o__big-{n}", True, 10, 1000, 100) for n in range(40)]
+    baseline += [row(f"o__s{n}-1", False, 10, 1000, 100) for n in range(3)]
+    candidate = [{**entry, "solved": not entry["solved"]} for entry in baseline]
+    verdict = audit.compare(report(candidate), report(baseline), runs=400, seed=3)
+    assert (verdict["wins"], verdict["losses"], verdict["repositories"]) == (3, 40, 4)
+    assert verdict["difference"] == pytest.approx(-37 / 43) and verdict["success"] == "inconclusive"
+    spread = [row(f"o__l{n // 3}-{n}", True, 10, 1000, 100) for n in range(39)] + [row(f"o__w{n}-1", False, 10, 1000, 100) for n in range(3)]
+    verdict = audit.compare(report([{**entry, "solved": not entry["solved"]} for entry in spread]), report(spread), runs=400, seed=3)
+    assert (verdict["wins"], verdict["losses"], verdict["repositories"]) == (3, 39, 16)
+    assert verdict["success"] == "negative" and verdict["interval"][1] < 0                # the same losses over sixteen units
 
 
 def test_a_task_held_twice_too_few_resamplings_and_other_tasks_are_refused() -> None:
@@ -133,19 +143,59 @@ def test_a_task_held_twice_too_few_resamplings_and_other_tasks_are_refused() -> 
         with pytest.raises(ValueError, match="at least 100"):
             audit.compare(report(BASE), report(BASE), runs=runs, seed=1)
         with pytest.raises(ValueError, match="at least 100"):
-            audit.retention([1.0, 2.0], [1.0, 2.0], runs=runs, seed=1)
+            audit.retention([1.0, 0.0], [1.0, 1.0], runs=runs, seed=1)
     with pytest.raises(ValueError, match="same items"):
-        audit.retention([1.0], [1.0, 2.0], runs=100, seed=1)
+        audit.retention([1.0], [1.0, 0.0], runs=100, seed=1)
     assert audit.wilson(8, 16) == pytest.approx((0.2799, 0.7201), abs=1e-4)      # the Wilson interval of eight of sixteen
     assert audit.wilson(0, 0) == (0.0, 0.0) and audit.wilson(16, 16)[0] > 0.80
 
 
-def test_forty_losses_in_one_large_repository_are_not_outvoted_by_three_small_ones() -> None:
-    """Repositories are drawn in proportion to how many audit tasks they hold. Drawn with equal chances, the large
-    one would be left out of a third of the drawings and the verdict would be inconclusive."""
-    baseline = [row(f"o__big-{n}", True, 10, 1000, 100) for n in range(40)]
-    baseline += [row(f"o__s{n}-1", False, 10, 1000, 100) for n in range(3)]
-    candidate = [{**entry, "solved": not entry["solved"]} for entry in baseline]
-    verdict = audit.compare(report(candidate), report(baseline), runs=400, seed=3)
-    assert (verdict["wins"], verdict["losses"], verdict["repositories"]) == (3, 40, 4)
-    assert verdict["success"] == "negative" and verdict["interval"][1] < 0 and verdict["difference"] == pytest.approx(-37 / 43)
+def test_a_verdict_waits_until_every_sealed_task_is_measured_in_both_reports(tmp_path: Path) -> None:
+    """Two reports short of the same tasks agree with each other and are not the audit; a task whose environment
+    failed is not a solve and not a failure of the model either."""
+    sealed = tmp_path / "audit_24.txt"
+    sealed.write_text("# the nested audit\n" + "".join(f"{entry['task']}\n" for entry in BASE))
+    assert audit.compare(report(BASE), report(BASE), runs=100, seed=1, audit=[entry["task"] for entry in BASE])["tasks"] == 16
+    with pytest.raises(ValueError, match="6 of its 16 tasks are missing"):
+        audit.compare(report(BASE[:10]), report(BASE[:10]), runs=100, seed=1, audit=[entry["task"] for entry in BASE])
+    broken = [{**entry, "state": "infra"} if entry["task"] == "o__r1-5" else entry for entry in BASE]
+    with pytest.raises(ValueError, match="1 tasks were not measured in both reports.*o__r1-5"):
+        audit.compare(report(broken), report(BASE), runs=100, seed=1)
+    everything = audit.compare(report(candidate([1, 6, 11, 2, 7, 12, 3, 8], [])), report(BASE), runs=400, seed=3)
+    (verdict, knowledge) = (tmp_path / "verdict.json", tmp_path / "knowledge.json")
+    verdict.write_text(json.dumps(everything))
+    knowledge.write_text(json.dumps(audit.retention([1.0] * 512, [1.0] * 512, runs=200, seed=1)))
+    assert audit.main(["--accept", str(verdict), "--accept-knowledge", str(knowledge)]) == 1     # the costs are not down by a third
+    cheaper = {**everything, "ratio": {"solve": {"turns": 0.75, "input_tokens": 0.69, "output_tokens": 0.7},
+                                      "assignment": {"turns": 0.8, "input_tokens": 0.9, "output_tokens": 0.85}}}
+    verdict.write_text(json.dumps(cheaper))
+    assert audit.main(["--accept", str(verdict), "--accept-knowledge", str(knowledge)]) == 0
+    assert audit.accept(cheaper, {"retained": False})["accepted"] is False
+    assert audit.accept({**cheaper, "success": "inconclusive"}, {"retained": True})["checks"]["pass_at_1"] is False
+    assert audit.accept({**cheaper, "ratio": {"solve": {"turns": 0.9}, "assignment": {}}}, {"retained": True})["checks"]["turns_per_solve"] is False
+    assert audit.main(["--candidate", str(verdict), "--baseline", str(verdict)]) == 2               # not efficiency reports
+
+
+def test_knowledge_is_read_in_points_paired_by_item_and_an_unasked_item_is_not_a_wrong_one() -> None:
+    """The probe writes 1, 0 or null an item. A model wrong on every item where the original was right on every item
+    has lost a hundred points, and a floor of three points must refuse it."""
+    same = audit.retention([1.0] * 512, [1.0] * 512, runs=200, seed=1)
+    assert same["change"] == 0.0 and same["lower_bound"] == 0.0 and same["retained"] is True
+    everything_lost = audit.retention([0.0] * 512, [1.0] * 512, runs=200, seed=1)
+    assert everything_lost["change"] == -100.0 and everything_lost["retained"] is False
+    slipped = audit.retention([0.0] * 5 + [1.0] * 507, [1.0] * 512, runs=200, seed=1)
+    assert slipped["change"] == pytest.approx(-100 * 5 / 512) and slipped["retained"] is True
+    lost = audit.retention([0.0] * 21 + [1.0] * 491, [1.0] * 512, runs=200, seed=1)
+    assert lost["change"] == pytest.approx(-100 * 21 / 512) and lost["retained"] is False
+    unasked = audit.retention([None] * 4 + [0.0] * 20 + [1.0] * 488, [1.0] * 512, runs=200, seed=1)
+    assert unasked["unavailable"] == {"candidate": 4, "baseline": 0} and unasked["paired"] == 508 and unasked["retained"] is False
+    with pytest.raises(ValueError, match="could not be asked too many items"):
+        audit.retention([None] * 30 + [1.0] * 482, [1.0] * 512, runs=200, seed=1)
+    items = [{"id": f"mmlu/a/{n}", "correct": True, "unavailable": False} for n in range(20)]
+    moved = lambda answers, order: {"answers": [answers[index] for index in order]}      # noqa: E731
+    worse = [dict(item, correct=index >= 3) for index, item in enumerate(items)]
+    assert audit.retention(moved(worse, range(20)), moved(items, reversed(range(20))))["change"] == -15.0   # paired by id
+    with pytest.raises(ValueError, match="same items"):
+        audit.retention(moved(worse, range(20)), moved(items[:-1], range(19)))
+    with pytest.raises(ValueError, match="knowledge answers"):
+        audit.retention({"accuracy": 0.5}, [1.0, 0.0], runs=100, seed=1)

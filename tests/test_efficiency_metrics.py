@@ -136,6 +136,9 @@ def test_main_writes_the_report_and_prints_the_headline(tmp_path: Path, capsys) 
     assert json.loads(out.read_text())["schema"] == metrics.SCHEMA
     shown = capsys.readouterr().out
     assert "1 solved of 1" in shown and "2 turns" in shown
+    saved = json.loads(out.read_text())
+    assert (saved["measured"], saved["occupied_hours"], saved["throughput"]) == (1, round(60 / 3600, 4), 60.0)   # the job's own clock
+    assert "60.00 measured assignments an hour" in shown
     assert metrics.main(["--job", str(tmp_path / "absent")]) == 2
     assert "ERROR" in capsys.readouterr().err
 
@@ -163,3 +166,15 @@ def test_anthropic_usage_overlapping_requests_a_repeated_job_and_the_order_of_jo
     trial(zeta, "o__r-2", 1.0, [line(100, 10)])                                   # a second repeat, named after the first
     both = metrics.measure([zeta, main, repair])
     assert [row["assignment"] for row in both["rows"] if row["task"] == "o__r-2"] == ["1:pair:o__r-2", "2:zeta:o__r-2"]
+
+
+def test_a_report_with_usage_missing_is_refused_until_it_is_asked_for(tmp_path: Path, capsys) -> None:
+    """Tokens the proxy never recorded make a model look cheaper; the report is written, and the command says so."""
+    job = job_at(tmp_path, "fam")
+    silent = json.loads(line(100, 10))
+    del silent["usage"]
+    trial(job, "o__r-1", 1.0, [json.dumps(silent) + "\n"])
+    out = tmp_path / "metrics.json"
+    assert metrics.main(["--job", str(job), "--out", str(out)]) == 3
+    assert "no usage for some assignment" in capsys.readouterr().err and json.loads(out.read_text())["rows_with_missing_usage"] == 1
+    assert metrics.main(["--job", str(job), "--out", str(out), "--allow-missing-usage"]) == 0

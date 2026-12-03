@@ -7,14 +7,28 @@ gives:
 
 - who solved what: the tasks only the candidate solved (wins), only the baseline solved (losses), both, neither;
 - pass@1 for each, their difference, and an interval from resampling whole repositories with a fixed seed: tasks of
-  one repository are not independent drawings, so a repository is drawn as a unit, with replacement, each with a
-  probability in proportion to how many audit tasks it holds; fewer than 100 resamplings make no interval;
+  one repository are not independent drawings, so as many repositories as the audit holds are drawn, each with the
+  same chance and with replacement, and the difference is recomputed over the tasks drawn; fewer than 100
+  resamplings make no interval; a task either report did not measure withholds the verdict, and so does a report
+  that does not cover exactly the sealed audit when that is given (`--audit`);
 - the cost per assignment and per solve for each, turns, input and output, and their ratios;
 - a verdict fixed before any score: `positive` when the whole interval is above zero, `negative` when it is all
   below, and `inconclusive` otherwise. A point estimate alone never promotes anything.
 
-General knowledge is checked the same way (`retention`): the paired change on fixed items, and whether the lower
-bound of its interval stays above -3 points.
+General knowledge is checked the same way (`retention`): the paired change on fixed items in points, and whether
+the lower bound of its interval stays above -3 points. An answer is 1 (right), 0 (wrong) or null (the model could
+not be asked); items are paired by their id when the probe's records are given, else by position; more than a
+twentieth of the items unanswered refuses the reading.
+
+`--accept` reads a child's verdict and its knowledge verdict and says whether the child meets what was fixed
+before any score: a positive verdict on pass@1, turns, input and output per solve each down by their share, no
+cost per assignment up, and general knowledge retained.
+
+Usage:
+  python3 scripts/paired_audit.py --candidate <metrics.json> --baseline <metrics.json> [--audit <audit_24.txt>] \
+      [--runs 2000] [--seed 7] [--out verdict.json]
+  python3 scripts/paired_audit.py --knowledge <answers.json> --knowledge-baseline <answers.json>   # per-item answers
+  python3 scripts/paired_audit.py --accept <verdict.json> --accept-knowledge <knowledge.json> [--out accepted.json]
 
 Usage:
   python3 scripts/paired_audit.py --candidate <metrics.json> --baseline <metrics.json> [--runs 2000] [--seed 7] [--out verdict.json]
@@ -35,6 +49,9 @@ SUMMARY = "Two checkpoints on the same sealed tasks, assignment by assignment, w
 COSTS = ("turns", "input_tokens", "output_tokens")
 RETENTION_FLOOR = -3.0        # points: the paired lower bound of the knowledge change must stay above this
 MIN_RUNS = 100                # fewer resamplings than these cannot place the 2.5% and 97.5% points of an interval
+UNMEASURED = ("infra", "build")   # as efficiency_metrics names a trial where the model was never at work
+TARGETS = {"turns": 0.20, "input_tokens": 0.30, "output_tokens": 0.25}   # less of each per solve; none more per assignment
+UNANSWERED = 0.05              # more than this share of items unanswered: no reading of a change in knowledge
 
 _DRAW = importlib.util.spec_from_file_location("seal_draw", Path(__file__).resolve().parent.parent / "blocks" / "evaluator" / "scripts" / "seal_draw.py")
 assert _DRAW is not None and _DRAW.loader is not None
@@ -81,6 +98,11 @@ def cost_of(rows: list[dict]) -> dict:
             "solve": {key: (mean(rows, key) * len(rows) / len(solved) if rows and solved else None) for key in COSTS}}
 
 
+def read_names(path: Path) -> list[str]:
+    """The names in a text file; `#` starts a comment."""
+    return sorted({line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines()} - {""})
+
+
 def over(candidate: float | None, baseline: float | None) -> float | None:
     """Candidate over baseline; None where the baseline has no value (nothing solved) or is zero."""
     return candidate / baseline if candidate is not None and baseline else None
@@ -91,13 +113,23 @@ def ratio(candidate: dict, baseline: dict) -> dict:
     return {key: over(candidate.get(key), baseline.get(key)) for key in candidate}
 
 
-def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7) -> dict:
+def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, audit: list[str] | None = None) -> dict:
     """The paired comparison of two efficiency reports over the same tasks. The interval resamples whole
-    repositories, each drawn with a probability in proportion to how many tasks it holds: drawn with equal chances,
-    a repository of forty losses would be outvoted by three of one win."""
+    repositories: as many as the audit holds, each with the same chance and with replacement, and the difference
+    is recomputed over the tasks drawn. A repository of forty losses is then one draw among the repositories, as
+    it is one independent unit in the audit."""
     left, right = by_task(candidate), by_task(baseline)
     if set(left) != set(right):
         raise ValueError("the two reports must be over the same tasks")
+    if audit is not None and set(left) != set(audit):
+        raise ValueError(f"the reports must cover exactly the sealed audit: {len(set(audit) - set(left))} of its "
+                         f"{len(set(audit))} tasks are missing and {len(set(left) - set(audit))} are not of it")
+    unmeasured = sorted(task for task in left if left[task].get("state") in UNMEASURED or right[task].get("state") in UNMEASURED)
+    if unmeasured:
+        raise ValueError(f"{len(unmeasured)} tasks were not measured in both reports (the environment failed, or the "
+                         f"agent never worked): the verdict waits until they are, as {unmeasured[:3]}")
+    if not left:
+        raise ValueError("the reports hold no assignment: these are not efficiency reports")
     if runs < MIN_RUNS:
         raise ValueError(f"runs is a number of resamplings, at least {MIN_RUNS}")
     tasks = sorted(left)
@@ -111,14 +143,11 @@ def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7) ->
               "baseline": sum(1 for task in tasks if right[task].get("solved"))}
     difference = (solved["candidate"] - solved["baseline"]) / len(tasks) if tasks else 0.0
     groups = sorted(repositories)
-    sizes = [len(repositories[repo]) for repo in groups]
     chooser = random.Random(seed)
     drawn = []
     for _ in range(runs if tasks else 0):
-        picked: list[str] = []
-        while len(picked) < len(tasks):             # whole repositories, until as many tasks as the audit holds
-            picked += repositories[chooser.choices(groups, sizes)[0]]
-        drawn.append(sum(net_of[task] for task in picked) / len(picked))
+        picked = [task for _ in groups for task in repositories[chooser.choice(groups)]]   # whole repositories, with replacement
+        drawn.append(sum(net_of[task] for task in picked) / len(picked))                    # over the tasks drawn
     drawn.sort()
     interval = [drawn[int(0.025 * (runs - 1))], drawn[int(0.975 * (runs - 1))]] if drawn else [0.0, 0.0]
     verdict = "positive" if interval[0] > 0 else "negative" if interval[1] < 0 else "inconclusive"
@@ -139,27 +168,67 @@ def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7) ->
             "ratio": {name: ratio(costs["candidate"][name], costs["baseline"][name]) for name in ("assignment", "solve")}}
 
 
-def retention(candidate: list[float], baseline: list[float], runs: int = 2000, seed: int = 7) -> dict:
-    """The paired change in general knowledge, and whether its lower bound stays above the floor."""
-    if len(candidate) != len(baseline) or not candidate:
-        raise ValueError("the two accuracy lists hold the same items, at least one")
+def answers_of(value: object) -> tuple[dict | list, bool]:
+    """Per-item answers as 1 (right), 0 (wrong) or None (the model could not be asked): a list by position, or the
+    record the knowledge probe writes beside its list, by item id."""
+    if isinstance(value, dict) and isinstance(value.get("answers"), list):
+        return {str(row["id"]): (None if row.get("unavailable") else float(bool(row.get("correct"))))
+                for row in value["answers"] if isinstance(row, dict)}, True
+    if isinstance(value, list):
+        return [None if item is None else float(item) for item in value], False
+    raise ValueError("knowledge answers are a list with one number an item, or the probe's record of them")
+
+
+def retention(candidate: object, baseline: object, runs: int = 2000, seed: int = 7) -> dict:
+    """The paired change in general knowledge, in points, and whether its lower bound stays above the floor. An item
+    is worth a point when it turns from wrong to right and loses one the other way; items are paired by their id
+    when the records say it, else by position; an item either model could not be asked is left out, and too many of
+    them refuse the reading."""
+    (one, by_id), (two, other_by_id) = answers_of(candidate), answers_of(baseline)
+    if by_id != other_by_id or len(one) != len(two) or not one or (by_id and set(one) != set(two)):
+        raise ValueError("the two answers hold the same items, at least one")
+    pairs = [(one[key], two[key]) for key in sorted(one)] if by_id else list(zip(one, two, strict=True))
+    unavailable = {"candidate": sum(1 for first, _ in pairs if first is None),
+                   "baseline": sum(1 for _, second in pairs if second is None)}
+    changes = [100.0 * (first - second) for first, second in pairs if first is not None and second is not None]
+    if not changes or max(unavailable.values()) > UNANSWERED * len(pairs):
+        raise ValueError(f"the models could not be asked too many items ({unavailable} of {len(pairs)}): "
+                         f"the change in knowledge cannot be read")
     if runs < MIN_RUNS:
         raise ValueError(f"runs is a number of resamplings, at least {MIN_RUNS}")
     chooser = random.Random(seed)
-    changes = [a - b for a, b in zip(candidate, baseline, strict=True)]
     change = sum(changes) / len(changes)
     drawn = sorted(sum(chooser.choice(changes) for _ in changes) / len(changes) for _ in range(runs))
     lower, upper = drawn[int(0.025 * (runs - 1))], drawn[int(0.975 * (runs - 1))]
-    return {"schema": SCHEMA, "items": len(candidate), "change": change, "interval": [lower, upper], "lower_bound": lower,
-            "floor": RETENTION_FLOOR, "retained": lower > RETENTION_FLOOR}
+    return {"schema": SCHEMA, "items": len(pairs), "paired": len(changes), "unavailable": unavailable, "change": change,
+            "interval": [lower, upper], "lower_bound": lower, "floor": RETENTION_FLOOR, "retained": lower > RETENTION_FLOOR}
+
+
+def accept(verdict: dict, knowledge: dict) -> dict:
+    """Whether a child meets what was fixed before any score: a positive verdict on pass@1; turns, input and output
+    per solve each down by its share; no cost per assignment up; and general knowledge retained."""
+    ratio = verdict.get("ratio") or {}
+    checks = {"pass_at_1": verdict.get("success") == "positive"}
+    for key, share in TARGETS.items():
+        per_solve, per_assignment = (ratio.get("solve") or {}).get(key), (ratio.get("assignment") or {}).get(key)
+        checks[f"{key}_per_solve"] = per_solve is not None and per_solve <= 1 - share
+        checks[f"{key}_per_assignment"] = per_assignment is not None and per_assignment < 1
+    checks["knowledge"] = knowledge.get("retained") is True
+    return {"schema": SCHEMA, "accepted": all(checks.values()), "checks": checks, "targets": TARGETS,
+            "floor": RETENTION_FLOOR}
+
+
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=SUMMARY)
     parser.add_argument("--candidate", type=Path, help="the candidate's efficiency report")
     parser.add_argument("--baseline", type=Path, help="the baseline's efficiency report, over the same tasks")
-    parser.add_argument("--knowledge", type=Path, help="the candidate's per-item knowledge accuracies (a JSON list)")
+    parser.add_argument("--knowledge", type=Path, help="the candidate's per-item knowledge answers (a JSON list, or the probe's record)")
     parser.add_argument("--knowledge-baseline", type=Path)
+    parser.add_argument("--audit", type=Path, help="the sealed audit's task list: the reports must cover exactly it")
+    parser.add_argument("--accept", type=Path, help="a child's verdict, to read against what was fixed before any score")
+    parser.add_argument("--accept-knowledge", type=Path, help="that child's knowledge verdict")
     parser.add_argument("--runs", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--out", type=Path)
@@ -168,17 +237,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.knowledge:
             verdict = retention(json.loads(args.knowledge.read_text(encoding="utf-8")),
                                 json.loads(args.knowledge_baseline.read_text(encoding="utf-8")), args.runs, args.seed)
+        elif args.accept:
+            verdict = accept(json.loads(args.accept.read_text(encoding="utf-8")),
+                             json.loads(args.accept_knowledge.read_text(encoding="utf-8")))
         elif args.candidate and args.baseline:
             verdict = compare(json.loads(args.candidate.read_text(encoding="utf-8")),
-                              json.loads(args.baseline.read_text(encoding="utf-8")), args.runs, args.seed)
+                              json.loads(args.baseline.read_text(encoding="utf-8")), args.runs, args.seed,
+                              read_names(args.audit) if args.audit else None)
         else:
-            print("ERROR: give --candidate and --baseline, or --knowledge and --knowledge-baseline", file=sys.stderr)
+            print("ERROR: give --candidate and --baseline, or --knowledge and --knowledge-baseline, or --accept and "
+                  "--accept-knowledge", file=sys.stderr)
             return 2
     except (OSError, ValueError, KeyError, TypeError) as failure:
         print(f"ERROR: {failure}", file=sys.stderr)
         return 2
     if args.out:
         args.out.write_text(json.dumps(verdict, indent=1) + "\n", encoding="utf-8")
+    if "accepted" in verdict:
+        print(f"{'accepted' if verdict['accepted'] else 'NOT accepted'}: " + ", ".join(
+            f"{name} {'met' if met else 'not met'}" for name, met in verdict["checks"].items()))
+        return 0 if verdict["accepted"] else 1
     if "pass_at_1" in verdict:
         print(f"{verdict['tasks']} tasks over {verdict['repositories']} repositories: {verdict['wins']} won, {verdict['losses']} lost; "
               f"pass@1 {verdict['pass_at_1']['candidate']:.3f} against {verdict['pass_at_1']['baseline']:.3f}; "
