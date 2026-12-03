@@ -53,8 +53,8 @@ def test_two_allocations_with_the_same_inputs_are_the_same_and_never_touch_the_a
     assert allocate.main(base(tmp_path, "--out", str(first))) == 0
     assert allocate.main(base(tmp_path, "--out", str(second), "--ledger", str(tmp_path / "other.jsonl"))) == 0
     a, b = (json.loads(path.read_text()) for path in (first, second))
-    assert [(row["assignment"], row["task"], row["kind"]) for row in rows_of(ledger)] == [
-        (row["assignment"], row["task"], row["kind"]) for row in a["collectors"]["teacher"] + a["collectors"]["student-S1"]]
+    assert [(row["assignment"], row["task"], row["kind"]) for row in rows_of(ledger)] == [          # by collector name
+        (row["assignment"], row["task"], row["kind"]) for name in sorted(a["collectors"]) for row in a["collectors"][name]]
     assert {row["assignment"]: row["task"] for row in a["collectors"]["teacher"]} == {row["assignment"]: row["task"] for row in b["collectors"]["teacher"]}
     tasks = {row["task"] for row in rows_of(ledger)}
     assert "o__alpha-1-alt" not in tasks and not any(task.startswith("o__alpha-") for task in tasks)
@@ -65,9 +65,10 @@ def test_two_allocations_with_the_same_inputs_are_the_same_and_never_touch_the_a
         for row in rows:
             blocks.setdefault(row["block"], []).append(row)
         assert sum(len(block) for block in blocks.values()) == 8
+        assert sum(1 for row in rows if row["kind"] == "handoff") == 4    # four pairs: four fresh starts, four handoffs
         for block in blocks.values():                        # a block is two tasks of one repository: a start and a handoff
-            assert len(block) <= 2 and len({allocate.repository_of(row["task"]) for row in block}) == 1
-            assert len(block) == 1 or {row["kind"] for row in block} == {"fresh", "handoff"}
+            assert len(block) == 2 and len({allocate.repository_of(row["task"]) for row in block}) == 1
+            assert {row["kind"] for row in block} == {"fresh", "handoff"}
         assert len({row["assignment"] for row in rows}) == 8 and all(len(row["assignment"]) == 12 for row in rows)
     swapped = tmp_path / "swapped.json"
     assert allocate.main([*base(tmp_path, "--out", str(swapped), "--ledger", str(tmp_path / "swapped.jsonl"),
@@ -84,7 +85,9 @@ def test_a_later_allocation_buys_new_tasks_and_a_failed_one_is_bought_again_only
                           "--cost", "prompt_tokens=1200", "--cost", "seconds=90"]) == 0
     assert allocate.main(["record", "--ledger", str(ledger), "--assignment", first[1]["assignment"], "--state", "done"]) == 0
     failed_task = first[0]["task"]
-    grown = candidates_at(tmp_path, {"alpha": 8, "beta": 6, "gamma": 6, "delta": 6, "new-a": 2, "new-b": 2, "new-c": 2}, "grown.txt")
+    assert not {row["task"] for row in first if row["collector"] == "teacher"} & {row["task"] for row in first if row["collector"] == "student-S1"}
+    grown = candidates_at(tmp_path, {"alpha": 8, "beta": 6, "gamma": 6, "delta": 6,
+                                     **{f"new-{letter}": 2 for letter in "abcdefg"}}, "grown.txt")   # seven repositories more
     assert allocate.main(base(tmp_path, "--candidates", str(grown), "--out", str(out))) == 0   # the pool grew: new repositories
     later = [row for row in rows_of(ledger) if row["round"] == 2]
     bought = {(row["collector"], row["task"]) for row in first}
@@ -129,3 +132,22 @@ def test_a_retry_keeps_the_condition_a_cut_ledger_is_refused_and_ceilings_hold(t
         handle.write(json.dumps(rows_of(ledger)[0])[:40])                            # a line cut by a crash
     assert allocate.main([*base(tmp_path, "--out", str(out)), "--collectors", "teacher"]) == 2
     assert "no purchase" in capsys.readouterr().err and len(ledger.read_text().splitlines()) == 10   # the 9 and the cut one
+
+
+def test_a_draw_takes_whole_pairs_so_that_every_collector_gets_handoffs_and_one_task_left_over_is_a_fresh_start() -> None:
+    """A pool of one task a repository gives no handoff at all; pairs do. A repository with an odd number of tasks
+    leaves one alone, and a draw that is odd itself takes it as a fresh start."""
+    pairs, singles = allocate.units({"o__a-1": "o__a", "o__a-2": "o__a", "o__a-3": "o__a", "o__b-1": "o__b", "o__b-2": "o__b"})
+    assert pairs == {"o__a#0": ("o__a-1", "o__a-2"), "o__b#0": ("o__b-1", "o__b-2")} and singles == {"o__a-3": "o__a"}
+    drawn = allocate.draw({"o__a-1": "o__a", "o__a-2": "o__a", "o__a-3": "o__a", "o__b-1": "o__b", "o__b-2": "o__b"}, 3, set(), 0.25, 7, 1)
+    assert len(drawn) == 3 and not any(explore for _, explore in drawn)            # the first round explores nothing
+    kinds = allocate.pair_kinds(drawn, 7)
+    blocks: dict[int, list[dict]] = {}
+    for row in kinds:
+        blocks.setdefault(row["block"], []).append(row)
+    assert all(len(block) == 2 and {row["kind"] for row in block} == {"fresh", "handoff"} for block in blocks.values() if len(block) == 2)
+    assert sum(1 for row in kinds if row["kind"] == "handoff") == 1 and any(row["kind"] == "fresh" and row["exploration"] is False for row in kinds)
+    later = allocate.draw({"o__a-1": "o__a", "o__a-2": "o__a", "o__c-1": "o__c", "o__c-2": "o__c", "o__c-3": "o__c"}, 4, {"o__a"}, 0.5, 7, 2)
+    assert sum(1 for _, explore in later if explore) == 2 and {task for task, explore in later if explore} <= {"o__c-1", "o__c-2", "o__c-3"}
+    thin = allocate.draw({"o__a-1": "o__a", "o__a-2": "o__a"}, 1, set(), 0.25, 7, 1)
+    assert len(thin) == 1

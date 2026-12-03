@@ -4,9 +4,10 @@
 A round of rollouts spends model calls on tasks, and what was spent has to be accounted whether a rollout solved,
 failed or never ran. This draws, for each collector, tasks from the qualified training candidates that the sealed
 audit lets it use (`--seal`: an audit task, a reserve or a withdrawn task under any name, and every task of their
-repositories, is refused, by the seal's own rule). Inside one collector's draw, tasks of a repository are paired
-into matched blocks and one of each pair is a fresh start, the other a handoff from a student's state. In a later
-round a quarter of the draw comes from repositories nobody has worked on yet.
+repositories, is refused, by the seal's own rule). The draw takes whole units: a pair of two tasks of one
+repository, which is then one fresh start and one handoff from the student's state of that same task, or the single
+task of a repository that has but one. In a later round a quarter of the draw comes from repositories nobody has
+worked on yet.
 
 Usage, from blocks/tracer:
   python3 scripts/allocate_rollouts.py allocate --candidates training_ids.txt --seal <seal dir> --collectors teacher,student-S1 \
@@ -16,9 +17,10 @@ Usage, from blocks/tracer:
 
 An assignment's id is the first twelve characters of a hash of the allocation's inputs and its round, so the same
 inputs give the same ids. Every assignment is one line of the ledger, `pending` until `record` says `done` or
-`failed`, and it keeps its cost. A task is bought once for a collector: a later allocation draws only tasks the
-ledger does not hold for it; a failed one is bought again only by a round started with `--retry-failed`, which buys
-the failed tasks and nothing else, each once. Nothing is written when the pool cannot fill a collector's draw.
+`failed`, and it keeps its cost and whether the task was solved. A task is bought once in the ledger, whoever was
+to work on it: what a student learned from its own collector was never also one of the teacher's repairs. A failed
+one is bought again only by a round started with `--retry-failed`, which buys the failed tasks, for the collector
+that failed them, and nothing else, each once. Nothing is written when the pool cannot fill a collector's draw.
 """
 
 from __future__ import annotations
@@ -84,15 +86,57 @@ def assignment_id(allocation: str, collector: str, task: str, kind: str, round_:
     return hashlib.sha256(f"{allocation}|{round_}|{collector}|{task}|{kind}".encode()).hexdigest()[:12]
 
 
+def units(population: dict[str, str]) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """The population as what a draw takes whole: pairs of two neighbouring tasks of one repository, which the
+    pairing turns into one fresh start and one handoff, and the one task left over in a repository that has an odd
+    number, alone."""
+    grouped: dict[str, list[str]] = {}
+    for task, repo in population.items():
+        grouped.setdefault(repo, []).append(task)
+    pairs: dict[str, tuple[str, str]] = {}
+    singles: dict[str, str] = {}
+    for repo, tasks in grouped.items():
+        ordered = sorted(tasks)
+        pairs.update({f"{repo}#{start // 2}": (ordered[start], ordered[start + 1]) for start in range(0, len(ordered) - 1, 2)})
+        if len(ordered) % 2:
+            singles[ordered[-1]] = repo
+    return pairs, singles
+
+
 def draw(population: dict[str, str], count: int, seen: set[str], exploration: float, seed: int,
          round_: int) -> list[tuple[str, bool]]:
-    """`count` tasks from the population, stratified by repository; a share `exploration` of them, in a later
-    round, from repositories no earlier assignment touched."""
-    unseen = {task: repo for task, repo in population.items() if repo not in seen}
-    exploring = min(round(count * exploration), len(unseen)) if seen else 0
-    picked = stratified_sample(unseen, exploring, seed + 100 * round_)[0] if exploring else []
-    rest = {task: repo for task, repo in population.items() if task not in picked}
-    return [(task, True) for task in picked] + [(task, False) for task in stratified_sample(rest, count - exploring, seed)[0]]
+    """`count` tasks from the population, in whole units and stratified by repository; a share `exploration` of them,
+    in a later round, from repositories no earlier assignment touched. Each task says whether it is one of those."""
+    pairs, singles = units(population)
+    of_pair = {unit: population[pair[0]] for unit, pair in pairs.items()}
+    picked: list[tuple[str, bool]] = []
+    used: set[str] = set()
+
+    def take(candidates: dict, number: int, offset: int) -> list[str]:
+        return stratified_sample(candidates, number, seed + offset)[0] if candidates and number > 0 else []
+
+    def collect(pair_pool: dict, single_pool: dict, wanted: int, exploring: bool, offset: int) -> None:
+        """`wanted` tasks as whole units: pairs, and a single task for the odd one."""
+        taken = take({unit: repo for unit, repo in pair_pool.items() if unit not in used}, wanted // 2, offset)
+        used.update(taken)
+        picked.extend((task, exploring) for unit in taken for task in pairs[unit])
+        alone = take({task: repo for task, repo in single_pool.items() if task not in used}, wanted % 2, offset)
+        used.update(alone)
+        picked.extend((task, exploring) for task in alone)
+
+    exploring = min(round(count * exploration), count) if seen else 0
+    unseen = lambda pool: {key: value for key, value in pool.items() if value not in seen}   # noqa: E731
+    collect(unseen(of_pair), unseen(singles), exploring, True, 100 * round_)   # from repositories not yet worked on
+    collect(of_pair, singles, count - len(picked), False, 0)                    # the rest from anywhere
+    while len(picked) < count:                         # too few pairs of a kind: single tasks top the draw up
+        spare = {**{task: repo for task, repo in singles.items() if task not in used},
+                 **{pair[0]: of_pair[unit] for unit, pair in pairs.items() if unit not in used}}
+        alone = take(spare, count - len(picked), seed)
+        if not alone:
+            break
+        used.update(alone)
+        picked.extend((task, False) for task in alone)
+    return picked
 
 
 def pair_kinds(tasks: list[tuple[str, bool]], seed: int) -> list[dict]:
@@ -123,26 +167,27 @@ def allocate(args: argparse.Namespace) -> dict:
     refused = seal_tools.check_training(seal, candidates)
     eligible = [task for task in candidates if task not in {name for name, _ in refused}]
     ledger = read_ledger(args.ledger)
-    held = {(row["collector"], row["task"]) for row in ledger}
-    failed = ({(row["collector"], row["task"]) for row in ledger if row["state"] == "failed"}
-              - {(row["collector"], row["task"]) for row in ledger if row["state"] != "failed"})
+    held = {str(row["task"]) for row in ledger}       # a task is bought once, whoever was to work on it
+    failed = ({str(row["task"]) for row in ledger if row["state"] == "failed"}
+              - {str(row["task"]) for row in ledger if row["state"] != "failed"})
     round_ = 1 + max((int(row.get("round") or 0) for row in ledger), default=0)
     seen = {repository_of(str(row["task"])) for row in ledger}
     plan, lines = {}, []
-    for collector in args.collectors:
+    for collector in sorted(args.collectors):        # by name: a task is bought once, so who draws first must not depend on the order given
         seed = collector_seed(args.seed, collector)
         if args.retry_failed:                   # this round buys the tasks whose assignment failed, and nothing else
-            last = {(row["collector"], row["task"]): row for row in ledger if (row["collector"], row["task"]) in failed}
-            rows = [dict(task=task, exploration=False, block=0, kind=str(last[(collector, task)].get("kind") or "fresh"))
-                    for task in sorted(task for name, task in failed if name == collector)]   # the same condition it failed under
+            last = {str(row["task"]): row for row in ledger if str(row["task"]) in failed and row.get("collector") == collector}
+            rows = [dict(task=task, exploration=False, block=0, kind=str(last[task].get("kind") or "fresh"))
+                    for task in sorted(last)]                                     # the same condition it failed under
         else:
-            population = {task: repository_of(task) for task in eligible if (collector, task) not in held}
+            population = {task: repository_of(task) for task in eligible if task not in held}
             if len(population) < args.tasks:
                 raise ValueError(f"{collector} can be given {len(population)} of {args.tasks} tasks; nothing is allocated")
             rows = pair_kinds(draw(population, args.tasks, seen, args.exploration, seed, round_), seed)
         for row in rows:
             row |= {"assignment": assignment_id(args.name, collector, row["task"], row["kind"], round_), "collector": collector,
                     "round": round_, "state": "pending", "cost": {}, "recorded_at": None}
+        held.update(row["task"] for row in rows)           # what this collector bought, the next one does not
         plan[collector] = rows
         lines += rows
     total = len(ledger) + len(lines)
