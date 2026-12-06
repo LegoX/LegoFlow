@@ -112,7 +112,7 @@ def edit(base_url: str, model: str, key: str | None, workdir: Path, thinking: bo
     if function.get("name") != EDIT_TOOL["function"]["name"] or workdir.resolve() not in path.parents or path != target:
         return outcome(False, f"the call names {function.get('name')!r} and the path {path}, outside the one asked for")
     path.write_text(content, encoding="utf-8")
-    return outcome(EDIT_TEXT in content and path.read_text(encoding="utf-8") == content,
+    return outcome(EDIT_TEXT.rstrip("\n") in content and path.read_text(encoding="utf-8") == content,
                    f"written {content!r} to {path.name}")
 
 

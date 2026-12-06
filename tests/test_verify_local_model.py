@@ -205,3 +205,21 @@ def test_edit_check_allocates_enough_tokens_for_deep_paths(tmp_path: Path) -> No
     logprob_requests = [request for request in HISTORY if request.get("logprobs")]
     assert len(tool_requests) == 1 and tool_requests[0]["max_tokens"] >= 256
     assert logprob_requests and all(request["max_tokens"] == 1 for request in logprob_requests)
+
+
+def test_edit_check_accepts_xml_stripped_trailing_newline_and_rejects_empty(tmp_path: Path) -> None:
+    server, url = serve()
+    try:
+        target = (tmp_path / "edit_target.py").resolve()
+        STATE.clear()
+        STATE["adapter_differs"] = True
+        STATE["tool_calls"] = [{"id": "call_1", "type": "function", "function": {
+            "name": "write_file", "arguments": json.dumps({"path": str(target), "content": "x = 3"})}}]
+        stripped = verify.check(url, profile(), key="not-a-key", workdir=tmp_path)
+        assert stripped["checks"]["edit"]["ok"]
+        STATE["tool_calls"] = [{"id": "call_2", "type": "function", "function": {
+            "name": "write_file", "arguments": json.dumps({"path": str(target), "content": ""})}}]
+        empty = verify.check(url, profile(), key="not-a-key", workdir=tmp_path)
+        assert not empty["checks"]["edit"]["ok"]
+    finally:
+        server.shutdown()
