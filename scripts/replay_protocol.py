@@ -24,6 +24,7 @@ import base64
 import difflib
 import hashlib
 import importlib.util
+import re
 import shlex
 import sys
 import tempfile
@@ -101,7 +102,8 @@ async def stash(environment, root: str, kept: list[str]) -> str:
     return archive
 
 
-async def isolated_score(environment, root: str, score, patch: str, present: list[str] | None = None) -> tuple[float | None, str | None]:
+async def isolated_score(environment, root: str, score, patch: str, present: list[str] | None = None,
+                         base: str = "HEAD") -> tuple[float | None, str | None]:
     """Score the tree as it stands, then put the actor's tree back: the tests may change tracked files and leave
     files of their own, and none of it may reach the next action. What was there before and git keeps no record of
     is copied aside first and put back as it was afterwards: the files the image left untracked (`present`), and
@@ -126,7 +128,7 @@ async def isolated_score(environment, root: str, score, patch: str, present: lis
     reward, note = await score(environment)
     for name in sorted(await listing("--ignored", "--exclude-standard") - ignored):   # what the tests made that git ignores
         await environment.exec(command=f"rm -f {shlex.quote(str(Path(root) / name))}", user="root")
-    await git(environment, root, "checkout", "-q", "--", ".")
+    await git(environment, root, "reset", "-q", "--hard", base)
     await git(environment, root, "clean", "-fdq")
     await environment.exec(command=f"find {shlex.quote(root)} -mindepth 1 -type d -empty -not -path '*/.git/*' -delete",
                            user="root")                           # and the directories the tests left behind
@@ -165,11 +167,12 @@ def relative(root: str, path: str) -> str:
         return str(path)
 
 
-async def as_write(environment, root: str, event: dict) -> dict:
+async def as_write(environment, root: str, event: dict, workdir: str | None = None) -> dict:
     """An edit as the write it amounts to. The file is read, `old` is replaced by `new` in it, and the whole result
-    is written back, so that an edit needs nothing of the image but its file; the record keeps the write, which a
-    replay can follow with a shell and nothing else."""
-    shown = await environment.exec(command=f"base64 < {shlex.quote(str(Path(root) / event['path']))}", user="root")
+    is returned so the replay executes `command_of(write)` once cleanly; only the changed lines are shown when an edit
+    sits inside the working directory."""
+    given_path = str(event["path"])
+    shown = await environment.exec(command=f"base64 < {shlex.quote(str(Path(root) / given_path))}", user="root")
     if shown.return_code != 0:
         raise ValueError(f"the edit's file {event['path']!r} cannot be read")
     try:
@@ -179,11 +182,54 @@ async def as_write(environment, root: str, event: dict) -> dict:
     edited = tools.progress.edit_text(text, str(event.get("old") or ""), str(event.get("new") or ""), bool(event.get("replace_all")))
     if edited is None:
         raise ValueError(f"the text the edit replaces is not in {event['path']!r}")
-    write = {"kind": "write", "path": relative(root, str(event["path"])), "content": edited}
+    write = {"kind": "write", "path": relative(root, given_path), "content": edited}
     if "old" in event:                                 # an edit stays an edit in the lesson: the lines that changed
-        write["shown"] = edit_command(write["path"], text, edited)
-    await put(environment, str(Path(root) / event["path"]), edited)
+        patch_path = write["path"]
+        if patch_path.startswith("/"):
+            cwd_base = shlex.quote(workdir or root)
+            quoted = shlex.quote(given_path)
+            probe_paths = await environment.exec(
+                command=f'cd {cwd_base} && {{ printf "%s\\n" "$(pwd -P)"; cd -- "$(dirname -- {quoted})" 2>/dev/null && printf "%s/%s\\n" "$(pwd -P)" "$(basename -- {quoted})"; }}',
+                user="root",
+            )
+            resolved = [line.strip() for line in (probe_paths.stdout or "").splitlines() if line.strip()]
+            if len(resolved) >= 2 and Path(resolved[1]).is_relative_to(resolved[0]):
+                patch_path = str(Path(resolved[1]).relative_to(resolved[0]))
+        if not patch_path.startswith("/"):
+            write["shown"] = edit_command(patch_path, text, edited)
     return write
+
+
+def patch_section_hashes(patch: str, files: list[str]) -> dict[str, str]:
+    """Map each changed source path to the SHA256 digest of its diff chunk."""
+    chunks = [chunk for chunk in re.split(r"(?=^diff --git )", patch, flags=re.MULTILINE) if chunk.startswith("diff --git ")]
+    by_file: dict[str, str] = {}
+    remaining = set(files)
+    for chunk in chunks:
+        headers = chunk.splitlines()[:8]
+        matched = None
+        for line in headers:
+            if line.startswith("+++ ") and not line.startswith("+++ /dev/null"):
+                candidate = line[4:].strip().strip('"').removeprefix("b/")
+                if candidate in remaining:
+                    matched = candidate
+                    break
+            elif line.startswith("rename to "):
+                candidate = line[len("rename to "):].strip().strip('"')
+                if candidate in remaining:
+                    matched = candidate
+                    break
+        if matched is None:
+            for candidate in remaining:
+                if f" b/{candidate}" in headers[0] or f' b/"{candidate}"' in headers[0] or f"--- a/{candidate}" in headers:
+                    matched = candidate
+                    break
+        if matched is not None:
+            by_file[matched] = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+            remaining.discard(matched)
+    for candidate in remaining:
+        by_file[candidate] = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+    return by_file
 
 
 def edit_command(path: str, before: str, after: str) -> str:
@@ -211,9 +257,10 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
     certificate["base"] = (await git(environment, root, "rev-parse", "HEAD"))[1].strip() or "HEAD"   # where the replay started
     certificate["present"], certificate["workdir"] = present, workdir or root
     previous: str | None = None
+    prev_hashes: dict[str, str] = {}
     for index, event in enumerate(events, start=1):
         try:
-            event = await as_write(environment, root, event) if event.get("kind") == "edit" else event
+            event = await as_write(environment, root, event, workdir=workdir) if event.get("kind") == "edit" else event
             if event.get("kind") == "write":
                 event = {**event, "path": relative(root, str(event["path"]))}
             command = command_of(event)
@@ -224,16 +271,27 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
         shown = await environment.exec(command=f"cd {shlex.quote(workdir or root)} && {command}", user="root", timeout_sec=600)
         certificate["certified_up_to"] = index
         certificate["observations"][index] = probe.bounded((shown.stdout or "") + (shown.stderr or ""))
-        state = await probe.source_state(environment, root, "HEAD", present)
+        state = await probe.source_state(environment, root, certificate["base"], present)
         if not state["changed"]:
+            prev_hashes = {}
+            previous = None
             continue                               # nothing new in the tree: no state to score
         fingerprint = hashlib.sha256(state["patch"].encode("utf-8")).hexdigest()
         if fingerprint == previous:
             continue                               # the tree is one already scored
-        reward, note = (None, None) if score is None else await isolated_score(environment, root, score, state["patch"], present)
+        current_hashes = patch_section_hashes(state["patch"], state["files"])
+        changed_order = list(state["files"]) + [name for name in prev_hashes if name not in current_hashes]
+        step_files = [name for name in changed_order if prev_hashes.get(name) != current_hashes.get(name)]
+        overwritten_set = set(state["overwritten"])
+        step_overwrites = [name for name in step_files if name in overwritten_set]
+        reward, note = (None, None) if score is None else await isolated_score(
+            environment, root, score, state["patch"], present, base=certificate["base"],
+        )
         certificate["states"].append({"index": index, "sha256": fingerprint, "files": state["files"],
-                                      "overwrites": state["overwritten"], "reward": reward, "note": note})
+                                      "overwrites": state["overwritten"], "step_files": step_files,
+                                      "step_overwrites": step_overwrites, "reward": reward, "note": note})
         previous = fingerprint
+        prev_hashes = current_hashes
         if reward == 1.0 and certificate["first_pass"] is None:
             certificate["first_pass"] = index
     certificate["confirmation_note"] = None

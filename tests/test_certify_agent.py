@@ -239,3 +239,48 @@ def test_make_lessons_main_splits_pinned_hub_revision_and_shares_window_writer(t
     assert summary["labels"] == sum(line["labels"] for line in lines)
     written = [json.loads(line) for line in shared_out.read_text().splitlines()]
     assert [row["messages"][-1]["tool_calls"][0]["id"] for row in written] == [line["target_event"] for line in lines]
+
+
+def test_handoff_prefix_solved_by_student_and_per_action_step_deltas(tmp_path: Path) -> None:
+    jobs = tmp_path / "jobs"
+    probe_trial = jobs / "a-task__P1"
+    (probe_trial / "agent").mkdir(parents=True)
+    (probe_trial / "agent" / "probe.json").write_text(json.dumps({
+        "task": "a-task",
+        "events": [event(1, "cat a.py"), event(2, 'printf "x = 3\\n" > a.py', edit=True)],
+        "snapshot": {"call": 2, "patch": "call-2.patch"},
+    }))
+    handoff_trial = jobs / "a-task__H1"
+    (handoff_trial / "agent").mkdir(parents=True)
+    (handoff_trial / "artifacts").mkdir()
+    (handoff_trial / "agent" / "handoff.json").write_text(json.dumps({
+        "task": "a-task",
+        "continued": True,
+        "prefix_reward": 1.0,
+        "repair_credit": 0,
+        "teacher_boundary": 4,
+        "snapshot": {"trial": str(probe_trial)},
+        "events": [],
+        "error": None,
+    }))
+    (handoff_trial / "result.json").write_text(json.dumps({"task_name": "a-task", "verifier_result": {"rewards": {"reward": 1.0}}}))
+    actions = certify.actions_of(handoff_trial)
+    assert actions["solver"] == "student" and actions["boundary"] is None
+    assert actions["actors"] == ["student", "student"]
+
+    cert = {
+        "events": [
+            {"kind": "shell", "command": 'printf "x = 2\\n" > a.py'},
+            {"kind": "shell", "command": 'printf "y = 1\\n" > b.py'},
+        ],
+        "states": [
+            {"index": 1, "sha256": "1" * 64, "files": ["a.py"], "overwrites": ["a.py"],
+             "step_files": ["a.py"], "step_overwrites": ["a.py"], "reward": 0.0},
+            {"index": 2, "sha256": "2" * 64, "files": ["a.py", "b.py"], "overwrites": ["a.py"],
+             "step_files": ["b.py"], "step_overwrites": [], "reward": 1.0},
+        ],
+        "observations": {1: "", 2: ""},
+    }
+    history = certify.history_of(cert, ["student", "student"])
+    assert (history[0]["edited"], history[0]["overwrites"]) == (["a.py"], ["a.py"])
+    assert (history[1]["edited"], history[1]["overwrites"]) == (["b.py"], [])

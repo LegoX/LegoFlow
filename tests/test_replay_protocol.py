@@ -183,3 +183,24 @@ def test_a_write_is_the_command_a_person_would_make_whenever_it_can_be(tmp_path:
     go([odd], box, scorer_of(task_at(tmp_path / "t2", box, passes_when=None)))
     assert (box.root / "app" / "a.py").read_text() == "x = 1"
     # The marker is derived from the content, so a file can never contain its own end marker.
+
+
+def test_replay_tracks_committed_staged_and_step_delta_edits(tmp_path: Path) -> None:
+    box = Box(tmp_path / "box")
+
+    async def score_with_cleanup(environment) -> tuple[float | None, str | None]:
+        # Touch a tracked file during verification to confirm isolated_score restores even committed/staged edits from base.
+        (box.root / "app" / "a.py").write_text("corrupted by tests\n")
+        return (1.0, None) if (box.root / "app" / "b.py").exists() else (0.0, None)
+
+    plan = [
+        {"kind": "shell", "command": 'printf "x = 2\\n" > a.py && git add a.py && git commit -qm step1'},
+        {"kind": "shell", "command": 'printf "b = 1\\n" > b.py && git add b.py'},
+        {"kind": "edit", "path": "a.py", "old": "x = 2", "new": "x = 3", "replace_all": False},
+    ]
+    certificate = go(plan, box, score_with_cleanup)
+    assert [state["index"] for state in certificate["states"]] == [1, 2, 3]
+    assert [state["step_files"] for state in certificate["states"]] == [["a.py"], ["b.py"], ["a.py"]]
+    assert [state["step_overwrites"] for state in certificate["states"]] == [["a.py"], [], ["a.py"]]
+    assert (box.root / "app" / "a.py").read_text() == "x = 3\n"
+    assert (box.root / "app" / "b.py").read_text() == "b = 1\n"

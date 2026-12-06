@@ -123,8 +123,8 @@ def actions_of(trial: Path) -> dict:
         teacher = any(event.get("executed") for event in ran(record))
         return {"events": [{"kind": "shell", "command": command} for command in commands],
                 "actors": ["student"] * boundary + ["teacher"] * (len(commands) - boundary),
-                "boundary": boundary if continued else None, "commands": commands, "kind": "handoff", "continued": continued,
-                "solver": "teacher" if teacher or continued else "student", "workdir": None}
+                "boundary": boundary if (continued and teacher) else None, "commands": commands, "kind": "handoff",
+                "continued": continued, "solver": "student" if (continued and not teacher) else "teacher", "workdir": None}
     if probe_record.is_file():
         record = json.loads(probe_record.read_text(encoding="utf-8"))
         commands = [event["command"] for event in ran(record)]
@@ -140,8 +140,8 @@ def actions_of(trial: Path) -> dict:
 def history_of(certificate: dict, actors: list[str]) -> list[dict]:
     """The history a lesson is cut from: one entry an event as it was applied, with what it showed, what it changed
     and which of the changed files existed before."""
-    changed = {state["index"]: state["files"] for state in certificate["states"]}
-    overwrites = {state["index"]: state.get("overwrites", []) for state in certificate["states"]}
+    changed = {state["index"]: state.get("step_files", state["files"]) for state in certificate["states"]}
+    overwrites = {state["index"]: state.get("step_overwrites", state.get("overwrites", [])) for state in certificate["states"]}
     return [{"id": f"call-{index}", "index": index, "actor": actors[index - 1] if index <= len(actors) else "teacher",
              "replay": event, "observation": certificate["observations"].get(index), "edited": changed.get(index, []),
              "overwrites": overwrites.get(index, []), "reasoning": None}

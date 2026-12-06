@@ -435,3 +435,21 @@ def test_a_teacher_works_in_the_same_harness_and_says_so(tmp_path: Path) -> None
     assert record["actor"] == "teacher" and {event["actor"] for event in record["events"]} == {"teacher"}
     assert record["first_legal_edit"] == 2 and record["events"][-1]["note"] == "finish"       # it used the harness as the student does
     assert [tool["function"]["name"] for tool in probe.TOOLS] == ["shell", "finish"]   # the two tools the lessons carry
+
+
+def test_handoff_read_only_on_restored_snapshot_is_not_attributed_as_legal_edit(tmp_path: Path) -> None:
+    _, mapping = student_snapshot(tmp_path, '{"command": "printf \\"x = 2\\\\n\\" > /app/a.py"}')
+    rewriting = Box(tmp_path / "restored")
+    task_at(tmp_path / "tasks", rewriting, passes_when="x = 3")
+    (rewriting.root / "app" / "shipped-untracked.txt").write_text("from base image\n")
+    made, _ = teacher_of(
+        rewriting.root,
+        [call('{"command": "cat /app/a.py"}', identifier="t1"),
+         call('{"command": "printf \\"x = 3\\\\n\\" > /app/a.py"}', identifier="t2")],
+        mapping,
+    )
+    record = run(made, rewriting)
+    first, second = record["events"][:2]
+    assert first["legal_edit"] is False and "shipped-untracked.txt" not in first["files"]
+    assert second["legal_edit"] is True and "a.py" in second["files"]
+    assert not (made.logs_dir / "snapshot").exists() and record["first_legal_edit"] == 2

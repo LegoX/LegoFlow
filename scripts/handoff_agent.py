@@ -164,6 +164,9 @@ class HandoffAgent(probe.ProbeAgent):
         try:
             self._name_task(record)
             root = await self._repository(environment)
+            base = (await probe.git(environment, root, "rev-parse", "HEAD"))[1].strip() or "HEAD"
+            present = await probe.untracked(environment, root)
+            patch = ""
             messages: list[dict] = [{"role": "system", "content": probe.SYSTEM}, {"role": "user", "content": instruction}]
             pending: list[dict] | None = messages
             trial = self._snapshot_of(record["task"]) if record["task"] else None
@@ -181,8 +184,11 @@ class HandoffAgent(probe.ProbeAgent):
                 if record["prefix_reward"] == 1.0:
                     record["repair_credit"] = 0                    # the repair was the student's already: no teacher call
                     pending = None
+            else:
+                patch = (await probe.source_state(environment, root, base, present))["patch"]
             if pending is not None:
-                await self._calls(environment, root, pending, record, stop_at_edit=False, snapshot=False)
+                await self._calls(environment, root, pending, record, stop_at_edit=False, snapshot=False,
+                                  base=base, present=present, before=patch)
         except Exception as failure:                  # the record is written in either case
             logger.warning("task %s cannot be continued: %s: %s", record["task"], type(failure).__name__, failure, exc_info=True)
             record["error"] = f"{type(failure).__name__}: {failure}"
