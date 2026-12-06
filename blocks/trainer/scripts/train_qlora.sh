@@ -103,6 +103,7 @@ build_environment() {
 echo "plan for $REQUEST:"
 echo "  card:        $GPU ($USED of $TOTAL MiB taken)"
 [[ -x "$ENV_DIR/bin/llamafactory-cli" ]] || echo "  environment: build $ENV_DIR from $FACTORY with bitsandbytes (one card, 4-bit)"
+echo "  encode:      $ENV_DIR/bin/python $BLOCK_DIR/scripts/encode_native_sft.py --yaml $RUN_DIR/train.yaml --overwrite"
 echo "  check:       $ENV_DIR/bin/python $BLOCK_DIR/scripts/check_records.py --yaml $RUN_DIR/train.yaml"
 echo "  training:    $ENV_DIR/bin/llamafactory-cli train $RUN_DIR/train.yaml"
 echo "  recorded:    $RUN_DIR/env_versions.txt, $RUN_DIR/peak_vram.txt, $RUN_DIR/trainer_state.json"
@@ -115,7 +116,15 @@ fi
 ENV_DIR="$ENV_DIR" "$ENV_DIR/bin/python" -m pip freeze > "$RUN_DIR/env_versions.txt" 2>/dev/null || uv pip freeze --python "$ENV_DIR/bin/python" > "$RUN_DIR/env_versions.txt"
 # The card is bound by name: the check and the training see this one card and no other.
 export CUDA_VISIBLE_DEVICES="$GPU"
-# What the trainer will read, read by the trainer itself: its parser, its reader, its processor.
+# Encode records natively into tokenized_path when configured, then verify with the trainer itself.
+if python3 - "$RUN_DIR/train.yaml" <<'PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+raise SystemExit(0 if cfg.get("tokenized_path") else 1)
+PY
+then
+  "$ENV_DIR/bin/python" "$BLOCK_DIR/scripts/encode_native_sft.py" --yaml "$RUN_DIR/train.yaml" --overwrite || exit 2
+fi
 "$ENV_DIR/bin/python" "$BLOCK_DIR/scripts/check_records.py" --yaml "$RUN_DIR/train.yaml" || exit 2
 
 # ------------------------------------------------------------------------------
@@ -126,7 +135,7 @@ echo 0 > "$RUN_DIR/peak_vram.txt"     # before the sampler starts: a run that di
 ( PEAK=0; while true; do
     NOW="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits --id="$GPU" 2>/dev/null | head -1)"
     [[ "${NOW:-0}" =~ ^[0-9]+$ ]] && (( NOW > PEAK )) && PEAK="$NOW" && echo "$PEAK" > "$RUN_DIR/peak_vram.txt"
-    sleep 10
+    sleep 2
   done ) &
 SAMPLER=$!
 trap 'kill "$SAMPLER" 2>/dev/null || true' EXIT

@@ -73,11 +73,29 @@ def test_the_teachers_actions_and_their_terminators_are_labelled_and_nothing_els
     labelled = list(range(edit["start"], edit["end"]))
     assert all(first["labels"][token] >= 0 for token in labelled)
     taught = "".join(chr(first["input_ids"][token]) for token in labelled)
-    assert taught.startswith("A:") and taught.endswith("<|im_end|>\n") and "write_file" in taught   # the action and its terminator
-    assert first["labels"].count(-100) == edit["start"]                       # the task, the tools and the student's part are input
+    assert not taught.startswith("A:") and taught.endswith("<|im_end|>\n") and "write_file" in taught
+    assert first["labels"].count(-100) == edit["start"]                       # the task, tools, prior history, and generation header are masked
     assert [span["event"] for span in second["spans"] if span["supervised"]] == ["t2"]
     (collated,) = windows.collate([first], pad_id=0)
     assert collated["labels"] == first["labels"] and collated["attention_mask"] == [1] * len(first["labels"])
+
+
+def test_encode_record_supports_whole_trajectory_mask_history_false() -> None:
+    tokenizer = Chars()
+    messages = lesson()
+    built = windows.encode_record(tokenizer, messages, TOOLS, cutoff_len=4096, mask_history=False)
+    assistant_spans = [span for span in built["spans"] if span["role"] == "assistant"]
+    assert len(assistant_spans) == 3 and all(span["supervised"] for span in assistant_spans)
+    for span in assistant_spans:
+        chunk = "".join(chr(built["input_ids"][pos]) for pos in range(span["start"], span["end"]))
+        assert not chunk.startswith("A:")
+        assert all(built["labels"][pos] == built["input_ids"][pos] for pos in range(span["start"], span["end"]))
+    # Task and tool outputs stay masked even with mask_history=False.
+    for span in built["spans"]:
+        if span["role"] != "assistant":
+            assert all(built["labels"][pos] == -100 for pos in range(span["start"], span["end"]))
+    truncated = windows.encode_record(tokenizer, messages, TOOLS, cutoff_len=200, mask_history=False)
+    assert len(truncated["input_ids"]) == len(truncated["labels"]) == 200
 
 
 def test_an_edit_too_long_for_the_window_is_rejected_by_name() -> None:

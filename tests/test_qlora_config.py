@@ -66,6 +66,19 @@ def test_the_yaml_is_llama_factory_s_qlora_with_the_planned_settings(tmp_path: P
         "parent_adapter": str(parent), "quantization": "bnb-4bit-nf4"}
 
 
+def test_pinned_hub_revision_mask_history_and_native_tokenized_path(tmp_path: Path) -> None:
+    pinned = f"Qwen/Qwen3.5-4B@{'a' * 40}"
+    out_dir = tmp_path / "run_old"
+    made = qlora.training_yaml(request(tmp_path, base=pinned, output_dir=str(out_dir), mask_history=False), out_dir)
+    config = yaml.safe_load(made["yaml"])
+    assert config["model_name_or_path"] == "Qwen/Qwen3.5-4B"
+    assert config["model_revision"] == "a" * 40
+    assert config["mask_history"] is False
+    assert config["tokenized_path"] == str(out_dir / "tokenized")
+    assert all(qlora.known_to_trainer(key) for key in config)
+    assert qlora.problems(request(tmp_path, base="Qwen/Qwen3.5-4B@")) != []
+
+
 def test_a_request_that_cannot_run_is_said_before_anything_runs(tmp_path: Path) -> None:
     assert qlora.problems(request(tmp_path)) == []
     broken = request(tmp_path, parent_adapter=str(tmp_path / "absent"), steps=0, gpu="two", lora={"rank": 0}, cutoff_len="long")

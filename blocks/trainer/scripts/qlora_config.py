@@ -42,6 +42,26 @@ SUMMARY = "The one-card training profile: a request into LLaMA-Factory's YAML, a
 LORA = {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0}
 BATCH = {"per_device": 1, "accumulation": 16}
 REPO = Path(__file__).resolve().parents[1] / "repos" / "LLaMA-Factory"     # the pinned trainer, read for the settings it names
+HUB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+REVISION_RE = re.compile(r"[A-Za-z0-9._-]+")
+# Standard Hugging Face TrainingArguments keys used when `transformers` is not installed on the planning host.
+TRAINING_ARGS_FALLBACK = frozenset({
+    "bf16", "dataloader_num_workers", "do_train", "gradient_accumulation_steps", "gradient_checkpointing",
+    "learning_rate", "logging_steps", "lr_scheduler_type", "max_grad_norm", "max_steps", "num_train_epochs",
+    "output_dir", "overwrite_output_dir", "per_device_train_batch_size", "report_to", "save_only_model",
+    "save_steps", "seed", "warmup_ratio",
+})
+
+
+def split_model_spec(spec: object) -> tuple[str, str | None]:
+    """Split `owner/repo@revision` into `(owner/repo, revision)`, leaving local directories untouched."""
+    raw = str(spec or "").strip()
+    if not raw or Path(raw).is_dir():
+        return raw, None
+    if "@" in raw:
+        model_id, revision = raw.rsplit("@", 1)
+        return model_id, revision
+    return raw, None
 
 
 def whole(value: object, low: int, high: int | None = None) -> bool:
@@ -51,9 +71,11 @@ def whole(value: object, low: int, high: int | None = None) -> bool:
 def problems(request: dict) -> list[str]:
     """Why a request cannot run, each reason in a line; empty when it can."""
     found = []
-    base = Path(str(request.get("base") or ""))
-    hub_id = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", str(request.get("base") or ""))
-    if not request.get("base") or (not base.is_dir() and not hub_id):
+    raw_base = str(request.get("base") or "").strip()
+    model_id, revision = split_model_spec(raw_base)
+    base = Path(model_id) if model_id else Path("")
+    hub_id = bool(HUB_ID_RE.fullmatch(model_id)) and (revision is None or bool(REVISION_RE.fullmatch(revision)))
+    if not raw_base or (not base.is_dir() and not hub_id):
         found.append("base: a model directory that exists, or a Hub id")
     elif base.is_dir() and not any(base.glob("*.safetensors")):
         found.append("base: the directory holds no weight file")
@@ -91,8 +113,8 @@ def known_to_trainer(key: str) -> bool:
     try:
         from transformers import TrainingArguments  # the trainer's training arguments
         fields |= {field.name for field in dataclasses.fields(TrainingArguments)}
-    except ImportError:                                 # a host without Transformers checks the pin's own fields only
-        fields |= set()
+    except ImportError:                                 # a host without Transformers checks the known fields fallback
+        fields |= TRAINING_ARGS_FALLBACK
     return key in fields
 
 
@@ -104,15 +126,22 @@ def training_yaml(request: dict, out: Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     lora, batch = {**LORA, **(request.get("lora") or {})}, {**BATCH, **(request.get("batch") or {})}
     dataset = str(request["dataset_name"]).strip()
+    model_id, revision = split_model_spec(request["base"])
+    if request.get("revision") is not None and not revision:
+        revision = str(request["revision"])
+    mask_history = bool(request.get("mask_history", True))
     config = {
-        "model_name_or_path": str(request["base"]), "trust_remote_code": True,
+        "model_name_or_path": model_id,
+        **({"model_revision": revision} if revision else {}),
+        "trust_remote_code": True,
         "quantization_bit": 4, "quantization_method": "bnb", "double_quantization": bool(request.get("double_quantization", True)),
         "stage": "sft", "do_train": True, "finetuning_type": "lora",
         "lora_rank": lora["rank"], "lora_alpha": lora["alpha"], "lora_target": lora["target"], "lora_dropout": lora["dropout"],
         "dataset_dir": str(out), "dataset": dataset, "template": request.get("template", "qwen3_5"),
         "cutoff_len": request.get("cutoff_len", 4096), "enable_thinking": request.get("enable_thinking", False),
         "preprocessing_num_workers": 8, "dataloader_num_workers": 0, "packing": False, "train_on_prompt": False,
-        "mask_history": True,             # a lesson's window teaches its last action only (decision_windows.py)
+        "mask_history": mask_history,
+        **({"tokenized_path": str(Path(str(request["output_dir"])) / "tokenized")} if request.get("native_template", True) else {}),
         "output_dir": str(request["output_dir"]), "logging_steps": request.get("logging_steps", 5),
         "save_steps": request.get("save_steps", 100), "save_only_model": True, "overwrite_output_dir": False,
         "plot_loss": True, "report_to": "none",

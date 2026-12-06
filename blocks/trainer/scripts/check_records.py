@@ -9,8 +9,9 @@ what the trainer does in its first steps and stops before any weight is loaded:
 - the YAML is read by the pinned LLaMA-Factory's own parser, which refuses a setting it does not know;
 - the dataset is registered and read as its reader reads it, with the tokenizer and the chat template the run
   will use;
-- every record becomes one sequence, and what it supervises is the record's own last action, ending in the
-  template's end-of-turn marker. A record that supervises nothing, or something else, is named and refused.
+- every record becomes one sequence, and what it supervises parses cleanly as its expected tool call(s)
+  (including `finish({})`) and ends in `<|im_end|>`, with exact serving-prompt prefix parity when
+  `mask_history` is enabled. A record that supervises nothing, or something else, is named and refused.
 
 Exit status: 0 when every record passes, 2 otherwise.
 """
@@ -18,7 +19,9 @@ Exit status: 0 when every record passes, 2 otherwise.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -26,22 +29,112 @@ import yaml
 
 IGNORE = -100                                  # where the loss does not look, as the trainer marks it
 SUMMARY = "Check a training's YAML and records with the trainer that will read them."
+CALL_RE = re.compile(r"<tool_call>\s*<function=\s*([^\s<>]+)\s*(.*?)\s*</function>\s*</tool_call>", re.DOTALL)
+PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
 
 
-def commands_of(record: dict) -> list[str]:
-    """The commands of a record's last action, as its last assistant message gives them."""
-    last = (record.get("messages") or [{}])[-1]
-    found = []
-    for call in (last.get("tool_calls") if isinstance(last, dict) else None) or []:
-        arguments = (call.get("function") or {}).get("arguments")
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except ValueError:
-                arguments = {}
-        if isinstance(arguments, dict) and arguments.get("command") is not None:
-            found.append(str(arguments["command"]))
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+windows = _load("decision_windows")
+
+
+def normalize_args(arguments: object) -> dict:
+    """Normalize a tool call's arguments to a dict (`finish` -> `{}`)."""
+    if isinstance(arguments, dict):
+        return arguments
+    if isinstance(arguments, str):
+        try:
+            loaded = json.loads(arguments or "{}")
+            return loaded if isinstance(loaded, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def expected_calls_of(record: dict, last_only: bool = True) -> list[tuple[str, dict]]:
+    """The expected `(function_name, normalized_args)` tuples for a record's supervised assistant turn(s)."""
+    messages = record.get("messages") or []
+    turns = [messages[-1]] if last_only and messages else [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
+    found: list[tuple[str, dict]] = []
+    for msg in turns:
+        for call in (msg.get("tool_calls") if isinstance(msg, dict) else None) or []:
+            fn = call.get("function") or {}
+            if fn.get("name"):
+                found.append((str(fn["name"]), normalize_args(fn.get("arguments"))))
     return found
+
+
+def parse_qwen3_coder_calls(text: str) -> list[tuple[str, dict]]:
+    """Parse `<tool_call><function=...>...</function></tool_call>` XML as vLLM `qwen3_coder` parses it."""
+    parsed: list[tuple[str, dict]] = []
+    for name, body in CALL_RE.findall(text):
+        args: dict[str, object] = {}
+        for key, raw_value in PARAM_RE.findall(body):
+            try:
+                args[key] = json.loads(raw_value)
+            except ValueError:
+                args[key] = raw_value
+        parsed.append((name.strip(), args))
+    return parsed
+
+
+def load_records(path: Path) -> list[dict]:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        loaded = json.loads(text)
+        return loaded if isinstance(loaded, list) else []
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def check_row(index: int, row: dict, record: dict, tokenizer, cutoff_len: int, mask_history: bool,
+              enable_thinking: bool) -> tuple[bool, int, str]:
+    """Validate one preprocessed dataset row against its source record. Returns `(ok, label_count, taught_text)`."""
+    ids, labels = list(row["input_ids"]), list(row["labels"])
+    if len(ids) > cutoff_len or len(ids) != len(labels):
+        return False, 0, f"invalid length {len(ids)}/{len(labels)} vs cutoff {cutoff_len}"
+    taught = [ids[pos] for pos, label in enumerate(labels) if label != IGNORE]
+    text = tokenizer.decode(taught, skip_special_tokens=False)
+    if not taught or taught[-1] != tokenizer.eos_token_id:
+        return False, len(taught), text
+    expected = expected_calls_of(record, last_only=mask_history)
+    if not expected:
+        return False, len(taught), text
+
+    if mask_history:
+        parsed = parse_qwen3_coder_calls(text)
+        if parsed != expected:
+            return False, len(taught), text
+        messages = record.get("messages") or []
+        tools = record.get("tools") or []
+        if messages and not record.get("input_ids"):
+            prepared = windows.mapping_arguments(messages[:-1])
+            try:
+                prompt_text = tokenizer.apply_chat_template(
+                    prepared, tools=tools, tokenize=False,
+                    add_generation_prompt=True, enable_thinking=enable_thinking,
+                )
+            except TypeError:
+                prompt_text = tokenizer.apply_chat_template(
+                    prepared, tools=tools, tokenize=False,
+                    add_generation_prompt=True,
+                )
+            prompt_ids = list(tokenizer.encode(prompt_text, add_special_tokens=False))
+            if ids[:len(prompt_ids)] != prompt_ids or any(lab != IGNORE for lab in labels[:len(prompt_ids)]):
+                return False, len(taught), text
+    else:
+        parsed = parse_qwen3_coder_calls(text)
+        if not parsed or not all(call in expected for call in parsed):
+            return False, len(taught), text
+    return True, len(taught), text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,13 +151,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         config = yaml.safe_load(args.yaml.read_text(encoding="utf-8"))
-        model_args, data_args, training_args, *_ = get_train_args(config)           # the pin refuses a setting it does not know
+        model_args, data_args, training_args, *_ = get_train_args(config)
         info = json.loads((Path(config["dataset_dir"]) / "dataset_info.json").read_text(encoding="utf-8"))
-        records = [json.loads(line) for line in Path(info[config["dataset"]]["file_name"]).read_text(encoding="utf-8").splitlines()
-                   if line.strip()]
-        tokenizer = load_tokenizer(model_args)["tokenizer"]
+        records = load_records(Path(info[config["dataset"]]["file_name"]))
+        tok_mod = load_tokenizer(model_args)
+        tokenizer = tok_mod["tokenizer"]
         template = get_template_and_fix_tokenizer(tokenizer, data_args)
-        train = get_dataset(template, model_args, data_args, training_args, "sft", tokenizer)["train_dataset"]
+        train = get_dataset(template, model_args, data_args, training_args, "sft", **tok_mod)["train_dataset"]
     except (OSError, ValueError, KeyError, TypeError) as failure:
         print(f"ERROR: {type(failure).__name__}: {failure}", file=sys.stderr)
         return 2
@@ -72,23 +165,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: the trainer kept {len(train)} of {len(records)} records: it drops a record whose turns it cannot "
               "order", file=sys.stderr)
         return 2
-    wrong, longest = [], 0
+    cutoff_len = int(config.get("cutoff_len") or 4096)
+    mask_history = bool(config.get("mask_history", True))
+    enable_thinking = bool(config.get("enable_thinking", False))
+    wrong, longest, total_labels = [], 0, 0
     for index in range(len(train)):
         row = train[index]
-        ids, labels = list(row["input_ids"]), list(row["labels"])
-        longest = max(longest, len(ids))
-        taught = [ids[position] for position, label in enumerate(labels) if label != IGNORE]
-        text = tokenizer.decode(taught, skip_special_tokens=False)
-        expected = commands_of(records[index])
-        if not taught or not expected or not all(command in text for command in expected) or taught[-1] != tokenizer.eos_token_id:
-            wrong.append((index, expected, text))
+        longest = max(longest, len(row["input_ids"]))
+        ok, n_lab, text = check_row(index, row, records[index], tokenizer, cutoff_len, mask_history, enable_thinking)
+        total_labels += n_lab
+        if not ok:
+            wrong.append((index, expected_calls_of(records[index], last_only=mask_history), text))
         elif index < args.show:
-            print(f"record {index} supervises ({len(taught)} tokens):\n{text}")
+            print(f"record {index} supervises ({n_lab} tokens):\n{text}")
     for index, expected, text in wrong[:5]:
-        print(f"RECORD {index}: its last action is {expected[:1]} but it supervises {len(text)} characters:\n{text[:400]}",
+        print(f"RECORD {index}: expected {expected[:2]} but it supervises {len(text)} characters:\n{text[:400]}",
               file=sys.stderr)
-    print(f"{len(train)} records, {len(train) - len(wrong)} teaching their own action and ending in the end-of-turn marker, "
-          f"{len(wrong)} not; the longest sequence {longest} tokens of {config.get('cutoff_len')}")
+    print(f"{len(train)} records ({total_labels} supervised tokens), {len(train) - len(wrong)} teaching their own action "
+          f"and ending in the end-of-turn marker, {len(wrong)} not; the longest sequence {longest} tokens of {cutoff_len}")
     return 2 if wrong else 0
 
 

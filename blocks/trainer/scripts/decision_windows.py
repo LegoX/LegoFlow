@@ -66,14 +66,32 @@ def _mapping(call: dict):
     return arguments
 
 
-def from_transformers(tokenizer):
+def from_transformers(tokenizer, enable_thinking: bool = False):
     """The student's own template and tokenizer, as Hugging Face gives them."""
+    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
+    im_end = tokenizer.convert_tokens_to_ids("<|im_end|>") if "<|im_end|>" in vocab and hasattr(tokenizer, "convert_tokens_to_ids") else None
+    eos_id_value = im_end if isinstance(im_end, int) and im_end >= 0 else getattr(tokenizer, "eos_token_id", None)
+    pad_id_value = getattr(tokenizer, "pad_token_id", None)
+    if pad_id_value is None:
+        pad_id_value = getattr(tokenizer, "eos_token_id", None)
+
     class Rendered:
-        pad_id = getattr(tokenizer, "pad_token_id", None) or tokenizer.eos_token_id
+        pad_id = pad_id_value
+        eos_id = eos_id_value
 
         def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = False) -> str:
-            return tokenizer.apply_chat_template(mapping_arguments(messages), tools=tools, tokenize=False,
-                                                 add_generation_prompt=add_generation_prompt)
+            prepared = mapping_arguments(messages)
+            try:
+                return tokenizer.apply_chat_template(
+                    prepared, tools=tools, tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=enable_thinking,
+                )
+            except TypeError:
+                return tokenizer.apply_chat_template(
+                    prepared, tools=tools, tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
 
         def encode(self, text: str) -> list[int]:
             return list(tokenizer.encode(text, add_special_tokens=False))
@@ -149,27 +167,81 @@ def opening(messages: list[dict]) -> list[dict]:
     return messages[:end + 1]
 
 
-def build(tokenizer, window: list[dict], tools: list[dict], origin: list[int] | None = None) -> dict:
-    """Token ids, labels and the message-to-token spans of one window, rendered on its own. The task is one span: a
-    chat template renders the system prompt and the first user turn together or not at all. A span's `index` is the
-    message's place in the conversation the window was cut from (`origin`) and `in_window` its place in the window:
-    a window that leaves earlier messages out does not renumber the conversation."""
+def _first_mismatch(left: list[int], right: list[int]) -> int | None:
+    limit = min(len(left), len(right))
+    for pos in range(limit):
+        if left[pos] != right[pos]:
+            return pos
+    return limit if len(left) != len(right) else None
+
+
+def build(tokenizer, window: list[dict], tools: list[dict], origin: list[int] | None = None,
+          mask_history: bool = True) -> dict:
+    """Token ids, labels and the message-to-token spans of one window, rendered on its own.
+
+    Uses `add_generation_prompt=True` before each assistant turn so prompt-supplied generation headers
+    and empty thinking prefills are masked as -100, and trims any trailing formatting newline after
+    `eos_id` from supervised labels.
+    """
     head = len(opening(window))
     origin = origin or list(range(len(window)))
-    lengths = [0] * (len(window) + 1)
-    for count in range(head, len(window) + 1):
-        lengths[count] = len(tokenizer.encode(tokenizer.render(window[:count], tools)))
-    input_ids = tokenizer.encode(tokenizer.render(window, tools))
-    spans = [{"index": origin[0], "in_window": 0, "role": "task", "start": 0, "end": lengths[head], "event": "task",
+    input_ids = tokenizer.encode(tokenizer.render(window, tools, add_generation_prompt=False))
+    head_len = len(tokenizer.encode(tokenizer.render(window[:head], tools, add_generation_prompt=False)))
+    spans = [{"index": origin[0], "in_window": 0, "role": "task", "start": 0, "end": head_len, "event": "task",
               "supervised": False}]
-    spans += [{"index": origin[index], "in_window": index, "role": str(message.get("role")), "start": lengths[index],
-               "end": lengths[index + 1], "event": event_of(message), "supervised": index == len(window) - 1}
-              for index, message in enumerate(window) if index >= head]         # a window teaches its one action
+    eos_id = getattr(tokenizer, "eos_id", None)
     labels = [IGNORE] * len(input_ids)
-    for span in spans:
-        if span["supervised"]:
-            labels[span["start"]:span["end"]] = input_ids[span["start"]:span["end"]]
+    prev_end = head_len
+    for index, message in enumerate(window):
+        if index < head:
+            continue
+        role = str(message.get("role"))
+        done_ids = tokenizer.encode(tokenizer.render(window[:index + 1], tools, add_generation_prompt=False))
+        if input_ids[:len(done_ids)] != done_ids:
+            diff = _first_mismatch(input_ids[:len(done_ids)], done_ids)
+            raise ValueError(f"chat template prefix mismatch at message {index} token {diff}")
+        if role == "assistant":
+            prompt_ids = tokenizer.encode(tokenizer.render(window[:index], tools, add_generation_prompt=True))
+            if input_ids[:len(prompt_ids)] != prompt_ids:
+                diff = _first_mismatch(input_ids[:len(prompt_ids)], prompt_ids)
+                raise ValueError(f"generation prompt mismatch before message {index} token {diff}")
+            start = len(prompt_ids)
+            end = len(done_ids)
+            label_end = end
+            if eos_id is not None:
+                for pos in range(end - 1, start - 1, -1):
+                    if input_ids[pos] == eos_id:
+                        label_end = pos + 1
+                        break
+            supervised = (index == len(window) - 1) if mask_history else True
+            if supervised:
+                labels[start:label_end] = input_ids[start:label_end]
+            spans.append({"index": origin[index], "in_window": index, "role": role, "start": start, "end": end,
+                          "label_end": label_end, "event": event_of(message), "supervised": supervised})
+        else:
+            start = prev_end
+            end = len(done_ids)
+            spans.append({"index": origin[index], "in_window": index, "role": role, "start": start, "end": end,
+                          "event": event_of(message), "supervised": False})
+        prev_end = end
     return {"schema": SCHEMA, "input_ids": input_ids, "labels": labels, "spans": spans}
+
+
+def encode_record(tokenizer, messages: list[dict], tools: list[dict] | None, cutoff_len: int,
+                  mask_history: bool = True) -> dict:
+    """Encode a full SFT record with native template parity and left-to-right truncation up to `cutoff_len`."""
+    built = build(tokenizer, messages, tools or [], mask_history=mask_history)
+    if len(built["input_ids"]) <= cutoff_len:
+        return built
+    if mask_history:
+        raise ValueError(f"record exceeds cutoff_len={cutoff_len} ({len(built['input_ids'])} tokens)")
+    return {
+        "schema": SCHEMA,
+        "input_ids": built["input_ids"][:cutoff_len],
+        "labels": built["labels"][:cutoff_len],
+        "spans": [span for span in built["spans"] if span["start"] < cutoff_len],
+        "truncated": True,
+    }
 
 
 def target_of(window: dict) -> int | None:

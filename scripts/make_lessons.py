@@ -39,14 +39,6 @@ from pathlib import Path
 SCHEMA = "legoflow.lesson.v1"
 SUMMARY = "The lessons of a round: one line for each action a certification says is to be taught."
 ROOT = Path(__file__).resolve().parent
-SYSTEM = ("You are fixing one issue in a repository. Use the shell tool to read files and to edit them. "
-          "When the work is done, call finish.")
-SHELL = {"type": "function", "function": {"name": "shell", "description": "Run one shell command in the repository and show its output.",
-                                         "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
-                                                        "required": ["command"]}}}
-FINISH = {"type": "function", "function": {"name": "finish", "description": "End the attempt.", "parameters": {"type": "object",
-                                                                                                               "properties": {}}}}
-TOOL_SCHEMA = [SHELL, FINISH]                     # the tools the student is given when it collects, and when it is scored
 
 
 def _load(name: str, folder: Path):
@@ -58,6 +50,10 @@ def _load(name: str, folder: Path):
     return module
 
 
+probe = _load("probe_agent", ROOT)
+SYSTEM = probe.SYSTEM
+TOOL_SCHEMA = probe.TOOLS
+SHELL, FINISH = TOOL_SCHEMA
 windows = _load("decision_windows", ROOT.parent / "blocks" / "trainer" / "scripts")
 
 

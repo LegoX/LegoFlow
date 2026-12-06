@@ -52,8 +52,7 @@ TOOLS = [
                                        "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
                                                       "required": ["command"]}}},
     {"type": "function", "function": {"name": "finish", "description": "End the attempt.",
-                                       "parameters": {"type": "object", "properties": {"summary": {"type": "string"}},
-                                                      "required": []}}},
+                                       "parameters": {"type": "object", "properties": {}, "required": []}}},
 ]
 SYSTEM = "You are fixing one issue in a repository. Use the shell tool to read files and to edit them. When the work is done, call finish."
 OUTPUT_CAP = 8000                                    # characters kept of one observation
