@@ -11,14 +11,16 @@ stubbed block tree, and a stand-in ``uv`` records the Harbor command it is given
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_evaluator_repeats import make_stub_tree, run_start_sh, state_lines  # noqa: E402
+from test_evaluator_repeats import make_stub_tree, run_start_sh, state_lines
 
 
 def with_agent_kwargs(tmp_path: Path, kwargs: dict) -> tuple[Path, Path]:
@@ -53,3 +55,104 @@ def test_without_agent_kwargs_the_command_is_as_before(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     (call,) = state_lines(state, "uv_calls.txt")
     assert "fork" not in call
+
+
+def test_host_python_agent_launches_without_mounts_and_exports_scripts_pythonpath(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    config = yaml.safe_load((block / "config.yaml").read_text())
+    config["runtime_info"]["input"]["agent"] = {
+        "name": "host-python",
+        "version": "1.0.0",
+        "import_path": "probe_agent:ProbeAgent",
+        "runtime_image": "",
+        "runtime_host_path": "",
+        "kwargs": {"probe_max_calls": "6"},
+    }
+    (block / "config.yaml").write_text(yaml.safe_dump(config))
+    uv_stub = block.parent.parent.parent / "fakebin" / "uv"
+    uv_text = uv_stub.read_text()
+    uv_stub.write_text(uv_text.replace('exit 0\n', 'printf "%s\\n" "${PYTHONPATH:-}" >> "$HARNESS_STATE/pythonpath.txt"\nexit 0\n'))
+    proc = run_start_sh(block, state)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (call,) = state_lines(state, "uv_calls.txt")
+    assert "--agent-import-path probe_agent:ProbeAgent" in call
+    assert "--ak probe_max_calls=6" in call
+    assert "--mounts-json" not in call
+    (pypath,) = state_lines(state, "pythonpath.txt")
+    expected_scripts = str((block.parent.parent / "scripts").resolve())
+    assert expected_scripts in pypath.split(os.pathsep)
+
+
+def test_host_python_requires_import_path(tmp_path):
+    block, state = make_stub_tree(tmp_path, repeats=1, command_override="")
+    config = yaml.safe_load((block / "config.yaml").read_text())
+    config["runtime_info"]["input"]["agent"] = {
+        "name": "host-python",
+        "version": "1.0.0",
+        "runtime_image": "",
+        "runtime_host_path": "",
+    }
+    (block / "config.yaml").write_text(yaml.safe_dump(config))
+    proc = run_start_sh(block, state)
+    assert proc.returncode != 0
+    assert "import_path" in (proc.stdout + proc.stderr)
+    assert state_lines(state, "uv_calls.txt") == []
+
+
+def _run_dryrun_agent_section(tmp_path: Path, agent_cfg: dict) -> subprocess.CompletedProcess[str]:
+    dryrun_text = (Path(__file__).resolve().parents[1] / "blocks" / "evaluator" / "scripts" / "dryrun.sh").read_text()
+    start = dryrun_text.index('AGENT_NAME_RAW="$(cfg runtime_info.input.agent.name)"')
+    end = dryrun_text.index('\necho ""\necho "--- 9. Run command ---"', start)
+    section = dryrun_text[start:end]
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump({"runtime_info": {"input": {"agent": agent_cfg}}}))
+    harness = tmp_path / "check_agent_section.sh"
+    harness.write_text(
+        'set -euo pipefail\n'
+        'PASS=0; FAIL=0; WARN=0\n'
+        'ok() { echo "OK: $1"; PASS=$((PASS+1)); }\n'
+        'fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }\n'
+        'warn() { echo "WARN: $1"; WARN=$((WARN+1)); }\n'
+        'abspath() { echo "$1"; }\n'
+        f'CONFIG="{cfg_path}"\n'
+        'cfg() {\n'
+        f'  {sys.executable} - "$CONFIG" "$1" <<\'PY\'\n'
+        'import sys, yaml\n'
+        'data = yaml.safe_load(open(sys.argv[1])) or {}\n'
+        'v = data\n'
+        'for k in sys.argv[2].split("."):\n'
+        '    v = v.get(k) if isinstance(v, dict) else None\n'
+        'print("" if v is None else v)\n'
+        'PY\n'
+        '}\n'
+        + section
+        + '\n[[ $FAIL -eq 0 ]]\n'
+    )
+    return subprocess.run(["bash", str(harness)], check=False, text=True, capture_output=True, timeout=15)
+
+
+def test_dryrun_accepts_host_python_without_runtime_image_and_refuses_missing_import_path(tmp_path):
+    ok_proc = _run_dryrun_agent_section(
+        tmp_path / "ok",
+        _ensure_dir(
+            tmp_path / "ok",
+            {"name": "host-python", "import_path": "probe_agent:ProbeAgent", "runtime_image": "", "runtime_host_path": ""},
+        ),
+    )
+    assert ok_proc.returncode == 0, ok_proc.stdout + ok_proc.stderr
+    assert "host-python agent; runtime_image/mount skipped" in ok_proc.stdout
+
+    bad_proc = _run_dryrun_agent_section(
+        tmp_path / "bad",
+        _ensure_dir(
+            tmp_path / "bad",
+            {"name": "host-python", "import_path": "", "runtime_image": "", "runtime_host_path": ""},
+        ),
+    )
+    assert bad_proc.returncode != 0
+    assert "import_path is required when agent.name=host-python" in bad_proc.stdout
+
+
+def _ensure_dir(path: Path, value: dict) -> dict:
+    path.mkdir(parents=True, exist_ok=True)
+    return value

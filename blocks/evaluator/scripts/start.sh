@@ -454,6 +454,10 @@ fi
 [[ -x "$HARBOR_PYTHON" ]] || { echo "ERROR: Harbor Python not found or not executable: $HARBOR_PYTHON" >&2; exit 1; }
 AGENT_NAME="$(cfg runtime_info.input.agent.name)"
 export EVAL_AGENT_IMPORT_PATH="$(cfg runtime_info.input.agent.import_path)"
+if [[ "$AGENT_NAME" == "host-python" && -z "$EVAL_AGENT_IMPORT_PATH" ]]; then
+  echo "ERROR: runtime_info.input.agent.import_path is required when agent.name=host-python" >&2
+  exit 1
+fi
 if [[ -z "$EVAL_AGENT_IMPORT_PATH" ]]; then
   case "$AGENT_NAME" in
     custom-claude-code)
@@ -473,7 +477,12 @@ if [[ -z "$EVAL_AGENT_API_PROTOCOL" ]]; then
     custom-claude-code)    export EVAL_AGENT_API_PROTOCOL="anthropic" ;;
     custom-openhands-sdk)  export EVAL_AGENT_API_PROTOCOL="openai" ;;
     custom-opencode)       export EVAL_AGENT_API_PROTOCOL="openai" ;;
+    host-python)           export EVAL_AGENT_API_PROTOCOL="openai" ;;
   esac
+fi
+if [[ -n "$EVAL_AGENT_IMPORT_PATH" && "$EVAL_AGENT_IMPORT_PATH" != harbor.agents.custom.* ]]; then
+  REPO_SCRIPTS_DIR="$(cd "$BLOCK_DIR/../.." && pwd)/scripts"
+  export PYTHONPATH="${REPO_SCRIPTS_DIR}${PYTHONPATH:+:$PYTHONPATH}"
 fi
 export EVAL_AGENT_MODEL_NAME="$AGENT_MODEL_NAME"
 
@@ -495,35 +504,44 @@ export EVAL_HARBOR_JOBS_DIR="$HARBOR_JOBS_DIR"
 # proxy inherits it.
 export TRAJECTORY_JOB_ROOT="$HARBOR_JOBS_DIR"
 export EVAL_JOB_NAME_PREFIX="$JOB_NAME_PREFIX"
-export EVAL_RUNTIME_ROOT="$(cfg runtime_info.input.runtime_mount.container_runtime_root)"
-if [[ -z "$EVAL_RUNTIME_ROOT" ]]; then
+if [[ "$AGENT_NAME" == "host-python" ]]; then
+  export EVAL_RUNTIME_ROOT=""
+  export EVAL_RUNTIME_SOURCE_IMAGE=""
+  export EVAL_RUNTIME_HOST_PATH=""
+  export EVAL_RUNTIME_IMAGE_SUBPATH=""
+  export EVAL_CUSTOM_AGENT_RUNTIME_ROOT=""
+  export EVAL_CUSTOM_AGENT_RUNTIME_ENV_SCRIPT=""
+else
+  export EVAL_RUNTIME_ROOT="$(cfg runtime_info.input.runtime_mount.container_runtime_root)"
+  if [[ -z "$EVAL_RUNTIME_ROOT" ]]; then
+    case "$AGENT_NAME" in
+      custom-claude-code)    export EVAL_RUNTIME_ROOT="/opt/custom-agent-runtime/claude-code" ;;
+      custom-openhands-sdk)  export EVAL_RUNTIME_ROOT="/opt/custom-agent-runtime/oh-sdk" ;;
+      custom-opencode)       export EVAL_RUNTIME_ROOT="/opt/custom-agent-runtime/opencode" ;;
+    esac
+  fi
+  export EVAL_RUNTIME_SOURCE_IMAGE="$(cfg runtime_info.input.agent.runtime_image)"
+  RUNTIME_HOST_PATH_RAW="$(cfg runtime_info.input.agent.runtime_host_path)"
+  # A repair under another platform cannot mount a runtime extracted for this host's architecture; the image carries its own.
+  [[ -z "${EVAL_REPAIR_PLATFORM:-}" ]] || RUNTIME_HOST_PATH_RAW=""
+  if [[ -n "$RUNTIME_HOST_PATH_RAW" ]]; then
+    export EVAL_RUNTIME_HOST_PATH="$(abspath "$RUNTIME_HOST_PATH_RAW")"
+  else
+    export EVAL_RUNTIME_HOST_PATH=""
+  fi
+  export EVAL_RUNTIME_IMAGE_SUBPATH="$(cfg runtime_info.input.runtime_mount.image_subpath)"
+  if [[ -z "$EVAL_RUNTIME_IMAGE_SUBPATH" ]]; then
+    EVAL_RUNTIME_IMAGE_SUBPATH="${EVAL_RUNTIME_ROOT#/}"
+    export EVAL_RUNTIME_IMAGE_SUBPATH
+  fi
+  export EVAL_CUSTOM_AGENT_RUNTIME_ROOT="$EVAL_RUNTIME_ROOT"
+  export EVAL_CUSTOM_AGENT_RUNTIME_ENV_SCRIPT="$EVAL_RUNTIME_ROOT/runtime-env.sh"
   case "$AGENT_NAME" in
-    custom-claude-code)    export EVAL_RUNTIME_ROOT="/opt/custom-agent-runtime/claude-code" ;;
-    custom-openhands-sdk)  export EVAL_RUNTIME_ROOT="/opt/custom-agent-runtime/oh-sdk" ;;
-    custom-opencode)       export EVAL_RUNTIME_ROOT="/opt/custom-agent-runtime/opencode" ;;
+    custom-claude-code)    export EVAL_CUSTOM_AGENT_CLAUDE="$EVAL_RUNTIME_ROOT/bin/claude" ;;
+    custom-openhands-sdk)  export EVAL_CUSTOM_AGENT_PYTHON="$EVAL_RUNTIME_ROOT/bin/python" ;;
+    custom-opencode)       export EVAL_CUSTOM_AGENT_OPENCODE="$EVAL_RUNTIME_ROOT/bin/opencode" ;;
   esac
 fi
-export EVAL_RUNTIME_SOURCE_IMAGE="$(cfg runtime_info.input.agent.runtime_image)"
-RUNTIME_HOST_PATH_RAW="$(cfg runtime_info.input.agent.runtime_host_path)"
-# A repair under another platform cannot mount a runtime extracted for this host's architecture; the image carries its own.
-[[ -z "${EVAL_REPAIR_PLATFORM:-}" ]] || RUNTIME_HOST_PATH_RAW=""
-if [[ -n "$RUNTIME_HOST_PATH_RAW" ]]; then
-  export EVAL_RUNTIME_HOST_PATH="$(abspath "$RUNTIME_HOST_PATH_RAW")"
-else
-  export EVAL_RUNTIME_HOST_PATH=""
-fi
-export EVAL_RUNTIME_IMAGE_SUBPATH="$(cfg runtime_info.input.runtime_mount.image_subpath)"
-if [[ -z "$EVAL_RUNTIME_IMAGE_SUBPATH" ]]; then
-  EVAL_RUNTIME_IMAGE_SUBPATH="${EVAL_RUNTIME_ROOT#/}"
-  export EVAL_RUNTIME_IMAGE_SUBPATH
-fi
-export EVAL_CUSTOM_AGENT_RUNTIME_ROOT="$EVAL_RUNTIME_ROOT"
-export EVAL_CUSTOM_AGENT_RUNTIME_ENV_SCRIPT="$EVAL_RUNTIME_ROOT/runtime-env.sh"
-case "$AGENT_NAME" in
-  custom-claude-code)    export EVAL_CUSTOM_AGENT_CLAUDE="$EVAL_RUNTIME_ROOT/bin/claude" ;;
-  custom-openhands-sdk)  export EVAL_CUSTOM_AGENT_PYTHON="$EVAL_RUNTIME_ROOT/bin/python" ;;
-  custom-opencode)       export EVAL_CUSTOM_AGENT_OPENCODE="$EVAL_RUNTIME_ROOT/bin/opencode" ;;
-esac
 # Portable host IP: hostname -I is Linux-only; macOS uses ipconfig; fall back
 # to host.docker.internal (OrbStack / Docker Desktop both route it to the host).
 if [[ -z "${LITELLM_HOST_IP:-}" ]]; then
@@ -665,6 +683,9 @@ print(json.dumps({
       AGENT_FLAGS+=" --ae CUSTOM_AGENT_OPENCODE=\$EVAL_CUSTOM_AGENT_OPENCODE"
       AGENT_FLAGS+=" --ae CUSTOM_AGENT_RUNTIME_ENV_SCRIPT=\$EVAL_CUSTOM_AGENT_RUNTIME_ENV_SCRIPT"
       ;;
+    host-python)
+      AGENT_FLAGS=""
+      ;;
     *)
       echo "ERROR: no default agent flags for agent.name=$AGENT_NAME (set command_override or extend start.sh)" >&2; exit 1 ;;
   esac
@@ -677,7 +698,9 @@ print(json.dumps({
   while IFS= read -r agent_kwarg; do
     [[ -n "$agent_kwarg" ]] && AGENT_FLAGS+=" --ak $(printf '%q' "$agent_kwarg")"
   done <<< "$agent_kwargs"
-  RUN_COMMAND="uv run harbor run --dataset $(printf '%q' "$HARBOR_DATASET_SPEC") --registry-path $(printf '%q' "$EVAL_HARBOR_REGISTRY_PATH") --jobs-dir $(printf '%q' "$HARBOR_JOBS_DIR") --agent-import-path $(printf '%q' "$EVAL_AGENT_IMPORT_PATH") --job-name $(printf '%q' "$job_name") --mounts-json \"\$($(printf '%q' "$HARBOR_PYTHON") - <<'PY'
+  local mounts_arg=""
+  if [[ "$AGENT_NAME" != "host-python" ]]; then
+    mounts_arg=" --mounts-json \"\$($(printf '%q' "$HARBOR_PYTHON") - <<'PY'
 import json
 import os
 host_path = os.environ.get('EVAL_RUNTIME_HOST_PATH', '')
@@ -698,7 +721,9 @@ else:
     }]
 print(json.dumps(mounts))
 PY
-)\" --model $(printf '%q' "$HARBOR_MODEL_NAME") --n-concurrent $(printf '%q' "$N_CONCURRENT")${EXTRA_ARGS} --timeout-multiplier $(printf '%q' "$TIMEOUT_MULTIPLIER")${AGENT_TIMEOUT_ARG} --max-retries $(printf '%q' "$MAX_RETRIES") --ak version=$(printf '%q' "$AGENT_VERSION")${AGENT_FLAGS} ${EXTRA_AGENT_ENV_ARGS}"
+)\""
+  fi
+  RUN_COMMAND="uv run harbor run --dataset $(printf '%q' "$HARBOR_DATASET_SPEC") --registry-path $(printf '%q' "$EVAL_HARBOR_REGISTRY_PATH") --jobs-dir $(printf '%q' "$HARBOR_JOBS_DIR") --agent-import-path $(printf '%q' "$EVAL_AGENT_IMPORT_PATH") --job-name $(printf '%q' "$job_name")${mounts_arg} --model $(printf '%q' "$HARBOR_MODEL_NAME") --n-concurrent $(printf '%q' "$N_CONCURRENT")${EXTRA_ARGS} --timeout-multiplier $(printf '%q' "$TIMEOUT_MULTIPLIER")${AGENT_TIMEOUT_ARG} --max-retries $(printf '%q' "$MAX_RETRIES") --ak version=$(printf '%q' "$AGENT_VERSION")${AGENT_FLAGS} ${EXTRA_AGENT_ENV_ARGS}"
 }
 
 LITELLM_TEMPLATE_RAW="$(cfg runtime_info.input.litellm_proxy.config_template)"
