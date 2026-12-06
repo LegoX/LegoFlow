@@ -96,7 +96,8 @@ def edit(base_url: str, model: str, key: str | None, workdir: Path, thinking: bo
     """A tool call is parsed; carried out where it said, it writes what it said."""
     target = (workdir / "edit_target.py").resolve()
     message = chat(base_url, model, [{"role": "user", "content": f"Write exactly this text to the file {target}: {EDIT_TEXT}"}],
-                   key, tools=[EDIT_TOOL], tool_choice="auto", **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}}))
+                   key, max_tokens=256, tools=[EDIT_TOOL], tool_choice="auto",
+                   **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}}))
     calls = [call for call in (message.get("tool_calls") or []) if isinstance(call, dict)]
     if not calls:
         return outcome(False, f"no tool call was parsed; text {str(message.get('content'))[:80]!r}")

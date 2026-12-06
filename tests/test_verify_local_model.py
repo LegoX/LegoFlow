@@ -187,3 +187,21 @@ def test_main_writes_the_report_and_fails_when_a_check_fails(tmp_path: Path, mon
     finally:
         server.shutdown()
     assert verify.main(["--base-url", url, "--profile", str(tmp_path / "absent.json")]) == 2
+
+
+def test_edit_check_allocates_enough_tokens_for_deep_paths(tmp_path: Path) -> None:
+    STATE.clear()
+    STATE["adapter_differs"] = True
+    HISTORY.clear()
+    deep_dir = tmp_path / ("very_long_segment_" * 4)
+    deep_dir.mkdir(parents=True)
+    server, url = serve()
+    try:
+        report = verify.check(url, profile(), key="not-a-key", workdir=deep_dir)
+    finally:
+        server.shutdown()
+    assert report["checks"]["edit"]["ok"]
+    tool_requests = [request for request in HISTORY if request.get("tools")]
+    logprob_requests = [request for request in HISTORY if request.get("logprobs")]
+    assert len(tool_requests) == 1 and tool_requests[0]["max_tokens"] >= 256
+    assert logprob_requests and all(request["max_tokens"] == 1 for request in logprob_requests)

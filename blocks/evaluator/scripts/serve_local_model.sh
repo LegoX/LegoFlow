@@ -38,6 +38,13 @@ set -euo pipefail
 # Under `set -x` the shell prints every argument it expands, the API key included: refuse to run traced.
 [[ "$-" != *x* ]] || { echo "ERROR: this script must not run under set -x (bash -x): it would print the API key" >&2; exit 1; }
 
+# Loopback health/verification requests must bypass any outbound HTTP proxy.
+for _host in localhost 127.0.0.1 ::1; do
+  case ",${no_proxy:-}," in *,"$_host",*) ;; *) no_proxy="${no_proxy:+${no_proxy},}${_host}" ;; esac
+  case ",${NO_PROXY:-}," in *,"$_host",*) ;; *) NO_PROXY="${NO_PROXY:+${NO_PROXY},}${_host}" ;; esac
+done
+export no_proxy NO_PROXY
+
 # ------------------------------------------------------------------------------
 # Model settings
 #
