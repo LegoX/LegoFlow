@@ -293,3 +293,27 @@ def test_the_evaluator_starts_it_only_when_configured(tmp_path):
     time.sleep(1)
     alive = subprocess.run(["pgrep", "-f", f"harbor_stall_watchdog.sh .* --job {newest} "], capture_output=True, text=True).stdout
     assert alive.strip() == "", alive
+
+
+def test_gnu_stat_does_not_crash_on_linux(world):
+    """GNU stat accepts `-c %Y` while `-f %m` writes `File: ...` before failing, which must not trigger set -u."""
+    tmp_path, job, trial = world
+    stat_bin = tmp_path / "bin" / "stat"
+    stat_bin.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"${1:-}\" == \"-c\" && \"${2:-}\" == \"%Y\" ]]; then\n"
+        "  /usr/bin/env python3 -c 'import os, sys; print(int(os.stat(sys.argv[1]).st_mtime))' \"$3\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '  File: \"%s\"\\n' \"${@: -1}\"\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    stat_bin.chmod(0o755)
+    trial("stalled__task-1", idle=True, ps=PS_IDLE)
+    proc = start(tmp_path, "--dry-run")
+    proc.wait(timeout=40)
+    stderr = proc.stderr.read() if proc.stderr else ""
+    assert "unbound variable" not in stderr and "syntax error" not in stderr, stderr
+    assert "would end agent pid(s) 169" in (job / "stall_watchdog.log").read_text()
+

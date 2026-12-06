@@ -112,12 +112,14 @@ agent_pids() {
 }
 
 newest_write() {  # newest_write <trial dir> <now>: seconds since the agent last wrote anything
-    local newest="" path
+    local newest="" path mtime=""
     for path in "$1/agent/litellm-trajectory.jsonl" "$1"/agent/*.txt "$1/trial.log"; do
         [[ -f "$path" ]] || continue
         [[ -z "$newest" || "$path" -nt "$newest" ]] && newest="$path"
     done
-    [[ -n "$newest" ]] && echo "$(( $2 - $(stat -f %m "$newest" 2>/dev/null || stat -c %Y "$newest") ))" || echo 0
+    [[ -n "$newest" ]] || { echo 0; return 0; }
+    mtime="$(stat -c %Y "$newest" 2>/dev/null || stat -f %m "$newest" 2>/dev/null || true)"
+    [[ "$mtime" =~ ^[0-9]+$ ]] && echo "$(( $2 - mtime ))" || echo 0
 }
 
 log "watchdog started: idle threshold ${IDLE_MINUTES} min, every ${INTERVAL} s$( [[ "$DRY_RUN" == 1 ]] && echo ' (dry run)')"
