@@ -102,3 +102,21 @@ def test_items_that_are_not_items_are_refused_and_the_body_asks_for_no_reasoning
     assert (seen[0]["temperature"], seen[0]["max_tokens"]) == (0.0, 8) and seen[0]["chat_template_kwargs"] == {"enable_thinking": False}
     assert seen[0]["messages"][0]["content"] == knowledge.SYSTEM and "Answer:" in seen[0]["messages"][1]["content"]
     assert knowledge.main(["--items", str(tmp_path / "absent.jsonl"), "--base-url", "http://127.0.0.1:8100/v1", "--model", "s"]) == 2
+
+
+def test_all_unanswered_items_mark_unavailable_and_exit_three_without_type_error(tmp_path: Path, monkeypatch, capsys) -> None:
+    items = tmp_path / "items.jsonl"
+    items.write_text("".join(json.dumps(item) + "\n" for item in ITEMS[:2]))
+    monkeypatch.setattr(knowledge.time, "sleep", lambda seconds: None)
+
+    def down(request, timeout):
+        raise urllib.error.URLError("endpoint down")
+
+    monkeypatch.setattr(urllib.request, "urlopen", down)
+    out = tmp_path / "down.json"
+    rc = knowledge.main(["--items", str(items), "--base-url", "http://127.0.0.1:8100/v1", "--model", "s", "--out", str(out)])
+    assert rc == 3
+    captured = capsys.readouterr()
+    assert "n/a" in captured.out
+    assert "marked unavailable" in captured.err
+    assert "counts as wrong" not in captured.err

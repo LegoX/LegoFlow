@@ -88,7 +88,7 @@ def ask(base_url: str, model: str, item: dict, key: str | None, thinking: bool) 
         except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as failure:
             if attempt == RETRIES:
                 print(f"WARNING: {item['id']} could not be asked after {RETRIES} tries ({type(failure).__name__}: {failure}); "
-                      "it counts as wrong", file=sys.stderr)
+                      "marked unavailable", file=sys.stderr)
                 return None
             time.sleep(WAIT * attempt)
     return None
@@ -132,9 +132,10 @@ def main(argv: list[str] | None = None) -> int:
         args.out.with_name(f"{args.out.stem}.answers{args.out.suffix}").write_text(
             json.dumps({key: value for key, value in report.items() if key != "answers"} | {"answers": report["answers"]},
                        indent=1) + "\n", encoding="utf-8")
-    print(f"{report['correct']} of {report['items']} items right ({report['accuracy']:.3f} of the {report['asked']} asked; "
+    acc = "n/a" if report["accuracy"] is None else f"{report['accuracy']:.3f}"
+    print(f"{report['correct']} of {report['items']} items right ({acc} of the {report['asked']} asked; "
           f"{report['unanswered']} could not be asked)")
-    return 0
+    return 3 if report["asked"] == 0 else 0
 
 
 if __name__ == "__main__":

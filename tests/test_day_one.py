@@ -199,3 +199,31 @@ def test_knowledge_is_read_in_points_paired_by_item_and_an_unasked_item_is_not_a
         audit.retention(moved(worse, range(20)), moved(items[:-1], range(19)))
     with pytest.raises(ValueError, match="knowledge answers"):
         audit.retention({"accuracy": 0.5}, [1.0, 0.0], runs=100, seed=1)
+
+
+def test_paired_audit_distinguishes_positive_gain_from_ten_pp_target_and_comparator(tmp_path: Path, capsys) -> None:
+    # +0.50 over 4 balanced repos has interval[0] > 0 AND interval[0] >= 0.10.
+    strong = audit.compare(report(candidate([1, 6, 11, 2, 7, 12, 3, 8], [])), report(BASE), runs=400, seed=3,
+                           comparator="S1 vs Old-SFT")
+    assert strong["positive_gain"] is True
+    assert strong["target_gain"] == pytest.approx(0.10)
+    assert strong["met_target"] is True
+    assert strong["comparator"] == "S1 vs Old-SFT"
+
+    # Small positive gain across 16 repos: lower bound = +1/16 = +6.25 pp (> 0, yet < +10 pp target).
+    const_base = [row(f"o__g{r}-{t}", False, 10, 1000, 100) for r in range(16) for t in range(16)]
+    const_cand = [{**entry, "solved": entry["task"].endswith("-0")} for entry in const_base]
+    mild = audit.compare(report(const_cand), report(const_base), runs=200, seed=3)
+    assert mild["success"] == "positive" and mild["positive_gain"] is True
+    assert mild["interval"] == [pytest.approx(1 / 16), pytest.approx(1 / 16)]
+    assert mild["met_target"] is False
+
+    cand_p, base_p, out_p = tmp_path / "cand.json", tmp_path / "base.json", tmp_path / "out.json"
+    cand_p.write_text(json.dumps(report(const_cand)))
+    base_p.write_text(json.dumps(report(const_base)))
+    rc = audit.main(["--candidate", str(cand_p), "--baseline", str(base_p), "--runs", "200", "--seed", "3",
+                     "--min-gain", "0.10", "--comparator", "S1 vs S0", "--out", str(out_p)])
+    assert rc == 0
+    written = json.loads(out_p.read_text())
+    assert (written["positive_gain"], written["met_target"], written["comparator"]) == (True, False, "S1 vs S0")
+    assert "S1 vs S0" in capsys.readouterr().out

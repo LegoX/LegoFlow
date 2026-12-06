@@ -49,6 +49,7 @@ SUMMARY = "Two checkpoints on the same sealed tasks, assignment by assignment, w
 COSTS = ("turns", "input_tokens", "output_tokens")
 RETENTION_FLOOR = -3.0        # points: the paired lower bound of the knowledge change must stay above this
 MIN_RUNS = 100                # fewer resamplings than these cannot place the 2.5% and 97.5% points of an interval
+TARGET_GAIN = 0.10            # +10 pp repository-cluster lower bound target for headline comparisons
 UNMEASURED = ("infra", "build")   # as efficiency_metrics names a trial where the model was never at work
 TARGETS = {"turns": 0.20, "input_tokens": 0.30, "output_tokens": 0.25}   # less of each per solve; none more per assignment
 UNANSWERED = 0.05              # more than this share of items unanswered: no reading of a change in knowledge
@@ -113,7 +114,8 @@ def ratio(candidate: dict, baseline: dict) -> dict:
     return {key: over(candidate.get(key), baseline.get(key)) for key in candidate}
 
 
-def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, audit: list[str] | None = None) -> dict:
+def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, audit: list[str] | None = None, *,
+            min_gain: float = TARGET_GAIN, comparator: str | None = None) -> dict:
     """The paired comparison of two efficiency reports over the same tasks. The interval resamples whole
     repositories: as many as the audit holds, each with the same chance and with replacement, and the difference
     is recomputed over the tasks drawn. A repository of forty losses is then one draw among the repositories, as
@@ -162,7 +164,9 @@ def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, au
             "neither": sum(1 for task in tasks if not left[task].get("solved") and not right[task].get("solved")),
             "pass_at_1": {name: (solved[name] / len(tasks) if tasks else 0.0) for name in ("candidate", "baseline")},
             "pass_at_1_interval": {name: list(wilson(solved[name], len(tasks))) for name in ("candidate", "baseline")},
-            "difference": difference, "interval": interval, "success": verdict, "runs": runs, "seed": seed,
+            "difference": difference, "interval": interval, "success": verdict,
+            "positive_gain": interval[0] > 0, "target_gain": float(min_gain),
+            "met_target": interval[0] >= float(min_gain), "comparator": comparator, "runs": runs, "seed": seed,
             "won_tasks": wins, "lost_tasks": losses, "cost": costs, "on_tasks_both_solved": joint,
             "solve_over_assignment": rates,
             "ratio": {name: ratio(costs["candidate"][name], costs["baseline"][name]) for name in ("assignment", "solve")}}
@@ -214,8 +218,8 @@ def accept(verdict: dict, knowledge: dict) -> dict:
         checks[f"{key}_per_solve"] = per_solve is not None and per_solve <= 1 - share
         checks[f"{key}_per_assignment"] = per_assignment is not None and per_assignment < 1
     checks["knowledge"] = knowledge.get("retained") is True
-    return {"schema": SCHEMA, "accepted": all(checks.values()), "checks": checks, "targets": TARGETS,
-            "floor": RETENTION_FLOOR}
+    return {"schema": SCHEMA, "accepted": all(checks.values()), "checks": checks,
+            "met_target": verdict.get("met_target"), "targets": TARGETS, "floor": RETENTION_FLOOR}
 
 
 
@@ -231,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--accept-knowledge", type=Path, help="that child's knowledge verdict")
     parser.add_argument("--runs", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--min-gain", type=float, default=TARGET_GAIN, help="target lower-bound gain in pass@1 (default 0.10)")
+    parser.add_argument("--comparator", default=None, help="optional label naming the paired comparison")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     try:
@@ -243,7 +249,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.candidate and args.baseline:
             verdict = compare(json.loads(args.candidate.read_text(encoding="utf-8")),
                               json.loads(args.baseline.read_text(encoding="utf-8")), args.runs, args.seed,
-                              read_names(args.audit) if args.audit else None)
+                              read_names(args.audit) if args.audit else None,
+                              min_gain=args.min_gain, comparator=args.comparator)
         else:
             print("ERROR: give --candidate and --baseline, or --knowledge and --knowledge-baseline, or --accept and "
                   "--accept-knowledge", file=sys.stderr)
@@ -258,9 +265,13 @@ def main(argv: list[str] | None = None) -> int:
             f"{name} {'met' if met else 'not met'}" for name, met in verdict["checks"].items()))
         return 0 if verdict["accepted"] else 1
     if "pass_at_1" in verdict:
-        print(f"{verdict['tasks']} tasks over {verdict['repositories']} repositories: {verdict['wins']} won, {verdict['losses']} lost; "
-              f"pass@1 {verdict['pass_at_1']['candidate']:.3f} against {verdict['pass_at_1']['baseline']:.3f}; "
-              f"difference {verdict['difference']:+.3f}, interval {verdict['interval']}: {verdict['success']}")
+        comp = f" [{verdict['comparator']}]" if verdict.get("comparator") else ""
+        print(f"{verdict['tasks']} tasks over {verdict['repositories']} repositories{comp}: {verdict['wins']} won, "
+              f"{verdict['losses']} lost; pass@1 {verdict['pass_at_1']['candidate']:.3f} against "
+              f"{verdict['pass_at_1']['baseline']:.3f}; difference {verdict['difference']:+.3f}, "
+              f"interval {verdict['interval']}: {verdict['success']} "
+              f"(target +{verdict.get('target_gain', TARGET_GAIN) * 100:.0f}pp "
+              f"{'met' if verdict.get('met_target') else 'not met'})")
     else:
         print(f"knowledge over {verdict['items']} items: {verdict['change']:+.2f} points, interval {verdict['interval']}; "
               f"{'retained' if verdict['retained'] else 'NOT retained'} (floor {RETENTION_FLOOR})")
