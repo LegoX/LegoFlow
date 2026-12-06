@@ -12,13 +12,14 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from test_decision_windows import Chars  # noqa: E402  (a tokenizer that makes one token a character)
-from test_probe_agent import Box  # noqa: E402  (the same stand-in the probe and handoff tests use)
+from test_probe_agent import GIT, Box  # noqa: E402  (the same stand-in the probe and handoff tests use)
 
 
 def load(name: str):
@@ -284,3 +285,40 @@ def test_handoff_prefix_solved_by_student_and_per_action_step_deltas(tmp_path: P
     history = certify.history_of(cert, ["student", "student"])
     assert (history[0]["edited"], history[0]["overwrites"]) == (["a.py"], ["a.py"])
     assert (history[1]["edited"], history[1]["overwrites"]) == (["b.py"], [])
+
+
+def test_finish_lesson_emitted_only_after_confirmed_post_edit_check_or_observed_finish(tmp_path: Path) -> None:
+    events_obs = [event(1, "cat a.py"), event(2, 'printf "x = 3\\n" > a.py', edit=True),
+                  {"call": 3, "actor": "student", "attempted": True, "parsed": True, "executed": True,
+                   "legal_edit": False, "tool": "finish", "command": None, "observation": None, "files": [], "note": "finish"}]
+    trial_obs = trial_at(tmp_path / "obs", "a-task", events_obs)
+    record_obs, _ = certify_trial(tmp_path / "obs", trial_obs)
+    assert [lesson["kind"] for lesson in record_obs["lessons"]] == ["localization", "repair", "finish"]
+    lines_obs = making.lines_of(record_obs, Chars(), 4096, "collector", "active")
+    finish_lines = [line for line in lines_obs if line["lesson"] == "finish"]
+    assert len(finish_lines) == 1
+    assert finish_lines[0]["messages"][-1]["tool_calls"][0]["function"]["name"] == "finish"
+
+    box_chk = Box(tmp_path / "chk" / "box")
+    (box_chk.root / "app" / "test_a.py").write_text(
+        "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(open('a.py').read().strip(), 'x = 3')\n"
+    )
+    subprocess.run([*GIT, "-C", str(box_chk.root / "app"), "add", "test_a.py"], check=True, capture_output=True)
+    subprocess.run([*GIT, "-C", str(box_chk.root / "app"), "commit", "-qm", "test"], check=True, capture_output=True)
+    events_chk = [event(1, "cat a.py"), event(2, 'printf "x = 3\\n" > a.py', edit=True),
+                  event(3, f"{sys.executable} -m unittest")]
+    trial_chk = trial_at(tmp_path / "chk", "a-task", events_chk)
+    runs_chk = box_chk.root / "tmp" / "test-runs"
+    task_at(tmp_path / "chk", box_chk, runs_chk)
+    mapping_chk = tmp_path / "chk" / "map.json"
+    mapping_chk.write_text(json.dumps({"a-task": str(trial_chk)}))
+    made = object.__new__(certify.CertifyAgent)
+    made.logs_dir, made._cut, made._map_path, made._map_error = box_chk.root / "trial" / "agent", True, str(mapping_chk), None
+    made._trials = {"a-task": str(trial_chk)}
+    asyncio.run(made.run("Make a.py print three.", box_chk, None))
+    record_chk = json.loads((made.logs_dir / "lesson.json").read_text())
+    assert "finish" in [lesson["kind"] for lesson in record_chk["lessons"]]
+    finish_chk = [line for line in making.lines_of(record_chk, Chars(), 4096, "collector", "active") if line["lesson"] == "finish"]
+    assert len(finish_chk) == 1
+    assert any(m.get("role") == "assistant" and "unittest" in str(m["tool_calls"][0]["function"]["arguments"].get("command") or "")
+               for m in finish_chk[0]["messages"][:-1])

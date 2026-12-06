@@ -180,25 +180,32 @@ def compare(selections: dict[str, dict]) -> dict:
             "selected": kept, "unused_supply": {key: value for key, value in unused.items() if value}, "unique": unique}
 
 
-def bootstrap(lessons: list[dict], protected: set[str], repositories: set[str], seed: int) -> dict:
-    """The first training's lessons: distinct teacher repairs, 32 where the supply allows, and at least 16 over
-    8 repositories."""
+def bootstrap(lessons: list[dict], protected: set[str], repositories: set[str], seed: int,
+              target: int = BOOTSTRAP["target"]) -> dict:
+    """The first training's lessons: distinct eligible teacher actions across passing teacher tasks (32 tasks where
+    the supply allows, and at least 16 over 8 repositories)."""
     teacher = [window for window in lessons if window["sibling"] == "teacher_only" and window["source"] == "inherited"
                and window.get("certified") and int(window.get("labels") or 0) > 0
                and window["task"] not in protected and repository_of(window["task"]) not in repositories]
-    by_task: dict[str, dict] = {}
-    for window in teacher:
-        if window.get("lesson") == "repair" and window.get("final"):
-            by_task.setdefault(window["task"], window)   # the action that reached the first passing state, once a task
-    tasks = sorted(by_task)
+    qualified = {window["task"] for window in teacher if window.get("lesson") == "repair" and window.get("final")}
+    tasks = sorted(qualified)
     repos = {repository_of(task) for task in tasks}
     if len(tasks) < BOOTSTRAP["min_tasks"] or len(repos) < BOOTSTRAP["min_repos"]:
         raise ValueError(f"the bootstrap needs {BOOTSTRAP['min_tasks']} distinct teacher repairs over "
                          f"{BOOTSTRAP['min_repos']} repositories; the supply holds {len(tasks)} over {len(repos)}")
     random.Random(f"{seed}|bootstrap").shuffle(tasks)
-    chosen = [by_task[task] for task in sorted(tasks[:BOOTSTRAP["target"]])]
+    selected_tasks = set(tasks[:target])
+    deduped: dict[tuple[str, str], dict] = {}
+    for window in teacher:
+        if window["task"] not in selected_tasks:
+            continue
+        key = lesson_key(window)
+        if key not in deduped or int(window["labels"]) > int(deduped[key]["labels"]):
+            deduped[key] = window
+    chosen = sorted(deduped.values(), key=lambda w: (w["task"], int(w.get("target") or 0), str(w.get("id") or "")))
     return {"schema": SCHEMA, "sibling": "bootstrap", "selected": chosen, "ok": True,
-            "target_met": len(tasks) >= BOOTSTRAP["target"], "unique": counts(chosen), "refused": len(lessons) - len(teacher)}
+            "target_met": len(tasks) >= BOOTSTRAP["target"], "unique": counts(chosen),
+            "refused": len(lessons) - len(teacher)}
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

@@ -172,7 +172,7 @@ async def source_state(environment, root: str, base: str = "HEAD", present: list
     _, changed, _ = await git(environment, root, "diff", "--name-only", "-z", base)
     files = names(changed)
     for name in await untracked(environment, root):
-        if name in (present or ()):
+        if name in (present or ()) or not is_source(name):
             continue
         patch += (await git(environment, root, "diff", "--no-index", "--binary", "--", "/dev/null", name))[1]
         files.append(name)
@@ -249,7 +249,7 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
         leaves the tree different from how it found it (`before` is the tree before the first call)."""
         for call in range(1, self._max_calls + 1):
             event = {"call": call, "actor": self._actor, "attempted": True, "parsed": False, "executed": False,
-                     "legal_edit": False, "command": None, "observation": None, "files": [], "seconds": 0.0,
+                     "legal_edit": False, "tool": None, "command": None, "observation": None, "files": [], "seconds": 0.0,
                      "usage": None, "note": None}
             started = time.monotonic()
             record["events"].append(event)
@@ -274,11 +274,11 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
                 event["note"] = problem
                 observation = f"error: {problem}"
             elif tool == "finish":
-                event.update(parsed=True, executed=True, note="finish")
+                event.update(parsed=True, executed=True, tool="finish", note="finish")
                 break
             elif tool == "shell" and str((arguments or {}).get("command") or "").strip():
                 command = str(arguments["command"]).strip()
-                event.update(parsed=True, command=command)
+                event.update(parsed=True, tool="shell", command=command)
                 if len(calls) > 1:
                     event["note"] = f"only the first of {len(calls)} calls was run"
                 try:

@@ -53,7 +53,8 @@ def reproduces(again: dict, kept: list[dict], passing: str | None) -> bool:
     return last is not None and last["sha256"] == passing and (not again.get("scored", True) or last["reward"] == 1.0)
 
 
-def compact(history: list[dict], certificate: dict, provenance: dict, replayer=None) -> dict:
+def compact(history: list[dict], certificate: dict, provenance: dict, replayer=None, *,
+            finish_after: int | None = None, finish_actor: str | None = None) -> dict:
     """The lessons a rollout still teaches, with what was kept and why the rest went."""
     report: dict = {"schema": SCHEMA, "lessons": [], "kept": [], "dropped": [], "history": [],
                     "required_evidence": {}, "reason": None, "reasoning_dropped": 0}
@@ -70,11 +71,17 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
         raise ValueError("a history's events are numbered 1, 2, 3 ... with no gap")
     if first > len(events):
         raise ValueError(f"the certificate's first pass is at event {first}; the history has {len(events)}")
-    report["dropped"] += [{"id": event["id"], "why": AFTER_PASS} for event in events if event["index"] > first]
+    mutated_after = [int(state.get("index") or 0) for state in certificate.get("states", []) if int(state.get("index") or 0) > first]
+    effective_finish = (finish_after if finish_after is not None and first <= finish_after <= len(events)
+                        and not any(idx <= finish_after for idx in mutated_after) else None)
+    cutoff = effective_finish if effective_finish is not None else first
+    report["dropped"] += [{"id": event["id"], "why": AFTER_PASS} for event in events if event["index"] > cutoff]
     kept = [event for event in events if event["index"] <= first]
+    post_checks = [event for event in events if first < event["index"] <= cutoff] if effective_finish is not None else []
     edited = sorted({path for state in certificate.get("states", []) if state.get("index", 0) <= first
                      for path in state.get("files") or []})
     passing = next((state.get("sha256") for state in certificate.get("states", []) if state.get("index") == first), None)
+
     def touches(event: dict, path: str) -> bool:
         """Whether an event named an edited path: in what it was told to do, or in what it was shown."""
         return path in str(event.get("observation") or "") or path in str((event.get("replay") or {}).get("command") or "")
@@ -97,14 +104,20 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
         if reproduces(again, trial, passing):
             kept = trial
             report["dropped"].insert(0, {"id": event["id"], "why": UNNEEDED})
-    evidence_until = max(required, default=kept[0]["index"])
-    for kind, chosen in (("localization", [event for event in kept if event["index"] <= evidence_until]),
-                         ("repair", [event for event in kept if event["index"] >= evidence_until])):
+    first_edit = min((event["index"] for event in kept if event.get("edited")), default=None)
+    repair_start = min([first_edit, *required]) if first_edit is not None else min(required, default=kept[0]["index"])
+    loc_candidates = [idx for idx in required if first_edit is None or idx < first_edit]
+    loc_end = (max(loc_candidates) if loc_candidates
+               else (kept[0]["index"] if first_edit is None or kept[0]["index"] < first_edit else None))
+    loc_events = [event for event in kept if loc_end is not None and event["index"] <= loc_end]
+    repair_events = [event for event in kept if event["index"] >= repair_start]
+    for kind, chosen in (("localization", loc_events), ("repair", repair_events)):
         if chosen:
             report["lessons"].append({"kind": kind, "events": [event["id"] for event in chosen],
                                       "actors": sorted({str(event.get("actor")) for event in chosen})})
-    report["kept"] = [event["id"] for event in kept]
-    for event in kept:                               # the public history only: the call, and what it showed
+    emitted_events = kept + post_checks
+    report["kept"] = [event["id"] for event in emitted_events]
+    for event in emitted_events:                     # the public history only: the call, and what it showed
         if event.get("reasoning"):
             report["reasoning_dropped"] += 1
         # The student's harness has a shell tool and a finish: a write is taught as the command that writes.
@@ -116,9 +129,25 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
                      "actor": str(event.get("actor") or "teacher"), "event": event["id"]}
         if event.get("edited"):
             assistant["edited"] = list(event["edited"])         # what that call changed, for the window builder
-        if event.get("overwrites"):
-            assistant["overwrites"] = list(event["overwrites"])  # which of them existed before
+            if event.get("overwrites") is not None:
+                assistant["overwrites"] = list(event["overwrites"])  # empty list marks a newly created file
         report["history"] += [assistant,
                               {"role": "tool", "tool_call_id": call, "content": str(event.get("observation") or ""),
                                "event": event["id"]}]
+    if effective_finish is not None:
+        finish_id = "call-finish"
+        actor = finish_actor or str((post_checks[-1] if post_checks else kept[-1]).get("actor") or "teacher")
+        report["history"].append({
+            "role": "assistant",
+            "tool_calls": [{"id": finish_id, "type": "function",
+                            "function": {"name": "finish", "arguments": {}}}],
+            "actor": actor,
+            "event": finish_id,
+        })
+        finish_prefix = repair_events + post_checks
+        report["lessons"].append({
+            "kind": "finish",
+            "events": [event["id"] for event in finish_prefix] + [finish_id],
+            "actors": sorted({str(event.get("actor")) for event in finish_prefix} | {actor}),
+        })
     return report

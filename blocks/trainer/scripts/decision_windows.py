@@ -145,13 +145,14 @@ def edited_by(message: dict) -> list[str]:
 
 
 def named(window: list[dict], before: int, path: str) -> bool:
-    """Whether the window shows a path: a call before the target named it and the result of that call is inside
-    the window too. A call whose result fell out shows nothing, and neither does a path merely named by a later
-    call."""
+    """Whether the window shows a path: a call before the target named it or its output named it, and the result
+    of that call is inside the window too. A call whose result fell out shows nothing, and neither does a path
+    merely named by a later call."""
     for index in range(before - 1):
         message, following = window[index], window[index + 1]
         if message.get("role") == "assistant" and following.get("role") == "tool" \
-                and any(path in str(function.get("arguments") or "") for function in targets_of(message)):
+                and (any(path in str(function.get("arguments") or "") for function in targets_of(message))
+                     or path in str(following.get("content") or "")):
             return True
     return False
 

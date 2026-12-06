@@ -148,6 +148,8 @@ def lines_of(record: dict, tokenizer, cutoff: int, source: str, sibling: str) ->
         for position, message in enumerate(kept):
             if message.get("role") != "assistant" or message.get("actor") != actor:
                 continue                              # shown, not taught: another actor's action, or a tool's answer
+            if taught["kind"] == "finish" and message.get("event") != taught["events"][-1]:
+                continue                              # earlier shell turns are supervised by localization/repair alone
             messages = opening + kept[:position + 1]
             decision = windows.decide(tokenizer, messages, TOOL_SCHEMA, cutoff, boundary=len(messages) - 1)
             if decision["rejected"] or len(decision["windows"]) != 1:

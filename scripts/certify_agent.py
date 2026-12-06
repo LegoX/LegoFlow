@@ -29,6 +29,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -105,6 +106,48 @@ def events_of(calls: list[dict]) -> list[dict]:
     return events
 
 
+def finish_position(record: dict) -> int | None:
+    """Count executed shell commands before an observed `finish` call, or None when absent."""
+    count = 0
+    for event in record.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("tool") == "finish" or event.get("note") == "finish":
+            return count
+        if event.get("executed") and str(event.get("command") or "").strip():
+            count += 1
+    return None
+
+
+VERIFICATION_RE = re.compile(
+    r"(?:^|[;&|(\s])(?:\S*/)?(?:python(?:3(?:\.\d+)?)?\s+-m\s+(?:pytest|unittest)|pytest|py\.test|nosetests|tox|"
+    r"go\s+test|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|mvn\s+test|rspec)\b"
+)
+
+
+def finish_target(certificate: dict, actions: dict) -> tuple[int | None, str | None]:
+    """Select the post-pass position for `finish({})` supervision: observed finish or verified post-edit check."""
+    first = certificate.get("first_pass")
+    if certificate.get("confirmed") is not True or first is None:
+        return None, None
+    first = int(first)
+    mutated = {int(state.get("index") or 0) for state in certificate.get("states") or []
+               if int(state.get("index") or 0) > first}
+    observed = actions.get("finish_after")
+    if observed is not None and first <= int(observed) <= len(certificate["events"]) \
+            and not any(idx <= int(observed) for idx in mutated):
+        return int(observed), actions.get("finish_actor") or actions.get("solver")
+    exit_codes = certificate.get("exit_codes") or {}
+    for idx in range(first + 1, len(certificate["events"]) + 1):
+        if idx in mutated:
+            break
+        ev = certificate["events"][idx - 1]
+        if ev.get("kind") == "shell" and VERIFICATION_RE.search(str(ev.get("command") or "")) and exit_codes.get(idx) == 0:
+            actors = actions.get("actors") or []
+            return idx, actors[idx - 1] if idx <= len(actors) else actions.get("solver")
+    return None, None
+
+
 def actions_of(trial: Path) -> dict:
     """A trial's actions as neutral events, who made each, where the teacher's part begins (None when there is none),
     the commands when they come from a probe's or a handoff's record (None when they come from a transcript the
@@ -114,6 +157,7 @@ def actions_of(trial: Path) -> dict:
     if handoff_record.is_file():
         record = json.loads(handoff_record.read_text(encoding="utf-8"))
         commands: list[str] = []
+        probed: dict | None = None
         continued = bool(record.get("continued") and (record.get("snapshot") or {}).get("trial"))
         if continued:
             probed = json.loads((Path(str(record["snapshot"]["trial"])) / "agent" / "probe.json").read_text(encoding="utf-8"))
@@ -121,20 +165,24 @@ def actions_of(trial: Path) -> dict:
         boundary = len(commands)
         commands += [event["command"] for event in ran(record)]
         teacher = any(event.get("executed") for event in ran(record))
+        obs = finish_position(record) if teacher else (finish_position(probed) if probed else None)
+        finish_after = (boundary + obs) if (obs is not None and teacher) else obs
+        finish_actor = "teacher" if (obs is not None and teacher) else ("student" if obs is not None else None)
         return {"events": [{"kind": "shell", "command": command} for command in commands],
                 "actors": ["student"] * boundary + ["teacher"] * (len(commands) - boundary),
                 "boundary": boundary if (continued and teacher) else None, "commands": commands, "kind": "handoff",
-                "continued": continued, "solver": "student" if (continued and not teacher) else "teacher", "workdir": None}
+                "continued": continued, "solver": "student" if (continued and not teacher) else "teacher",
+                "workdir": None, "finish_after": finish_after, "finish_actor": finish_actor}
     if probe_record.is_file():
         record = json.loads(probe_record.read_text(encoding="utf-8"))
         commands = [event["command"] for event in ran(record)]
         actor = str(record.get("actor") or "student")        # a teacher works in the same harness, and says so
         return {"events": [{"kind": "shell", "command": command} for command in commands], "actors": [actor] * len(commands),
                 "boundary": None, "commands": commands, "kind": "probe", "continued": False, "solver": actor,
-                "workdir": record.get("workdir")}
+                "workdir": record.get("workdir"), "finish_after": finish_position(record), "finish_actor": actor}
     events = events_of(progress.calls_with_tokens(trial))
     return {"events": events, "actors": ["teacher"] * len(events), "boundary": None, "commands": None, "kind": "transcript",
-            "continued": False, "solver": "teacher", "workdir": None}
+            "continued": False, "solver": "teacher", "workdir": None, "finish_after": None, "finish_actor": None}
 
 
 def history_of(certificate: dict, actors: list[str]) -> list[dict]:
@@ -246,8 +294,16 @@ class CertifyAgent(BaseAgent):                       # type: ignore[misc,valid-t
                     return asyncio.run_coroutine_threadsafe(
                         protocol.replay(trial_events, environment, root, None, workdir=workdir), loop).result()
 
-                report = await asyncio.to_thread(lesson.compact, history_of(certificate, actors), certificate,
-                                                 record["provenance"], replayer if self._cut else None)
+                finish_after, finish_actor = finish_target(certificate, actions)
+                report = await asyncio.to_thread(
+                    lesson.compact,
+                    history_of(certificate, actors),
+                    certificate,
+                    record["provenance"],
+                    replayer if self._cut else None,
+                    finish_after=finish_after,
+                    finish_actor=finish_actor,
+                )
                 await protocol.reset(environment, root, certificate["base"], certificate["present"])
                 record.update({key: report[key] for key in ("lessons", "history", "kept", "dropped", "reason", "required_evidence",
                                                             "reasoning_dropped")})

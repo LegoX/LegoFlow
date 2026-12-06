@@ -147,3 +147,49 @@ def test_a_lesson_s_calls_are_the_student_s_tools_and_a_replay_that_cannot_be_ha
     assert kept["kept"] == [101, 102, 103, 104]                                   # a replay that cannot be had drops nothing
     bare = {**certificate, "states": [{"index": 4, "sha256": "f" * 64, "reward": 1.0}]}    # no files, no note
     assert compact.compact(history, bare, {"leaked": False})["required_evidence"] == {}
+
+
+def test_multifile_repair_preserves_full_prefix_newly_created_files_and_finish_target() -> None:
+    events = [
+        {"kind": "shell", "command": "grep -rn bug a.py"},
+        {"kind": "write", "path": "a.py", "content": "x = 2\n"},
+        {"kind": "shell", "command": "grep -rn helper b.py"},
+        {"kind": "write", "path": "b.py", "content": "y = 3\n"},
+        {"kind": "shell", "command": "pytest -q"},
+    ]
+    certificate = {
+        "schema": "legoflow.replay_certificate.v1",
+        "first_pass": 4,
+        "confirmed": True,
+        "events": events,
+        "states": [
+            {"index": 2, "sha256": "a" * 64, "files": ["a.py"], "overwrites": ["a.py"],
+             "step_files": ["a.py"], "step_overwrites": ["a.py"], "reward": 0.0},
+            {"index": 4, "sha256": "b" * 64, "files": ["a.py", "b.py"], "overwrites": ["a.py"],
+             "step_files": ["b.py"], "step_overwrites": [], "reward": 1.0},
+        ],
+        "observations": {1: "a.py:1", 2: "(no output)", 3: "b.py?", 4: "(no output)", 5: "1 passed\n(exit status 0)"},
+    }
+    history = [
+        {"id": 101, "index": 1, "actor": "teacher", "replay": events[0], "observation": certificate["observations"][1],
+         "edited": [], "overwrites": [], "reasoning": None},
+        {"id": 102, "index": 2, "actor": "teacher", "replay": events[1], "observation": certificate["observations"][2],
+         "edited": ["a.py"], "overwrites": ["a.py"], "reasoning": None},
+        {"id": 103, "index": 3, "actor": "teacher", "replay": events[2], "observation": certificate["observations"][3],
+         "edited": [], "overwrites": [], "reasoning": None},
+        {"id": 104, "index": 4, "actor": "teacher", "replay": events[3], "observation": certificate["observations"][4],
+         "edited": ["b.py"], "overwrites": [], "reasoning": None},
+        {"id": 105, "index": 5, "actor": "teacher", "replay": events[4], "observation": certificate["observations"][5],
+         "edited": [], "overwrites": [], "reasoning": None},
+    ]
+    report = compact.compact(history, certificate, {"leaked": False, "noop": False}, finish_after=5, finish_actor="teacher")
+    by_kind = {item["kind"]: item["events"] for item in report["lessons"]}
+    assert by_kind["localization"] == [101]
+    assert by_kind["repair"] == [101, 102, 103, 104]
+    assert by_kind["finish"][:5] == [101, 102, 103, 104, 105]
+    finish_id = by_kind["finish"][-1]
+    assistants = [m for m in report["history"] if m["role"] == "assistant"]
+    b_edit = next(m for m in assistants if m["event"] == 104)
+    assert "overwrites" in b_edit and b_edit["overwrites"] == []
+    finish_msg = assistants[-1]
+    assert finish_msg["event"] == finish_id and finish_msg["tool_calls"][0]["function"] == {"name": "finish", "arguments": {}}

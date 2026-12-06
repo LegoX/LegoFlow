@@ -134,3 +134,24 @@ def test_main_selects_compares_and_bootstraps(tmp_path: Path) -> None:
     assert json.loads(compared.read_text())["mode"] == "matched"
     assert select.main(["bootstrap", "--lessons", str(lessons), "--out", str(tmp_path / "boot.json")]) == 2   # no teacher lessons
     assert select.main(["select", *base, "--sibling", "nobody", "--out", str(active)]) == 2
+
+
+def test_bootstrap_keeps_all_distinct_certified_actions_for_selected_tasks() -> None:
+    teacher = []
+    for index in range(18):
+        task = f"o__r{index % 8}-{index // 8 + 1}"
+        teacher.append({**lesson(task, "inherited", "teacher_only", content=f"loc-{index}", labels=300),
+                        "lesson": "localization", "final": True, "target": 2})
+        teacher.append({**lesson(task, "inherited", "teacher_only", content=f"edit-{index}", labels=500),
+                        "lesson": "repair", "final": False, "target": 4})
+        teacher.append({**lesson(task, "inherited", "teacher_only", content=f"rep-{index}", labels=400),
+                        "lesson": "repair", "final": True, "target": 6})
+        teacher.append({**lesson(task, "inherited", "teacher_only", content=f"fin-{index}", labels=100),
+                        "lesson": "finish", "final": True, "target": 8})
+    # Task without a passing repair must not qualify even with localization:
+    teacher.append({**lesson("o__no-pass-1", "inherited", "teacher_only", content="only-loc", labels=200),
+                    "lesson": "localization", "final": True, "target": 2})
+    boot = select.bootstrap(teacher, set(), set(), 1)
+    assert boot["unique"]["tasks"] == 18
+    assert boot["unique"]["lessons"] == 18 * 4
+    assert "o__no-pass-1" not in {w["task"] for w in boot["selected"]}

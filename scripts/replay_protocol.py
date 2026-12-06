@@ -252,7 +252,8 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
     the tree's states are named by their hash and never scored (`scored` is False), which is what a cut is checked
     with. `events` in the certificate are the events as they were applied, an edit as the write it became."""
     certificate: dict = {"schema": SCHEMA, "states": [], "first_pass": None, "certified_up_to": 0, "scored": score is not None,
-                         "barrier": None, "confirmed": None, "confirmation": None, "observations": {}, "events": []}
+                         "barrier": None, "confirmed": None, "confirmation": None, "observations": {}, "exit_codes": {},
+                         "events": []}
     present = await probe.untracked(environment, root)
     certificate["base"] = (await git(environment, root, "rev-parse", "HEAD"))[1].strip() or "HEAD"   # where the replay started
     certificate["present"], certificate["workdir"] = present, workdir or root
@@ -271,6 +272,7 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
         shown = await environment.exec(command=f"cd {shlex.quote(workdir or root)} && {command}", user="root", timeout_sec=600)
         certificate["certified_up_to"] = index
         certificate["observations"][index] = probe.bounded((shown.stdout or "") + (shown.stderr or ""))
+        certificate["exit_codes"][index] = shown.return_code
         state = await probe.source_state(environment, root, certificate["base"], present)
         if not state["changed"]:
             prev_hashes = {}

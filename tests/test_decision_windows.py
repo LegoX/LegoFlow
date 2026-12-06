@@ -193,6 +193,27 @@ def test_a_window_that_is_only_the_task_and_the_action_tells_a_new_file_from_one
     assert [(span["index"], span["in_window"]) for span in window["spans"]] == [(0, 0), (4, 2)]   # the conversation is not renumbered
     assert windows.target_of(window) == 4 and messages[windows.target_of(window)]["tool_calls"][0]["id"] == "t1"
     assert windows.edited_by(call("shell", {"command": "cat a.py > /dev/null; echo x 2> /dev/stderr"}, "c")) == []
+
+
+def test_search_tool_output_naming_edited_file_satisfies_evidence_while_unseen_file_fails() -> None:
+    search_call = call("shell", {"command": "grep -rn 'add(' src/"}, "s1")
+    search_tool = tool("s1", "src/math/calc.py:12:def add(a, b):\n")
+    edit_call = {**call("shell", {"command": "python3 -c \"open('src/math/calc.py','w').write('ok')\""}, "t1"),
+                 "edited": ["src/math/calc.py"], "overwrites": ["src/math/calc.py"]}
+    messages = [{"role": "system", "content": "Fix."},
+                {"role": "user", "content": "Addition is wrong."},
+                search_call, search_tool, edit_call]
+    ok_report = windows.decide(Chars(), messages, TOOLS, cutoff_len=4096, boundary=4)
+    assert ok_report["rejected"] == [] and len(ok_report["windows"]) == 1
+
+    # Editing an untouched path never named in calls, outputs, or task still rejects with NO_EVIDENCE.
+    unseen_edit = {**call("shell", {"command": "echo x > src/math/other.py"}, "t2"),
+                   "edited": ["src/math/other.py"], "overwrites": ["src/math/other.py"]}
+    bad_messages = [{"role": "system", "content": "Fix."},
+                    {"role": "user", "content": "Addition is wrong."},
+                    search_call, search_tool, unseen_edit]
+    bad_report = windows.decide(Chars(), bad_messages, TOOLS, cutoff_len=4096, boundary=4)
+    assert [(item["event"], item["reason"]) for item in bad_report["rejected"]] == [("t2", windows.NO_EVIDENCE)]
     assert windows.edited_by({**call("shell", {"command": "true"}, "c"), "tool_calls": [{"id": "c", "type": "function", "function": {
         "name": "shell", "arguments": {"command": "printf x > b.py"}}}]}) == ["b.py"]                # arguments as a mapping
     assert windows.overwritten_by(call("write_file", {"path": "a.py", "content": "x"}, "c")) == ["a.py"]   # not said: taken as there
