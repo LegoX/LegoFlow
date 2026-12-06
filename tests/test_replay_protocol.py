@@ -204,3 +204,50 @@ def test_replay_tracks_committed_staged_and_step_delta_edits(tmp_path: Path) -> 
     assert [state["step_overwrites"] for state in certificate["states"]] == [["a.py"], [], ["a.py"]]
     assert (box.root / "app" / "a.py").read_text() == "x = 3\n"
     assert (box.root / "app" / "b.py").read_text() == "b = 1\n"
+
+
+def test_isolated_score_and_reset_batch_many_ignored_files_in_constant_execs(tmp_path: Path) -> None:
+    box = Box(tmp_path / "box")
+    app = box.root / "app"
+    (app / ".gitignore").write_text("node_modules/\n")
+    mods = app / "node_modules"
+    mods.mkdir()
+    for i in range(300):
+        (mods / f"pkg_{i}.js").write_text(f"module.exports = {i};\n")
+    present_file = app / "present_untracked.txt"
+    present_file.write_text("original\n")
+    gone_present = app / "already_deleted.txt"
+    empty_dirs = [app / f"empty_{i}" for i in range(20)]
+    for d in empty_dirs:
+        d.mkdir()
+    subprocess.run([*GIT, "-C", str(app), "add", ".gitignore"], check=True, capture_output=True)
+    subprocess.run([*GIT, "-C", str(app), "commit", "-qm", "ignore node_modules"], check=True, capture_output=True)
+
+    async def score_mutating(environment) -> tuple[float | None, str | None]:
+        (mods / "pkg_0.js").write_text("corrupted\n")
+        (mods / "pkg_1.js").unlink()
+        for i in range(50):
+            (mods / f"test_artifact_{i}.tmp").write_text("leftover\n")
+        return 0.0, None
+
+    box.commands.clear()
+    reward, _ = asyncio.run(
+        protocol.isolated_score(box, str(box.root / "app"), score_mutating, "", [present_file.name, gone_present.name])
+    )
+    isolated_execs = len(box.commands)
+    assert reward == 0.0
+    assert isolated_execs < 20
+    assert (mods / "pkg_0.js").read_text() == "module.exports = 0;\n"
+    assert (mods / "pkg_1.js").read_text() == "module.exports = 1;\n"
+    assert (mods / "pkg_299.js").read_text() == "module.exports = 299;\n"
+    assert present_file.read_text() == "original\n"
+    assert not any((mods / f"test_artifact_{i}.tmp").exists() for i in range(50))
+    assert all(d.is_dir() for d in empty_dirs)
+
+    present_list = [f"node_modules/pkg_{i}.js" for i in range(300)] + ["already_deleted.txt"]
+    box.commands.clear()
+    asyncio.run(protocol.reset(box, str(box.root / "app"), present=present_list))
+    reset_execs = len(box.commands)
+    assert reset_execs < 10
+    assert (mods / "pkg_0.js").read_text() == "module.exports = 0;\n"
+    assert (mods / "pkg_299.js").read_text() == "module.exports = 299;\n"

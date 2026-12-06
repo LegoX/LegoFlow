@@ -91,14 +91,20 @@ async def put(environment, target: str, text: str) -> None:
 
 
 async def stash(environment, root: str, kept: list[str]) -> str:
-    """Copy the files that must outlive a scoring (`kept`) into an archive without moving them: the tests may still
-    need them where they are. Say where the archive is."""
+    """Copy the existing files among `kept` into an archive without moving them: the tests may still need them
+    where they are. Say where the archive is (empty when `kept` is empty)."""
     if not kept:
         return ""
-    listing, archive = f"{STASH}.list", f"{STASH}.tar"
-    await put(environment, listing, "".join(f"{name}\0" for name in kept))      # one a line will not do: a name may hold a newline
-    await environment.exec(command=f"tar -C {shlex.quote(root)} -cf {archive} --null -T {listing} 2>/dev/null || true", user="root")
-    await environment.exec(command=f"rm -f {shlex.quote(listing)}", user="root")
+    raw_list, existing_list, archive = f"{STASH}.raw", f"{STASH}.list", f"{STASH}.tar"
+    await put(environment, raw_list, "".join(f"{name}\0" for name in kept))      # one a line will not do: a name may hold a newline
+    cmd = (
+        'bash -c \'cd "$1" && { while IFS= read -r -d "" f; do '
+        'if [ -e "$f" ] || [ -L "$f" ]; then printf "%s\\0" "$f"; fi; done < "$2" > "$3"; '
+        'if [ -s "$3" ]; then tar -cf "$4" --null -T "$3" 2>/dev/null || true; else rm -f "$4"; fi; '
+        'rm -f "$2" "$3"; }\' _ '
+        f"{shlex.quote(root)} {shlex.quote(raw_list)} {shlex.quote(existing_list)} {shlex.quote(archive)}"
+    )
+    await environment.exec(command=cmd, user="root")
     return archive
 
 
@@ -119,23 +125,33 @@ async def isolated_score(environment, root: str, score, patch: str, present: lis
                                        user="root")
         return [line for line in (shown.stdout or "").splitlines() if line.strip()]
 
-    async def exists(name: str) -> bool:
-        return (await environment.exec(command=f"test -e {shlex.quote(str(Path(root) / name))}", user="root")).return_code == 0
-
     ignored, emptied = await listing("--ignored", "--exclude-standard"), await empty_directories()
-    kept = [name for name in sorted(set(present or ()) | ignored) if await exists(name)]
-    archive = await stash(environment, root, kept)
+    archive = await stash(environment, root, sorted(set(present or ()) | ignored))
     reward, note = await score(environment)
-    for name in sorted(await listing("--ignored", "--exclude-standard") - ignored):   # what the tests made that git ignores
-        await environment.exec(command=f"rm -f {shlex.quote(str(Path(root) / name))}", user="root")
+    created_ignored = sorted(await listing("--ignored", "--exclude-standard") - ignored)   # what the tests made that git ignores
+    if created_ignored:
+        rm_list = f"{STASH}.rm"
+        await put(environment, rm_list, "".join(f"{name}\0" for name in created_ignored))
+        await environment.exec(
+            command=f'bash -c \'cd "$1" && xargs -0 rm -f -- < "$2"; rm -f "$2"\' _ {shlex.quote(root)} {shlex.quote(rm_list)}',
+            user="root",
+        )
     await git(environment, root, "reset", "-q", "--hard", base)
     await git(environment, root, "clean", "-fdq")
     await environment.exec(command=f"find {shlex.quote(root)} -mindepth 1 -type d -empty -not -path '*/.git/*' -delete",
                            user="root")                           # and the directories the tests left behind
-    for name in emptied:
-        await environment.exec(command=f"mkdir -p {shlex.quote(name)}", user="root")
+    if emptied:
+        dir_list = f"{STASH}.dirs"
+        await put(environment, dir_list, "".join(f"{name}\0" for name in emptied))
+        await environment.exec(
+            command=f'bash -c \'xargs -0 mkdir -p -- < "$1"; rm -f "$1"\' _ {shlex.quote(dir_list)}',
+            user="root",
+        )
     if archive:
-        await environment.exec(command=f"tar -C {shlex.quote(root)} -xf {archive} && rm -f {archive}", user="root")
+        await environment.exec(
+            command=f"[ ! -f {shlex.quote(archive)} ] || tar -C {shlex.quote(root)} -xf {shlex.quote(archive)}; rm -f {shlex.quote(archive)}",
+            user="root",
+        )
     if patch.strip():
         await put(environment, STATE_PATCH, patch)
         code, _, text = await git(environment, root, "apply", "--whitespace=nowarn", STATE_PATCH)
@@ -149,13 +165,14 @@ async def reset(environment, root: str, base: str = "HEAD", present: list[str] |
     the files the image left untracked (`present`) set aside and returned, since a reset removes them. A replay that
     only follows, and the one that confirms a pass, start from whatever tree the container holds, so they reset it
     first. What an action left outside the repository stays."""
-    kept = [name for name in (present or []) if (await environment.exec(command=f"test -e {shlex.quote(str(Path(root) / name))}",
-                                                                         user="root")).return_code == 0]
-    archive = await stash(environment, root, kept)
+    archive = await stash(environment, root, list(present or ()))
     await git(environment, root, "reset", "-q", "--hard", base)
     await git(environment, root, "clean", "-fdq")
     if archive:
-        await environment.exec(command=f"tar -C {shlex.quote(root)} -xf {archive} && rm -f {archive}", user="root")
+        await environment.exec(
+            command=f"[ ! -f {shlex.quote(archive)} ] || tar -C {shlex.quote(root)} -xf {shlex.quote(archive)}; rm -f {shlex.quote(archive)}",
+            user="root",
+        )
 
 
 def relative(root: str, path: str) -> str:
