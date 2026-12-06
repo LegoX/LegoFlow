@@ -53,7 +53,10 @@ BLOCK = Path(__file__).resolve().parents[1]
 ROOT = BLOCK.parents[1]
 DEFAULT_HARBOR = BLOCK / "artifacts" / "env" / "harbor-uv" / "bin" / "harbor"
 DEFAULT_JOBS = BLOCK / "artifacts" / "qualification" / "jobs"
-PASSED_ENV = ("PATH", "HOME", "USER", "TMPDIR", "LANG", "DOCKER_DEFAULT_PLATFORM", "DOCKER_HOST", "DOCKER_CONTEXT")
+PASSED_ENV = (
+    "PATH", "HOME", "USER", "TMPDIR", "LANG", "DOCKER_DEFAULT_PLATFORM", "DOCKER_HOST", "DOCKER_CONTEXT",
+    "http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+)
 BUILD_MULTIPLIER = "50"          # an image build is no verdict: it may take its time
 AGENT_MULTIPLIER = "50"          # the agent's budget covers the solution script and two runs of the tests
 HARDENED = {"swebench-verified": "swebench-verified-nohack"}     # what task_source.no_hack makes an evaluation run
@@ -166,8 +169,9 @@ def command(dataset: str, registry: Path, jobs_dir: Path, job_name: str, harbor:
 
 
 def bare_environment(platform: str | None = None) -> dict[str, str]:
-    """What Harbor and its containers may inherit: no model key, no proxy address, no task override. An image
-    platform given here goes in over whatever the shell holds, as `start.sh` exports the config's."""
+    """What Harbor and its containers may inherit: strips model keys, model endpoints, and task overrides while
+    preserving outbound HTTP/HTTPS network proxy variables needed for Docker BuildKit and git behind firewalls.
+    An image platform given here goes in over whatever the shell holds, as `start.sh` exports the config's."""
     inherited = {name: os.environ[name] for name in PASSED_ENV if os.environ.get(name)}
     if platform:
         inherited["DOCKER_DEFAULT_PLATFORM"] = platform

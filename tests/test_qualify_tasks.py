@@ -119,10 +119,21 @@ def test_when_a_task_has_several_trials_the_one_that_saw_a_defect_decides(tmp_pa
 
 
 def test_the_environment_harbor_runs_in_holds_no_credential_and_takes_the_configured_platform(monkeypatch) -> None:
-    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "HARBOR_EXCLUDE_TASKS", "LF_LLM_API_KEY"):
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "HARBOR_EXCLUDE_TASKS", "LF_LLM_API_KEY"):
         monkeypatch.setenv(name, "a-secret-or-an-override")
+    for proxy_var, value in (
+        ("HTTP_PROXY", "http://proxy.example:8000/"),
+        ("HTTPS_PROXY", "http://proxy.example:8000/"),
+        ("http_proxy", "http://proxy.example:8000/"),
+        ("https_proxy", "http://proxy.example:8000/"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+        ("no_proxy", "localhost,127.0.0.1"),
+    ):
+        monkeypatch.setenv(proxy_var, value)
     inherited = qualify.bare_environment(platform="linux/amd64")
-    assert not {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "HARBOR_EXCLUDE_TASKS"} & set(inherited)
+    assert not {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "HARBOR_EXCLUDE_TASKS", "LF_LLM_API_KEY"} & set(inherited)
+    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"):
+        assert proxy_var in inherited
     assert inherited["DOCKER_DEFAULT_PLATFORM"] == "linux/amd64"          # as an evaluation's launcher exports it
     monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", "linux/arm64")
     assert qualify.bare_environment(platform="linux/amd64")["DOCKER_DEFAULT_PLATFORM"] == "linux/amd64"   # the config wins, as in start.sh
