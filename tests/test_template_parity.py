@@ -318,3 +318,34 @@ def test_old_sft_mask_history_false_supervises_all_assistant_turns(pinned_tokeni
     last_only = sum(1 for x in decision_windows.encode_record(rendered, msgs, probe_agent.TOOLS, 4096, mask_history=True)["labels"] if x != -100)
     assert stats["total_labels"] > last_only
     assert check_records.main(["--yaml", str(run_dir / "train.yaml")]) == 0
+
+
+def test_check_row_accepts_truncated_and_dose_matched_mask_history_false(pinned_tokenizer) -> None:
+    prepare_qc = load_mod("prepare_quality_contrast", ROOT / "scripts" / "prepare_quality_contrast.py")
+    msgs = fixtures("x = 1")[4][1]
+    record = {"messages": msgs, "tools": probe_agent.TOOLS}
+    rendered = decision_windows.from_transformers(pinned_tokenizer, enable_thinking=False)
+
+    # 1. Right-truncated at tight cutoff under mask_history=False (no trailing <|im_end|> in supervised labels).
+    full_enc = decision_windows.encode_record(rendered, msgs, probe_agent.TOOLS, 4096, mask_history=False)
+    tight_cutoff = len(full_enc["input_ids"]) - 5
+    trunc_enc = decision_windows.encode_record(rendered, msgs, probe_agent.TOOLS, tight_cutoff, mask_history=False)
+    assert trunc_enc["labels"][-1] != pinned_tokenizer.convert_tokens_to_ids("<|im_end|>")
+    ok_trunc, count_trunc, _ = check_records.check_row(0, trunc_enc, record, pinned_tokenizer, tight_cutoff, False, False)
+    assert ok_trunc is True and count_trunc > 0
+
+    # 2. Dose-matched via mask_to_budget (sparse labels across full trajectory).
+    masked_labels = prepare_qc.mask_to_budget(full_enc["labels"], 12, "dose-seed")
+    ok_dose, count_dose, _ = check_records.check_row(
+        0, {"input_ids": full_enc["input_ids"], "labels": masked_labels}, record, pinned_tokenizer, 4096, False, False
+    )
+    assert ok_dose is True and count_dose == 12
+
+    # 3. Corrupted label ID, length overflow, empty labels, and strict mask_history=True missing EOS must all still fail.
+    bad_id_labels = list(full_enc["labels"])
+    pos = next(i for i, v in enumerate(bad_id_labels) if v != -100)
+    bad_id_labels[pos] = full_enc["input_ids"][pos] + 1
+    assert check_records.check_row(0, {"input_ids": full_enc["input_ids"], "labels": bad_id_labels}, record, pinned_tokenizer, 4096, False, False)[0] is False
+    assert check_records.check_row(0, full_enc, record, pinned_tokenizer, len(full_enc["input_ids"]) - 1, False, False)[0] is False
+    assert check_records.check_row(0, {"input_ids": full_enc["input_ids"], "labels": [-100] * len(full_enc["input_ids"])}, record, pinned_tokenizer, 4096, False, False)[0] is False
+    assert check_records.check_row(0, {"input_ids": full_enc["input_ids"][:-1], "labels": full_enc["labels"][:-1]}, record, pinned_tokenizer, 4096, True, False)[0] is False

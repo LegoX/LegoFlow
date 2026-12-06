@@ -101,15 +101,17 @@ def check_row(index: int, row: dict, record: dict, tokenizer, cutoff_len: int, m
     ids, labels = list(row["input_ids"]), list(row["labels"])
     if len(ids) > cutoff_len or len(ids) != len(labels):
         return False, 0, f"invalid length {len(ids)}/{len(labels)} vs cutoff {cutoff_len}"
+    if any(label != IGNORE and label != token_id for token_id, label in zip(ids, labels, strict=True)):
+        return False, 0, "supervised label token id does not match input_ids"
     taught = [ids[pos] for pos, label in enumerate(labels) if label != IGNORE]
     text = tokenizer.decode(taught, skip_special_tokens=False)
-    if not taught or taught[-1] != tokenizer.eos_token_id:
-        return False, len(taught), text
+    if not taught:
+        return False, 0, text
     expected = expected_calls_of(record, last_only=mask_history)
-    if not expected:
-        return False, len(taught), text
 
     if mask_history:
+        if taught[-1] != tokenizer.eos_token_id or not expected:
+            return False, len(taught), text
         parsed = parse_qwen3_coder_calls(text)
         if parsed != expected:
             return False, len(taught), text
@@ -131,9 +133,17 @@ def check_row(index: int, row: dict, record: dict, tokenizer, cutoff_len: int, m
             if ids[:len(prompt_ids)] != prompt_ids or any(lab != IGNORE for lab in labels[:len(prompt_ids)]):
                 return False, len(taught), text
     else:
-        parsed = parse_qwen3_coder_calls(text)
-        if not parsed or not all(call in expected for call in parsed):
-            return False, len(taught), text
+        if expected:
+            first_pos = next(pos for pos, lab in enumerate(labels) if lab != IGNORE)
+            region = tokenizer.decode(ids[first_pos:], skip_special_tokens=False)
+            parsed = parse_qwen3_coder_calls(region)
+            if parsed:
+                if not all(call in expected for call in parsed):
+                    return False, len(taught), region
+            else:
+                context = tokenizer.decode(ids[max(0, first_pos - 32):], skip_special_tokens=False)
+                if not any(f"<function={name}" in context for name, _ in expected):
+                    return False, len(taught), region
     return True, len(taught), text
 
 
