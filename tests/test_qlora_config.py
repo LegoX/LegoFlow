@@ -127,3 +127,14 @@ def test_the_launcher_s_plan_names_every_step_and_needs_the_card_only_to_run(tmp
     assert silent.returncode == 2 and "not two numbers of MiB" in silent.stderr and "dry run" not in silent.stdout
     assert subprocess.run(["bash", str(script), "--request", str(tmp_path / "absent.json"), "--dry-run"],
                           env=env, capture_output=True, text=True, check=False).returncode == 2
+
+
+def test_warmup_maps_legacy_ratio_or_steps_to_transformers_v5_warmup_steps(tmp_path: Path) -> None:
+    default_cfg = yaml.safe_load(qlora.training_yaml(request(tmp_path, output_dir=str(tmp_path / "r0")), tmp_path / "r0")["yaml"])
+    legacy_cfg = yaml.safe_load(qlora.training_yaml(request(tmp_path, warmup_ratio=0.0, output_dir=str(tmp_path / "r1")), tmp_path / "r1")["yaml"])
+    steps_cfg = yaml.safe_load(qlora.training_yaml(request(tmp_path, warmup_ratio=0.2, warmup_steps=5, output_dir=str(tmp_path / "r2")), tmp_path / "r2")["yaml"])
+    for cfg, expected in ((default_cfg, 0.1), (legacy_cfg, 0.0), (steps_cfg, 5)):
+        assert cfg["warmup_steps"] == expected
+        assert "warmup_ratio" not in cfg
+        assert qlora.known_to_trainer("warmup_steps")
+        assert all(qlora.known_to_trainer(key) for key in cfg)

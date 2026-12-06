@@ -16,7 +16,7 @@ A request (JSON) and its defaults:
    "template": "qwen3_5", "cutoff_len": 4096, "enable_thinking": false, "flash_attn": "sdpa",
    "lora": {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0},
    "batch": {"per_device": 1, "accumulation": 16}, "learning_rate": 1e-4, "epochs": 1.0, "steps": null,
-   "warmup_ratio": 0.1, "max_grad_norm": 1.0, "seed": 42, "double_quantization": true,
+   "warmup_steps": 0.1, "max_grad_norm": 1.0, "seed": 42, "double_quantization": true,
    "logging_steps": 5, "save_steps": 100, "gpu": 0}
 
 `steps` set replaces `epochs`. The training sequence is not packed, does not train on the prompt, and trains only
@@ -49,7 +49,7 @@ TRAINING_ARGS_FALLBACK = frozenset({
     "bf16", "dataloader_num_workers", "do_train", "gradient_accumulation_steps", "gradient_checkpointing",
     "learning_rate", "logging_steps", "lr_scheduler_type", "max_grad_norm", "max_steps", "num_train_epochs",
     "output_dir", "overwrite_output_dir", "per_device_train_batch_size", "report_to", "save_only_model",
-    "save_steps", "seed", "warmup_ratio",
+    "save_steps", "seed", "warmup_steps",
 })
 
 
@@ -130,6 +130,7 @@ def training_yaml(request: dict, out: Path) -> dict:
     if request.get("revision") is not None and not revision:
         revision = str(request["revision"])
     mask_history = bool(request.get("mask_history", True))
+    warmup = request["warmup_steps"] if request.get("warmup_steps") is not None else request.get("warmup_ratio", 0.1)
     config = {
         "model_name_or_path": model_id,
         **({"model_revision": revision} if revision else {}),
@@ -147,7 +148,7 @@ def training_yaml(request: dict, out: Path) -> dict:
         "plot_loss": True, "report_to": "none",
         "per_device_train_batch_size": batch["per_device"], "gradient_accumulation_steps": batch["accumulation"],
         "gradient_checkpointing": True, "learning_rate": request.get("learning_rate", 1e-4),
-        "lr_scheduler_type": "cosine", "warmup_ratio": request.get("warmup_ratio", 0.1),
+        "lr_scheduler_type": "cosine", "warmup_steps": warmup,
         "max_grad_norm": request.get("max_grad_norm", 1.0), "bf16": True,
         "flash_attn": request.get("flash_attn", "sdpa"),      # the block's own default; a hybrid model needs no flash build
         "seed": request.get("seed", 42),
