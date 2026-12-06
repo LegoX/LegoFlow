@@ -55,6 +55,7 @@ SYSTEM = probe.SYSTEM
 TOOL_SCHEMA = probe.TOOLS
 SHELL, FINISH = TOOL_SCHEMA
 windows = _load("decision_windows", ROOT.parent / "blocks" / "trainer" / "scripts")
+qlora = _load("qlora_config", ROOT.parent / "blocks" / "trainer" / "scripts")
 
 
 def digest(messages: list[dict]) -> str:
@@ -78,8 +79,60 @@ def taught_actor(record: dict) -> str:
 
 def shown(messages: list[dict]) -> list[dict]:
     """The messages as the trainer reads them: without what only the cutting used."""
-    return [{key: value for key, value in message.items() if key not in ("edited", "actor", "event", "overwrites")}
+    return [{key: value for key, value in message.items() if key not in ("edited", "actor", "event", "overwrites", "tool")}
             for message in messages]
+
+
+def messages_of(span: dict, messages: list[dict]) -> list[dict]:
+    """The messages of one window: the task, then the run of messages the window keeps (the first after the task has
+    its own index in the lesson)."""
+    indexes = [entry["index"] for entry in span["spans"] if entry["role"] != "task"]
+    if not indexes:
+        return messages[:1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)]
+    first = min(indexes)
+    if span["spans"][0]["role"] == "task":
+        head = 1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)
+        return messages[:head] + messages[first:max(indexes) + 1]
+    return messages[first:max(indexes) + 1]
+
+
+def write_training_records(selected: list[dict], out_path: Path, tokenizer, cutoff: int = 4096, *,
+                           default_tools: list[dict] | None = None, overwrite: bool = True) -> dict:
+    """Cut each selected lesson line to a single-target training record and write JSONL (`lf.json`)."""
+    records, rejected, labels = [], [], 0
+    schema = default_tools if default_tools is not None else TOOL_SCHEMA
+    for lesson in selected:
+        target = int(lesson["target"])
+        tools_list = lesson.get("tools") or schema
+        decision = windows.decide(tokenizer, lesson["messages"], tools_list, cutoff_len=cutoff, boundary=target)
+        rejected += [{"lesson": lesson["id"], **item} for item in decision["rejected"]]
+        if decision["rejected"] or len(decision["windows"]) != 1:
+            continue
+        window_ = decision["windows"][0]
+        shown_messages = shown(windows.mapping_arguments(messages_of(window_, lesson["messages"])))
+        wanted = shown(windows.mapping_arguments([lesson["messages"][target]]))[0]
+        if windows.target_of(window_) != target or shown_messages[-1] != wanted:
+            raise ValueError(f"the lesson {lesson['id']} did not become one record that ends in its own action")
+        labels += sum(1 for label in window_["labels"] if label != windows.IGNORE)
+        records.append({"messages": shown_messages, "tools": tools_list})
+    if not records:
+        raise ValueError(f"no lesson fits the window ({cutoff}): training would train on nothing")
+    if overwrite or not out_path.exists():
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records), encoding="utf-8")
+    return {"records": len(records), "labels": labels, "rejected": rejected}
+
+
+def load_hf_tokenizer(tokenizer_spec: str, template_path: Path | None = None):
+    """Load an AutoTokenizer supporting `repo@revision` specs and optional chat template overrides."""
+    from transformers import AutoTokenizer  # the student's own tokenizer
+
+    repo, revision = qlora.split_model_spec(tokenizer_spec)
+    kwargs = {"revision": revision} if revision else {}
+    tokenizer = AutoTokenizer.from_pretrained(repo, **kwargs)
+    if template_path is not None:
+        tokenizer.chat_template = template_path.read_text(encoding="utf-8")
+    return tokenizer
 
 
 def lines_of(record: dict, tokenizer, cutoff: int, source: str, sibling: str) -> list[dict]:
@@ -123,10 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, help="where the lines are written (the default prints them)")
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     try:
-        from transformers import AutoTokenizer  # the student's own tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
-        if args.template is not None:
-            tokenizer.chat_template = args.template.read_text(encoding="utf-8")
+        tokenizer = load_hf_tokenizer(args.tokenizer, args.template)
         rendering = windows.from_transformers(tokenizer)
         records = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(args.job.glob("*/agent/lesson.json"))]
         made = [(record, lines_of(record, rendering, args.cutoff, args.source, args.sibling)) for record in records]

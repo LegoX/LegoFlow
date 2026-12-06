@@ -212,3 +212,30 @@ def test_main_reads_a_certification_job_and_needs_a_tokenizer(tmp_path: Path, mo
     lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert lines and {line["source"] for line in lines} == {"collector"} and all(line["sibling"] == "active" for line in lines)
     assert making.main(["--job", str(tmp_path / "empty"), "--source", "collector", "--sibling", "active", "--tokenizer", "t"]) == 2
+
+
+def test_make_lessons_main_splits_pinned_hub_revision_and_shares_window_writer(tmp_path: Path, monkeypatch) -> None:
+    events = [event(1, "cat a.py"), event(2, 'printf "x = 3\\n" > a.py', edit=True)]
+    trial = trial_at(tmp_path, "a-task", events)
+    record, _ = certify_trial(tmp_path, trial)
+    job = tmp_path / "certified" / "certify-20260101000000"
+    (job / "a-task__C1" / "agent").mkdir(parents=True)
+    (job / "a-task__C1" / "agent" / "lesson.json").write_text(json.dumps(record))
+    seen: list[tuple[str, dict]] = []
+    import transformers
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name, **kw: seen.append((name, kw)) or None)
+    monkeypatch.setattr(making.windows, "from_transformers", lambda tokenizer: Chars())
+    out = tmp_path / "lessons.jsonl"
+    rc = making.main([
+        "--job", str(job), "--source", "collector", "--sibling", "active",
+        "--tokenizer", "Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a", "--out", str(out),
+    ])
+    assert rc == 0
+    assert seen == [("Qwen/Qwen3.5-4B", {"revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"})]
+    lines = [json.loads(line) for line in out.read_text().splitlines()]
+    shared_out = tmp_path / "lf.json"
+    summary = making.write_training_records(lines, shared_out, Chars(), cutoff=4096)
+    assert summary["records"] == len(lines)
+    assert summary["labels"] == sum(line["labels"] for line in lines)
+    written = [json.loads(line) for line in shared_out.read_text().splitlines()]
+    assert [row["messages"][-1]["tool_calls"][0]["id"] for row in written] == [line["target_event"] for line in lines]

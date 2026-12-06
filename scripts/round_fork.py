@@ -75,7 +75,9 @@ def tools(name: str):
 
 selector, windows, qlora, plant, seal = (tools(name) for name in ("select_lessons", "decision_windows", "qlora_config",
                                                                     "receipt_plant", "seal_subsets"))
-TOOL_SCHEMA = tools("make_lessons").TOOL_SCHEMA     # the student's two tools when it collects, and when it is scored
+maker = tools("make_lessons")
+TOOL_SCHEMA = maker.TOOL_SCHEMA     # the student's two tools when it collects, and when it is scored
+messages_of = maker.messages_of
 
 
 def served_name_of(weights: str | None, checkpoint: str | None) -> str:
@@ -162,27 +164,14 @@ def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokeni
     """One child's directory: its chosen lessons as records (one action a record, the action the line names), its
     mix, its request, its YAML and its plant."""
     folder = out / name
-    records, rejected, labels = [], [], 0
-    for lesson in chosen["selected"]:
-        target = int(lesson["target"])                   # the one action this line teaches: the last of its messages
-        tools_list = lesson.get("tools") or TOOL_SCHEMA
-        decision = windows.decide(tokenizer, lesson["messages"], tools_list, cutoff_len=WINDOW, boundary=target)
-        rejected += [{"lesson": lesson["id"], **item} for item in decision["rejected"]]
-        if decision["rejected"] or len(decision["windows"]) != 1:
-            continue
-        window_ = decision["windows"][0]
-        plain = lambda message: {key: value for key, value in message.items()                 # noqa: E731  the Trainer's format only
-                                 if key not in ("edited", "actor", "event", "overwrites")}
-        shown = [plain(message) for message in windows.mapping_arguments(messages_of(window_, lesson["messages"]))]
-        wanted = plain(windows.mapping_arguments([lesson["messages"][target]])[0])
-        if windows.target_of(window_) != target or shown[-1] != wanted:
-            raise Refused(f"the lesson {lesson['id']} did not become one record that ends in its own action")
-        labels += sum(1 for label in window_["labels"] if label != windows.IGNORE)
-        records.append({"messages": shown, "tools": tools_list})
-    if not records:
-        raise Refused(f"no lesson of the sibling {name!r} fits the window: the child would train on nothing")
-    chosen = {**chosen, "windows_rejected": rejected, "records": len(records), "labels": labels}   # what the child really trains on
-    write_once(folder / "lf.json", "".join(json.dumps(record) + "\n" for record in records))
+    try:
+        written = maker.write_training_records(
+            chosen["selected"], folder / "lf.json", tokenizer, cutoff=WINDOW, default_tools=TOOL_SCHEMA, overwrite=False,
+        )
+    except ValueError as failure:
+        raise Refused(str(failure).replace("no lesson fits", f"no lesson of the sibling {name!r} fits")) from failure
+    chosen = {**chosen, "windows_rejected": written["rejected"], "records": written["records"],
+              "labels": written["labels"]}   # what the child really trains on
     write_once(folder / "mix.json", json.dumps(chosen, indent=1) + "\n")
     request = {"base": str(base), "parent_adapter": named(parent), "dataset_file": named(folder / "lf.json"),
                "dataset_name": f"{name}-round-{round_}", "output_dir": named(folder / "training"), "gpu": int(gpu)}
@@ -192,21 +181,8 @@ def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokeni
     if not (folder / "train.yaml").exists():
         qlora.training_yaml(request, folder)
     return {"status": "pending", "parent": str(parent), "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
-            "weights_sha256": None, "reason": None, "records": len(records), "request": str(folder / "request.json"),
+            "weights_sha256": None, "reason": None, "records": written["records"], "request": str(folder / "request.json"),
             "files": fingerprints(folder)}
-
-
-def messages_of(span: dict, messages: list[dict]) -> list[dict]:
-    """The messages of one window: the task, then the run of messages the window keeps (the first after the task has
-    its own index in the lesson)."""
-    indexes = [entry["index"] for entry in span["spans"] if entry["role"] != "task"]
-    if not indexes:
-        return messages[:1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)]
-    first = min(indexes)
-    if span["spans"][0]["role"] == "task":
-        head = 1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)
-        return messages[:head] + messages[first:max(indexes) + 1]
-    return messages[first:max(indexes) + 1]
 
 
 def child_status(folder: Path, parent: str) -> dict:
@@ -249,7 +225,8 @@ def planned_status(folder: Path, sealed: dict, recorded: dict | None) -> str | N
 
 
 def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_path: Path, ledger_path: Path, tokenizer,
-         round_: int = 2, students: set[str] | None = None, budget: int = 200000, gpu: int = 0) -> dict:
+         round_: int = 2, students: set[str] | None = None, budget: int = 200000, gpu: int = 0,
+         audit_size: int = AUDIT) -> dict:
     """Plan the fork, or continue one already planned: the same call does both."""
     students = students or set()
     receipt = json.loads(parent_receipt.read_text(encoding="utf-8"))
@@ -309,11 +286,11 @@ def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_pa
     for name in CHILDREN:                             # the name each child's adapter will be served under
         children[name]["served_name"] = served_name_of(children[name].get("weights_sha256"), children[name].get("checkpoint_sha256"))
     plan = {"schema": SCHEMA, "round": round_, "mix": mix, "fresh_repairs": fresh_repairs(ledger, students), "parent": identity,
-            "inputs": inputs, "children": children, "promote": "active",
+            "inputs": inputs, "audit_size": int(audit_size), "children": children, "promote": "active",
             "evaluation": [{"child": name, "receipt": children[name]["receipt"],
                             "checkpoint": str(Path(children[name]["receipt"]).parent) if children[name]["receipt"] else None,
                             "served_name": children[name]["served_name"],
-                            "registry": str(seal_dir / f"registry_{AUDIT}.json")}
+                            "registry": str(seal_dir / f"registry_{int(audit_size)}.json")}
                            for name in CHILDREN if children[name]["status"] == "trained"],
             "allocation": {"ledger": str(ledger_path), "lines": len(ledger), "sha256": sha256_file(ledger_path) if ledger_path.is_file() else None}}
     out.mkdir(parents=True, exist_ok=True)
@@ -352,6 +329,9 @@ def closing(plan: dict, profile_path: Path, serving_path: Path | None = None, se
         own_inputs["local_model_serving"] = {**(inputs.get("local_model_serving") or {}),
                                              "from_trainer_checkpoint": item["checkpoint"]}
         own_inputs["llm_api"] = {**(inputs.get("llm_api") or {}), "model": f"openai/{served}"}   # the route is the model's name
+        agent_cfg = own_inputs.get("agent")
+        if isinstance(agent_cfg, dict) and isinstance(agent_cfg.get("kwargs"), dict) and "probe_model" in agent_cfg["kwargs"]:
+            agent_cfg["kwargs"]["probe_model"] = served
         if prefix:
             own_inputs["harbor_job"] = {**inputs["harbor_job"], "job_name_prefix": f"{prefix}-{item['child']}"}
         (folder / "closing.yaml").write_text(yaml.safe_dump(own, sort_keys=False), encoding="utf-8")
@@ -383,6 +363,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     planning.add_argument("--students", default="", help="comma-separated names of the student collectors in the ledger")
     planning.add_argument("--budget", type=int, default=200000, help="coding labels a child trains on")
     planning.add_argument("--gpu", type=int, default=0, help="the card every child trains on, as the host numbers it")
+    planning.add_argument("--audit-size", type=int, default=AUDIT, help="number of sealed tasks in each closing evaluation")
     queuing = sub.add_parser("closing", help="each trained child's closing profile, and the stages that follow")
     queuing.add_argument("--plan", type=Path, required=True, help="the round's plan.json")
     queuing.add_argument("--closing", type=Path, required=True, help="the round's evaluator profile")
@@ -394,10 +375,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def plan_round(args: argparse.Namespace) -> int:
     if not args.tokenizer:
         raise ValueError("--tokenizer is needed: without the student's tokenizer no window can be cut to what fits")
-    from transformers import AutoTokenizer  # the student's own tokenizer
-    tokenizer = windows.from_transformers(AutoTokenizer.from_pretrained(args.tokenizer))
+    tokenizer = windows.from_transformers(maker.load_hf_tokenizer(args.tokenizer))
     plan = fork(args.out, args.parent_receipt, args.base, args.seal, args.lessons, args.ledger, tokenizer, args.round,
-                {name.strip() for name in args.students.split(",") if name.strip()}, args.budget, args.gpu)
+                {name.strip() for name in args.students.split(",") if name.strip()}, args.budget, args.gpu,
+                audit_size=args.audit_size)
     states = {name: child["status"] for name, child in plan["children"].items()}
     print(f"round {plan['round']} ({plan['mix']}) of {plan['parent']['checkpoint']}: {states}; to evaluate "
           f"{[item['child'] for item in plan['evaluation']]}; promoted: {plan['promote']}; plan {args.out / 'plan.json'}")

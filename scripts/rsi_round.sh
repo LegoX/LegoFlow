@@ -291,8 +291,8 @@ case "$STAGE" in
     fork_dir="$trainer/artifacts/model/forks/round_$pad"
     run "$ROOT" "" python3 scripts/round_fork.py fork --parent-receipt "$receipt" --base "$base" \
         --seal "$RSI_SEAL_DIR" --lessons "$RSI_LESSONS" --ledger "$RSI_ROLLOUT_LEDGER" --out "$fork_dir" \
-        --round "$ROUND" --tokenizer "${RSI_TOKENIZER:-$base}" --students "${RSI_STUDENT_COLLECTORS:-student}" --gpu "${RSI_GPU:-0}"
-    [[ -f "$fork_dir/plan.json" ]] || { say "no plan yet: the fork was only shown"; exit 0; }
+        --round "$ROUND" --tokenizer "${RSI_TOKENIZER:-$base}" --students "${RSI_STUDENT_COLLECTORS:-student}" \
+        --gpu "${RSI_GPU:-0}" ${RSI_AUDIT_SIZE:+--audit-size "$RSI_AUDIT_SIZE"}
     [[ -f "$fork_dir/plan.json" ]] || { say "no plan yet: the fork was only shown"; exit 0; }
     closing="$(profile RSI_EVAL_CLOSING_PROFILE "${RSI_EVAL_CLOSING_PROFILE:-}" evaluator "$evaluator")"
     serving="${RSI_SERVING_REQUEST:-}"

@@ -482,5 +482,72 @@ def test_each_child_s_audit_asks_for_its_own_served_name(tmp_path: Path) -> None
         profile = yaml.safe_load(Path(row["closing"]).read_text())["runtime_info"]["input"]
         assert profile["llm_api"]["model"] == f"openai/{names[name]}"                   # not the base the round's profile named
         assert json.loads(Path(row["serving"]).read_text())["adapter"]["name"] == names[name]
-        assert row["served_name"] == names[name] and profile["harbor_job"]["job_name_prefix"] == f"closing-{name}"
+    assert row["served_name"] == names[name] and profile["harbor_job"]["job_name_prefix"] == f"closing-{name}"
     assert fork.served_name_of("a" * 64, "b" * 64) == "student-" + "a" * 12 and fork.served_name_of(None, None) == "student-"
+
+
+def test_closing_updates_agent_probe_model_and_audit_size_selects_registry(tmp_path: Path) -> None:
+    w = world(tmp_path)
+    out = tmp_path / "round-2"
+    fork.fork(out, w["receipt"], w["base"], w["seal"], w["lessons"], w["ledger"], tokenizer=Chars(), round_=2, audit_size=64)
+    finished(out, "active", w["parent"], w["base"])
+    plan = fork.fork(out, w["receipt"], w["base"], w["seal"], w["lessons"], w["ledger"], tokenizer=Chars(), round_=2, audit_size=64)
+    assert plan["audit_size"] == 64
+    assert plan["evaluation"][0]["registry"] == str(w["seal"] / "registry_64.json")
+    closing, serving = tmp_path / "closing.yaml", tmp_path / "parent.json"
+    closing.write_text(yaml.safe_dump({
+        "runtime_info": {
+            "input": {
+                "llm_api": {"model": "openai/qwen35-4b"},
+                "agent": {"name": "host-python", "import_path": "probe_agent:ProbeAgent",
+                          "kwargs": {"probe_model": "qwen35-4b", "probe_max_calls": 60}},
+                "harbor_job": {"job_name_prefix": "closing"},
+            }
+        }
+    }))
+    serving.write_text(json.dumps({"base": str(w["base"]), "name": "qwen35-4b", "adapter": None}))
+    (row,) = fork.closing(plan, closing, serving)
+    profile = yaml.safe_load(Path(row["closing"]).read_text())["runtime_info"]["input"]
+    assert profile["llm_api"]["model"] == f"openai/{row['served_name']}"
+    assert profile["agent"]["kwargs"]["probe_model"] == row["served_name"]
+
+
+def test_round_fork_main_splits_pinned_hub_revision(tmp_path: Path, monkeypatch) -> None:
+    w = world(tmp_path)
+    out = tmp_path / "round-2"
+    seen: list[tuple[str, dict]] = []
+    import transformers
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name, **kw: seen.append((name, kw)) or None)
+    monkeypatch.setattr(fork.windows, "from_transformers", lambda tokenizer: Chars())
+    rc = fork.main([
+        "fork",
+        "--parent-receipt", str(w["receipt"]),
+        "--base", "Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        "--seal", str(w["seal"]),
+        "--lessons", str(w["lessons"]),
+        "--ledger", str(w["ledger"]),
+        "--out", str(out),
+        "--round", "2",
+        "--tokenizer", "Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        "--audit-size", "128",
+    ])
+    assert rc == 0
+    assert seen == [("Qwen/Qwen3.5-4B", {"revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"})]
+    plan = json.loads((out / "plan.json").read_text())
+    assert plan["audit_size"] == 128
+
+
+def test_rsi_round_driver_passes_optional_audit_size(tmp_path: Path) -> None:
+    w = world(tmp_path)
+    trainer = tmp_path / "trainer"
+    trainer.mkdir()
+    profile = trainer / "sft.yaml"
+    profile.write_text(yaml.safe_dump({"runtime_info": {
+        "input": {"model": {"model_name_or_path": str(w["base"])}},
+        "output": {"checkpoint_path": {"value": str(w["parent"])}, "round_receipt": {"value": str(w["receipt"])}}}}))
+    environment = {**os.environ, "RSI_ROUND": "2", "SFT_CONFIG": str(profile), "RSI_SEAL_DIR": str(w["seal"]),
+                   "RSI_LESSONS": str(w["lessons"]), "RSI_ROLLOUT_LEDGER": str(w["ledger"]), "RSI_AUDIT_SIZE": "64"}
+    shown = subprocess.run(["bash", str(ROOT / "scripts" / "rsi_round.sh"), "fork", "--dry-run"],
+                           env=environment, capture_output=True, text=True, check=False)
+    assert shown.returncode == 0, shown.stderr
+    assert "--audit-size 64" in shown.stdout
