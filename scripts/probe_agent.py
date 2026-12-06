@@ -56,6 +56,7 @@ TOOLS = [
 ]
 SYSTEM = "You are fixing one issue in a repository. Use the shell tool to read files and to edit them. When the work is done, call finish."
 OUTPUT_CAP = 8000                                    # characters kept of one observation
+DEFAULT_MAX_TOKENS = 4096                            # output budget per reply (fits multi-line edit heredocs)
 NOT_SOURCE = ("/logs/", "/tests/", "/solution/", "/tmp/", ".git/")   # the grader's and the agent's own places
 LEAVINGS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}     # what running code leaves behind
 THINKING = re.compile(r"<think>.*?(</think>|$)", re.S)
@@ -100,10 +101,11 @@ def trajectory_route(logs_dir: Path) -> str:
         return f"{resolved.parent.parent.name}/{resolved.parent.name}" if resolved.name == "agent" else ""
 
 
-def http_transport(base_url: str, model: str, key: str | None, thinking: bool, route: str = ""):
+def http_transport(base_url: str, model: str, key: str | None, thinking: bool, route: str = "",
+                   max_tokens: int = DEFAULT_MAX_TOKENS):
     """The model behind an OpenAI-compatible endpoint, as the block's proxy serves it."""
     async def transport(messages: list[dict], tools: list[dict]) -> dict:
-        body = {"model": model, "messages": messages, "tools": tools, "temperature": 0.0, "max_tokens": 1024,
+        body = {"model": model, "messages": messages, "tools": tools, "temperature": 0.0, "max_tokens": int(max_tokens),
                 **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}})}
         try:
             reply = await asyncio.to_thread(_post, base_url, body, key, route)   # never on the loop the other trials run on
@@ -200,13 +202,16 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
     def __init__(self, logs_dir: Path, model_name: str | None = None, probe_base_url: str | None = None,
                  probe_model: str | None = None, probe_api_key_env: str = "LF_LLM_API_KEY", probe_max_calls: int = 6,
                  probe_thinking: bool = False, probe_stop_at_edit: int = 0, probe_actor: str = "student",
-                 probe_transport=None, **kwargs):
-        super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
+                 probe_max_tokens: int = DEFAULT_MAX_TOKENS, probe_transport=None, **kwargs):
+        if BaseAgent is object:
+            self.logs_dir, self.model_name = logs_dir, model_name
+        else:
+            super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self._max_calls, self._stop_at_edit = int(probe_max_calls), bool(int(probe_stop_at_edit))
         self._actor, self._record_name = str(probe_actor), Path("probe.json")     # who is at work: the student, or a teacher
         self._transport = probe_transport or http_transport(probe_base_url or "", probe_model or model_name or "",
                                                             os.environ.get(probe_api_key_env), bool(probe_thinking),
-                                                            trajectory_route(logs_dir))
+                                                            trajectory_route(logs_dir), int(probe_max_tokens))
 
     async def setup(self, environment) -> None:
         return None

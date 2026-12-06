@@ -453,3 +453,27 @@ def test_handoff_read_only_on_restored_snapshot_is_not_attributed_as_legal_edit(
     assert first["legal_edit"] is False and "shipped-untracked.txt" not in first["files"]
     assert second["legal_edit"] is True and "a.py" in second["files"]
     assert not (made.logs_dir / "snapshot").exists() and record["first_legal_edit"] == 2
+
+
+def test_http_transport_defaults_max_tokens_to_4096_and_allows_override(monkeypatch, tmp_path: Path) -> None:
+    """Default 4096 max_tokens prevents truncating multi-line patch heredocs, while probe_max_tokens overrides it."""
+    seen: list[dict] = []
+
+    def fake_post(base_url: str, body: dict, key: str | None, route: str = "") -> dict:
+        seen.append(dict(body))
+        return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": []}}], "usage": {}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    transport = probe.http_transport("http://example.invalid/v1", "m", None, False)
+    asyncio.run(transport([{"role": "user", "content": "hi"}], probe.TOOLS))
+    assert seen[-1]["max_tokens"] == 4096
+
+    agent = probe.ProbeAgent(
+        logs_dir=tmp_path / "trial" / "agent",
+        probe_base_url="http://example.invalid/v1",
+        probe_model="m",
+        probe_max_tokens=2048,
+    )
+    asyncio.run(agent._transport([{"role": "user", "content": "hi"}], probe.TOOLS))
+    assert seen[-1]["max_tokens"] == 2048
+
