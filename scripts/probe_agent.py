@@ -302,7 +302,7 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
                 observation = f"error: {event['note']}"
             event["observation"] = observation
             content = said(message)
-            messages.append({"role": "assistant", "content": content if calls else (content or "")}
+            messages.append({"role": "assistant", "content": content if calls else (content or " ")}
                             | ({"tool_calls": calls[:1]} if calls else {}))
             if calls:
                 messages.append({"role": "tool", "tool_call_id": calls[0].get("id"), "content": observation})
