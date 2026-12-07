@@ -349,3 +349,32 @@ def test_check_row_accepts_truncated_and_dose_matched_mask_history_false(pinned_
     assert check_records.check_row(0, full_enc, record, pinned_tokenizer, len(full_enc["input_ids"]) - 1, False, False)[0] is False
     assert check_records.check_row(0, {"input_ids": full_enc["input_ids"], "labels": [-100] * len(full_enc["input_ids"])}, record, pinned_tokenizer, 4096, False, False)[0] is False
     assert check_records.check_row(0, {"input_ids": full_enc["input_ids"][:-1], "labels": full_enc["labels"][:-1]}, record, pinned_tokenizer, 4096, True, False)[0] is False
+
+
+def test_relative_output_dir_places_tokenized_dataset_where_trainer_reads_it(
+    pinned_tokenizer, monkeypatch, tmp_path: Path
+) -> None:
+    encode_native_sft = load_mod("encode_native_sft", TRAINER_SCRIPTS / "encode_native_sft.py")
+    setup_lf_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    lf_path = tmp_path / "lf.jsonl"
+    lf_path.write_text(
+        json.dumps({"messages": fixtures("x = 1")[0][1], "tools": probe_agent.TOOLS}) + "\n",
+        encoding="utf-8",
+    )
+    run_rel = Path("rel/run")
+    req = {
+        "base": f"{PINNED_MODEL}@{PINNED_REVISION}",
+        "dataset_file": "lf.jsonl",
+        "dataset_name": "relparity",
+        "output_dir": str(run_rel),
+        "cutoff_len": 4096,
+        "enable_thinking": False,
+        "mask_history": True,
+    }
+    qlora_config.training_yaml(req, run_rel)
+    assert encode_native_sft.main(["--yaml", "rel/run/train.yaml", "--overwrite"]) == 0
+    assert (tmp_path / "rel/run/tokenized/native_encoding_stats.json").is_file()
+    assert not (tmp_path / "rel/run/rel").exists()
+    assert check_records.main(["--yaml", "rel/run/train.yaml"]) == 0

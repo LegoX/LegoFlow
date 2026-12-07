@@ -60,9 +60,7 @@ def encode_dataset(yaml_path: Path, overwrite: bool = False) -> dict:
     tokenized_raw = config.get("tokenized_path")
     if not tokenized_raw:
         raise ValueError(f"{yaml_path} has no tokenized_path configured")
-    tokenized_path = Path(str(tokenized_raw))
-    if not tokenized_path.is_absolute():
-        tokenized_path = (yaml_path.resolve().parent / tokenized_path).resolve()
+    tokenized_path = Path(str(tokenized_raw)).resolve()
     if tokenized_path.exists():
         if not overwrite:
             stats_path = tokenized_path / "native_encoding_stats.json"
