@@ -155,3 +155,17 @@ def test_bootstrap_keeps_all_distinct_certified_actions_for_selected_tasks() -> 
     assert boot["unique"]["tasks"] == 18
     assert boot["unique"]["lessons"] == 18 * 4
     assert "o__no-pass-1" not in {w["task"] for w in boot["selected"]}
+
+
+def test_bootstrap_counts_confirmed_repairs_when_final_step_missed_cutoff() -> None:
+    rows = [
+        {**lesson(f"o__r{i % 8}-{i // 8 + 1}", "inherited", "teacher_only", content=f"rep-{i}", labels=400),
+         "lesson": "repair", "final": i < 8, "target": 4}
+        for i in range(16)
+    ] + [
+        {**lesson("o__loconly-1", "inherited", "teacher_only", content="loc-only", labels=200),
+         "lesson": "localization", "final": True, "target": 2}
+    ]
+    boot = select.bootstrap(rows, set(), set(), 1)
+    assert boot["unique"]["tasks"] == 16
+    assert "o__loconly-1" not in {w["task"] for w in boot["selected"]}

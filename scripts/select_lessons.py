@@ -187,7 +187,7 @@ def bootstrap(lessons: list[dict], protected: set[str], repositories: set[str], 
     teacher = [window for window in lessons if window["sibling"] == "teacher_only" and window["source"] == "inherited"
                and window.get("certified") and int(window.get("labels") or 0) > 0
                and window["task"] not in protected and repository_of(window["task"]) not in repositories]
-    qualified = {window["task"] for window in teacher if window.get("lesson") == "repair" and window.get("final")}
+    qualified = {window["task"] for window in teacher if window.get("lesson") == "repair"}
     tasks = sorted(qualified)
     repos = {repository_of(task) for task in tasks}
     if len(tasks) < BOOTSTRAP["min_tasks"] or len(repos) < BOOTSTRAP["min_repos"]:

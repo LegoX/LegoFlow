@@ -193,3 +193,27 @@ def test_multifile_repair_preserves_full_prefix_newly_created_files_and_finish_t
     assert "overwrites" in b_edit and b_edit["overwrites"] == []
     finish_msg = assistants[-1]
     assert finish_msg["event"] == finish_id and finish_msg["tool_calls"][0]["function"] == {"name": "finish", "arguments": {}}
+
+
+def test_touches_recognizes_subdir_cd_for_required_evidence() -> None:
+    events = [
+        {"kind": "shell", "command": "cat README.md"},
+        {"kind": "shell", "command": "cd /app/pkg && cat calc.py"},
+        {"kind": "write", "path": "pkg/calc.py", "content": FIXED},
+    ]
+    certificate = {
+        "schema": "legoflow.replay_certificate.v1",
+        "first_pass": 3,
+        "confirmed": True,
+        "events": events,
+        "states": [{"index": 3, "sha256": "c" * 64, "files": ["pkg/calc.py"], "overwrites": ["pkg/calc.py"],
+                    "step_files": ["pkg/calc.py"], "step_overwrites": ["pkg/calc.py"], "reward": 1.0}],
+        "observations": {1: "usage: import pkg.calc\n", 2: "def add(a, b):\n", 3: "(no output)"},
+    }
+    history = [
+        {"id": 101, "index": 1, "actor": "teacher", "replay": events[0], "observation": certificate["observations"][1], "edited": [], "overwrites": []},
+        {"id": 102, "index": 2, "actor": "teacher", "replay": events[1], "observation": certificate["observations"][2], "edited": [], "overwrites": []},
+        {"id": 103, "index": 3, "actor": "teacher", "replay": events[2], "observation": certificate["observations"][3], "edited": ["pkg/calc.py"], "overwrites": ["pkg/calc.py"]},
+    ]
+    report = compact.compact(history, certificate, {"leaked": False, "noop": False})
+    assert report["required_evidence"].get("pkg/calc.py") == 2

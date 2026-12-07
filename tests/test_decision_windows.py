@@ -217,3 +217,33 @@ def test_search_tool_output_naming_edited_file_satisfies_evidence_while_unseen_f
     assert windows.edited_by({**call("shell", {"command": "true"}, "c"), "tool_calls": [{"id": "c", "type": "function", "function": {
         "name": "shell", "arguments": {"command": "printf x > b.py"}}}]}) == ["b.py"]                # arguments as a mapping
     assert windows.overwritten_by(call("write_file", {"path": "a.py", "content": "x"}, "c")) == ["a.py"]   # not said: taken as there
+
+
+def test_subdir_cd_dir_listing_and_new_file_stem_evidence() -> None:
+    cd_call = call("shell", {"command": "cd /app/src/elf && sed -n '1,20p' elf.go"}, "s1")
+    cd_out = tool("s1", "package elf\n")
+    cd_edit = {**call("shell", {"command": "cd /app/src/elf && echo '// ok' >> elf.go"}, "t1"),
+               "edited": ["elf/elf.go"], "overwrites": ["elf/elf.go"]}
+    msgs = [{"role": "system", "content": "Fix."}, {"role": "user", "content": "Fix bug."}, cd_call, cd_out, cd_edit]
+    assert windows.decide(Chars(), msgs, TOOLS, cutoff_len=4096, boundary=4)["rejected"] == []
+
+    ls_call = call("shell", {"command": "ls gateway/types"}, "s1")
+    ls_out = tool("s1", "readconfig.go\nproxy_client.go\n")
+    ls_edit = {**call("shell", {"command": "python3 fix.py"}, "t1"),
+               "edited": ["gateway/types/readconfig.go"], "overwrites": ["gateway/types/readconfig.go"]}
+    msgs_ls = [{"role": "system", "content": "Fix."}, {"role": "user", "content": "Fix timeout."}, ls_call, ls_out, ls_edit]
+    assert windows.decide(Chars(), msgs_ls, TOOLS, cutoff_len=4096, boundary=4)["rejected"] == []
+
+    unseen = {**call("shell", {"command": "echo '// bad' > elf/other.go"}, "t2"),
+              "edited": ["elf/other.go"], "overwrites": ["elf/other.go"]}
+    msgs_unseen = [{"role": "system", "content": "Fix."}, {"role": "user", "content": "Fix bug."}, cd_call, cd_out, unseen]
+    assert windows.decide(Chars(), msgs_unseen, TOOLS, cutoff_len=4096, boundary=4)["rejected"][0]["reason"] == windows.NO_EVIDENCE
+
+    for path, prompt in [("src/plugin/isToday/index.js", "Add Day.js plugin `isToday`."),
+                         ("health/health.go", "Add a Health check package.")]:
+        new_edit = {**call("shell", {"command": f"cat > {path}"}, "t1"), "edited": [path], "overwrites": []}
+        msgs_new = [{"role": "system", "content": "Fix."}, {"role": "user", "content": prompt}, new_edit]
+        assert windows.decide(Chars(), msgs_new, TOOLS, cutoff_len=4096, boundary=2)["rejected"] == []
+        ow_edit = {**call("shell", {"command": f"cat > {path}"}, "t1"), "edited": [path], "overwrites": [path]}
+        msgs_ow = [{"role": "system", "content": "Fix."}, {"role": "user", "content": prompt}, ow_edit]
+        assert windows.decide(Chars(), msgs_ow, TOOLS, cutoff_len=4096, boundary=2)["rejected"][0]["reason"] == windows.NO_EVIDENCE

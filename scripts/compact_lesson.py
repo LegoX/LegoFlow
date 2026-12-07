@@ -26,8 +26,11 @@ certificate. `scripts/decision_windows.py` (in the Trainer) renders the lesson's
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
+
+CD_RE = re.compile(r"(?:^|[;&|\n])\s*cd\s+([^\s;&|\"']+)")
 
 SCHEMA = "legoflow.lesson.v1"
 _PROTOCOL = importlib.util.spec_from_file_location("replay_protocol", Path(__file__).with_name("replay_protocol.py"))
@@ -84,7 +87,19 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
 
     def touches(event: dict, path: str) -> bool:
         """Whether an event named an edited path: in what it was told to do, or in what it was shown."""
-        return path in str(event.get("observation") or "") or path in str((event.get("replay") or {}).get("command") or "")
+        obs = str(event.get("observation") or "")
+        cmd = str((event.get("replay") or {}).get("command") or "")
+        if path in obs or path in cmd:
+            return True
+        parts = Path(path).parts
+        cds = [match.rstrip("/") for match in CD_RE.findall(cmd)]
+        for idx in range(1, len(parts)):
+            dir_part, rest = "/".join(parts[:idx]), "/".join(parts[idx:])
+            if any(cd == dir_part or cd.endswith("/" + dir_part) for cd in cds) and (rest in cmd or rest in obs):
+                return True
+            if dir_part in cmd and re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(rest)}(?![A-Za-z0-9_.-])", obs):
+                return True
+        return False
 
     for path in edited:                              # the first event that showed each edited path
         shown = next((event["index"] for event in kept if touches(event, path)), None)

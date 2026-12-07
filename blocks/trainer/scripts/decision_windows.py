@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import PurePosixPath
 
 SCHEMA = "legoflow.decision_window.v1"
 TOO_LONG = "the action does not fit the window"
@@ -111,6 +112,13 @@ def targets_of(message: dict) -> list[dict]:
 
 REDIRECTS = re.compile(r"(?:^|[\s;&|])(?:>>|>)\s*([^\s;&|<>]+)")     # `> file`, `>> file`; never `2>&1`
 TEE = re.compile(r"\btee\s+(?:-a\s+)?([^\s;&|]+)")
+CD_RE = re.compile(r"(?:^|[;&|\n])\s*cd\s+([^\s;&|\"']+)")
+GENERIC_PATH_PARTS = {
+    "src", "lib", "app", "pkg", "cmd", "internal", "include", "bin", "core",
+    "test", "tests", "spec", "specs", "types", "type", "index", "main", "init",
+    "mod", "util", "utils", "common", "base", "helpers", "helper", "config",
+    "plugin", "plugins", "wrapper", "wrappers", "server", "client", "api",
+}
 
 
 def overwritten_by(message: dict) -> list[str]:
@@ -118,6 +126,16 @@ def overwritten_by(message: dict) -> list[str]:
     lesson does not say, every file it writes is taken to have been there."""
     said = message.get("overwrites")
     return sorted({str(path) for path in said}) if isinstance(said, list) else edited_by(message)
+
+
+def _parsed_arguments(function: dict) -> dict | str:
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments or "{}")
+        except ValueError:
+            return arguments
+    return arguments if isinstance(arguments, dict) else {}
 
 
 def edited_by(message: dict) -> list[str]:
@@ -128,12 +146,7 @@ def edited_by(message: dict) -> list[str]:
         return sorted({str(path) for path in said})
     paths = []
     for function in targets_of(message):
-        arguments = function.get("arguments")
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments or "{}")
-            except ValueError:
-                arguments = {}
+        arguments = _parsed_arguments(function)
         if not isinstance(arguments, dict):
             continue
         if function.get("name") == "write_file" and arguments.get("path"):
@@ -148,18 +161,48 @@ def named(window: list[dict], before: int, path: str) -> bool:
     """Whether the window shows a path: a call before the target named it or its output named it, and the result
     of that call is inside the window too. A call whose result fell out shows nothing, and neither does a path
     merely named by a later call."""
+    parts = PurePosixPath(path).parts
+    splits = [("/".join(parts[:idx]), "/".join(parts[idx:])) for idx in range(1, len(parts))]
     for index in range(before - 1):
         message, following = window[index], window[index + 1]
-        if message.get("role") == "assistant" and following.get("role") == "tool" \
-                and (any(path in str(function.get("arguments") or "") for function in targets_of(message))
-                     or path in str(following.get("content") or "")):
+        if message.get("role") != "assistant" or following.get("role") != "tool":
+            continue
+        arg_texts: list[str] = []
+        for function in targets_of(message):
+            parsed = _parsed_arguments(function)
+            if isinstance(parsed, dict):
+                arg_texts.extend(str(value) for value in parsed.values())
+            else:
+                arg_texts.append(str(parsed))
+        out_text = str(following.get("content") or "")
+        if any(path in text for text in arg_texts) or path in out_text:
             return True
+        cds = [match.rstrip("/") for text in arg_texts for match in CD_RE.findall(text)]
+        for dir_part, rest in splits:
+            if any(cd == dir_part or cd.endswith("/" + dir_part) for cd in cds) \
+                    and (any(rest in text for text in arg_texts) or rest in out_text):
+                return True
+            if any(dir_part in text for text in arg_texts) \
+                    and re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(rest)}(?![A-Za-z0-9_.-])", out_text):
+                return True
     return False
 
 
 def in_task(task: list[dict], path: str) -> bool:
-    """Whether the task's statement names a path."""
-    return any(path in str(message.get("content") or "") for message in task)
+    """Whether the task's statement names a path or every distinctive stem of a newly created file path."""
+    texts = [str(message.get("content") or "") for message in task]
+    if any(path in text for text in texts):
+        return True
+    stems = [
+        base for seg in PurePosixPath(path).parts
+        for base in (seg.split(".", 1)[0].strip("_"),)
+        if len(base) >= 3 and base.lower() not in GENERIC_PATH_PARTS
+    ]
+    if not stems:
+        return False
+    joined = "\n".join(texts)
+    return all(re.search(rf"(?<![A-Za-z0-9]){re.escape(stem)}(?![A-Za-z0-9])", joined, flags=re.IGNORECASE)
+               for stem in stems)
 
 
 def opening(messages: list[dict]) -> list[dict]:
