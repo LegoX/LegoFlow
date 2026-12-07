@@ -54,6 +54,7 @@ def _load(name: str):
 replay = _load("replay_agent")                       # the task's tests, run where Harbor's verifier runs them
 progress, provenance = replay.progress, replay.container.progress.provenance
 protocol = _load("replay_protocol")                  # the certificate
+probe_tools = protocol.probe
 lesson = _load("compact_lesson")                     # what a certificate still teaches
 handoff = _load("handoff_agent")                     # the way a map is read, shared with the teacher's agent
 read_map = handoff.read_map
@@ -120,9 +121,47 @@ def finish_position(record: dict) -> int | None:
 
 
 VERIFICATION_RE = re.compile(
-    r"(?:^|[;&|(\s])(?:\S*/)?(?:python(?:3(?:\.\d+)?)?\s+-m\s+(?:pytest|unittest)|pytest|py\.test|nosetests|tox|"
-    r"go\s+test|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|mvn\s+test|rspec)\b"
+    r"(?:^|[;&|(\s])(?:\S*/)?(?:python(?:3(?:\.\d+)?)?\s+(?:-m\s+(?:pytest|unittest)|\S*test\S*\.py\b|\S+\.py\b|-c\b)|"
+    r"pytest|py\.test|nosetests|tox|go\s+test|cargo\s+(?:test|check)|(?:npm|pnpm|yarn)\s+test|mvn\s+test|rspec|"
+    r"(?:npx\s+)?(?:jest|vitest|mocha|tsc)|ctest|ninja|make(?:\s+\S+)?|node\s+\S+)\b"
 )
+
+
+def _exit_code(exit_codes: dict, idx: int) -> int | None:
+    if idx in exit_codes:
+        return exit_codes[idx]
+    return exit_codes.get(str(idx))
+
+
+def _match_thoughts(record: dict, trial: Path, up_to: int | None = None) -> tuple[list[str | None], str | None]:
+    events = ran(record, up_to=up_to)
+    traj = probe_tools.trajectory_thoughts(trial)
+    traj_pos = 0
+    matched: list[str | None] = []
+    for event in events:
+        if isinstance(event.get("thought"), str) and event["thought"].strip():
+            matched.append(event["thought"].strip())
+            continue
+        cmd = str(event.get("command") or "").strip()
+        thought = None
+        for idx in range(traj_pos, len(traj)):
+            t_kind, t_cmd, t_thought = traj[idx]
+            if t_kind == "shell" and t_cmd == cmd:
+                thought = t_thought
+                traj_pos = idx + 1
+                break
+        matched.append(thought)
+    finish_thought: str | None = None
+    for event in record.get("events") or []:
+        if isinstance(event, dict) and (event.get("tool") == "finish" or event.get("note") == "finish"):
+            if isinstance(event.get("thought"), str) and event["thought"].strip():
+                finish_thought = event["thought"].strip()
+    if finish_thought is None:
+        for t_kind, _t_cmd, t_thought in reversed(traj):
+            if t_kind == "finish":
+                finish_thought = t_thought
+                break
+    return matched, finish_thought
 
 
 def finish_target(certificate: dict, actions: dict) -> tuple[int | None, str | None]:
@@ -131,19 +170,26 @@ def finish_target(certificate: dict, actions: dict) -> tuple[int | None, str | N
     if certificate.get("confirmed") is not True or first is None:
         return None, None
     first = int(first)
-    mutated = {int(state.get("index") or 0) for state in certificate.get("states") or []
-               if int(state.get("index") or 0) > first}
+    states = certificate.get("states") or []
+    mutated = {int(state.get("index") or 0) for state in states if int(state.get("index") or 0) > first}
+    regressed = {int(state.get("index") or 0) for state in states
+                 if int(state.get("index") or 0) > first and state.get("reward") != 1.0}
+    first_regress = min(regressed, default=None)
     observed = actions.get("finish_after")
     if observed is not None and first <= int(observed) <= len(certificate["events"]) \
-            and not any(idx <= int(observed) for idx in mutated):
+            and (first_regress is None or int(observed) < first_regress):
         return int(observed), actions.get("finish_actor") or actions.get("solver")
     exit_codes = certificate.get("exit_codes") or {}
-    for idx in range(first + 1, len(certificate["events"]) + 1):
+    actors = actions.get("actors") or []
+    last_pass = max([first, *[int(state.get("index") or 0) for state in states
+                               if int(state.get("index") or 0) > first and state.get("reward") == 1.0
+                               and (first_regress is None or int(state.get("index") or 0) < first_regress)]])
+    limit = min(first_regress - 1, len(certificate["events"])) if first_regress is not None else len(certificate["events"])
+    for idx in range(last_pass + 1, limit + 1):
         if idx in mutated:
             break
         ev = certificate["events"][idx - 1]
-        if ev.get("kind") == "shell" and VERIFICATION_RE.search(str(ev.get("command") or "")) and exit_codes.get(idx) == 0:
-            actors = actions.get("actors") or []
+        if ev.get("kind") == "shell" and VERIFICATION_RE.search(str(ev.get("command") or "")) and _exit_code(exit_codes, idx) == 0:
             return idx, actors[idx - 1] if idx <= len(actors) else actions.get("solver")
     return None, None
 
@@ -157,42 +203,59 @@ def actions_of(trial: Path) -> dict:
     if handoff_record.is_file():
         record = json.loads(handoff_record.read_text(encoding="utf-8"))
         commands: list[str] = []
+        thoughts: list[str | None] = []
         probed: dict | None = None
+        student_finish_thought: str | None = None
         continued = bool(record.get("continued") and (record.get("snapshot") or {}).get("trial"))
         if continued:
-            probed = json.loads((Path(str(record["snapshot"]["trial"])) / "agent" / "probe.json").read_text(encoding="utf-8"))
-            commands += [event["command"] for event in ran(probed, up_to=int((probed.get("snapshot") or {}).get("call") or 0))]
+            probe_trial = Path(str(record["snapshot"]["trial"]))
+            probed = json.loads((probe_trial / "agent" / "probe.json").read_text(encoding="utf-8"))
+            snap_call = int((probed.get("snapshot") or {}).get("call") or 0)
+            commands += [event["command"] for event in ran(probed, up_to=snap_call)]
+            s_thoughts, student_finish_thought = _match_thoughts(probed, probe_trial, up_to=snap_call)
+            thoughts += s_thoughts
         boundary = len(commands)
         commands += [event["command"] for event in ran(record)]
+        h_thoughts, handoff_finish_thought = _match_thoughts(record, trial)
+        thoughts += h_thoughts
         teacher = any(event.get("executed") for event in ran(record))
         obs = finish_position(record) if teacher else (finish_position(probed) if probed else None)
         finish_after = (boundary + obs) if (obs is not None and teacher) else obs
         finish_actor = "teacher" if (obs is not None and teacher) else ("student" if obs is not None else None)
+        finish_thought = handoff_finish_thought if teacher else student_finish_thought
         return {"events": [{"kind": "shell", "command": command} for command in commands],
                 "actors": ["student"] * boundary + ["teacher"] * (len(commands) - boundary),
+                "thoughts": thoughts,
                 "boundary": boundary if (continued and teacher) else None, "commands": commands, "kind": "handoff",
                 "continued": continued, "solver": "student" if (continued and not teacher) else "teacher",
-                "workdir": None, "finish_after": finish_after, "finish_actor": finish_actor}
+                "workdir": None, "finish_after": finish_after, "finish_actor": finish_actor,
+                "finish_thought": finish_thought}
     if probe_record.is_file():
         record = json.loads(probe_record.read_text(encoding="utf-8"))
         commands = [event["command"] for event in ran(record)]
+        thoughts, finish_thought = _match_thoughts(record, trial)
         actor = str(record.get("actor") or "student")        # a teacher works in the same harness, and says so
         return {"events": [{"kind": "shell", "command": command} for command in commands], "actors": [actor] * len(commands),
+                "thoughts": thoughts,
                 "boundary": None, "commands": commands, "kind": "probe", "continued": False, "solver": actor,
-                "workdir": record.get("workdir"), "finish_after": finish_position(record), "finish_actor": actor}
+                "workdir": record.get("workdir"), "finish_after": finish_position(record), "finish_actor": actor,
+                "finish_thought": finish_thought}
     events = events_of(progress.calls_with_tokens(trial))
-    return {"events": events, "actors": ["teacher"] * len(events), "boundary": None, "commands": None, "kind": "transcript",
-            "continued": False, "solver": "teacher", "workdir": None, "finish_after": None, "finish_actor": None}
+    return {"events": events, "actors": ["teacher"] * len(events), "thoughts": [None] * len(events),
+            "boundary": None, "commands": None, "kind": "transcript",
+            "continued": False, "solver": "teacher", "workdir": None, "finish_after": None, "finish_actor": None,
+            "finish_thought": None}
 
 
-def history_of(certificate: dict, actors: list[str]) -> list[dict]:
+def history_of(certificate: dict, actors: list[str], thoughts: list[str | None] | None = None) -> list[dict]:
     """The history a lesson is cut from: one entry an event as it was applied, with what it showed, what it changed
     and which of the changed files existed before."""
     changed = {state["index"]: state.get("step_files", state["files"]) for state in certificate["states"]}
     overwrites = {state["index"]: state.get("step_overwrites", state.get("overwrites", [])) for state in certificate["states"]}
     return [{"id": f"call-{index}", "index": index, "actor": actors[index - 1] if index <= len(actors) else "teacher",
              "replay": event, "observation": certificate["observations"].get(index), "edited": changed.get(index, []),
-             "overwrites": overwrites.get(index, []), "reasoning": None}
+             "overwrites": overwrites.get(index, []), "reasoning": None,
+             "thought": thoughts[index - 1] if thoughts and index <= len(thoughts) else None}
             for index, event in enumerate(certificate["events"], start=1)]
 
 
@@ -297,12 +360,13 @@ class CertifyAgent(BaseAgent):                       # type: ignore[misc,valid-t
                 finish_after, finish_actor = finish_target(certificate, actions)
                 report = await asyncio.to_thread(
                     lesson.compact,
-                    history_of(certificate, actors),
+                    history_of(certificate, actors, thoughts=actions.get("thoughts")),
                     certificate,
                     record["provenance"],
                     replayer if self._cut else None,
                     finish_after=finish_after,
                     finish_actor=finish_actor,
+                    finish_thought=actions.get("finish_thought"),
                 )
                 await protocol.reset(environment, root, certificate["base"], certificate["present"])
                 record.update({key: report[key] for key in ("lessons", "history", "kept", "dropped", "reason", "required_evidence",

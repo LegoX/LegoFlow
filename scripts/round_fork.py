@@ -174,7 +174,8 @@ def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokeni
               "labels": written["labels"]}   # what the child really trains on
     write_once(folder / "mix.json", json.dumps(chosen, indent=1) + "\n")
     request = {"base": str(base), "parent_adapter": named(parent), "dataset_file": named(folder / "lf.json"),
-               "dataset_name": f"{name}-round-{round_}", "output_dir": named(folder / "training"), "gpu": int(gpu)}
+               "dataset_name": f"{name}-round-{round_}", "output_dir": named(folder / "training"),
+               "learning_rate": 2e-5, "gpu": int(gpu)}
     write_once(folder / "request.json", json.dumps(request, indent=1) + "\n")
     if parent_receipt is not None:
         write_once(folder / "plant.json", json.dumps(plant_spec(folder, parent, parent_receipt, parent_plant or {}, chosen), indent=1) + "\n")

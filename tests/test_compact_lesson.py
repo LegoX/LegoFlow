@@ -217,3 +217,41 @@ def test_touches_recognizes_subdir_cd_for_required_evidence() -> None:
     ]
     report = compact.compact(history, certificate, {"leaked": False, "noop": False})
     assert report["required_evidence"].get("pkg/calc.py") == 2
+
+
+def test_compact_emits_bounded_thoughts_while_dropping_private_reasoning() -> None:
+    events = [
+        {"kind": "shell", "command": "cat a.py"},
+        {"kind": "write", "path": "a.py", "content": "x = 3\n"},
+        {"kind": "shell", "command": "pytest -q"},
+    ]
+    certificate = {
+        "schema": "legoflow.replay_certificate.v1",
+        "first_pass": 2,
+        "confirmed": True,
+        "events": events,
+        "states": [
+            {"index": 2, "sha256": "d" * 64, "files": ["a.py"], "overwrites": ["a.py"], "reward": 1.0},
+            {"index": 3, "sha256": "d" * 64, "files": ["a.py"], "overwrites": ["a.py"], "reward": 1.0},
+        ],
+        "observations": {1: "x = 1\n", 2: "(no output)", 3: "1 passed\n(exit status 0)"},
+    }
+    history = [
+        {"id": "call-1", "index": 1, "actor": "teacher", "replay": events[0], "observation": "x = 1\n",
+         "edited": [], "overwrites": [], "reasoning": "<think>private</think>", "thought": "Inspecting a.py first."},
+        {"id": "call-2", "index": 2, "actor": "teacher", "replay": events[1], "observation": "(no output)",
+         "edited": ["a.py"], "overwrites": ["a.py"], "reasoning": None, "thought": "Updating a.py to x = 3."},
+        {"id": "call-3", "index": 3, "actor": "teacher", "replay": events[2], "observation": "1 passed",
+         "edited": [], "overwrites": [], "reasoning": None, "thought": "Running tests."},
+    ]
+    report = compact.compact(history, certificate, {"leaked": False, "noop": False},
+                             finish_after=3, finish_actor="teacher", finish_thought="All tests pass; finishing.")
+    assert report["reasoning_dropped"] == 1
+    assistants = [m for m in report["history"] if m["role"] == "assistant"]
+    assert [m.get("content") for m in assistants] == [
+        "Inspecting a.py first.",
+        "Updating a.py to x = 3.",
+        "Running tests.",
+        "All tests pass; finishing.",
+    ]
+    assert "<think>" not in json.dumps(report["history"])

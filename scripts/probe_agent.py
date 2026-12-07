@@ -60,6 +60,7 @@ DEFAULT_MAX_TOKENS = 4096                            # output budget per reply (
 NOT_SOURCE = ("/logs/", "/tests/", "/solution/", "/tmp/", ".git/")   # the grader's and the agent's own places
 LEAVINGS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}     # what running code leaves behind
 THINKING = re.compile(r"<think>.*?(</think>|$)", re.S)
+TOOL_MARKUP_RE = re.compile(r"<tool_call>.*|</?function[^>]*>.*|</?parameter[^>]*>.*", re.S)
 
 
 def is_source(name: str) -> bool:
@@ -135,6 +136,82 @@ def parse_call(message: dict) -> tuple[str | None, dict | None, str | None]:
 def said(message: dict) -> str | None:
     """What the model said out loud, its reasoning left out."""
     return THINKING.sub("", str(message.get("content") or "")).strip() or None
+
+
+def _clip_thought(text: str, max_chars: int, *, from_end: bool = False) -> str | None:
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return text
+    if not from_end:
+        prefix = text[:max_chars]
+        for sep in ("\n", ". ", "! ", "? "):
+            cut = prefix.rfind(sep)
+            if cut >= max_chars // 2:
+                return prefix[:cut + (1 if sep != "\n" else 0)].rstrip()
+        cut = prefix.rfind(" ")
+        return (prefix[:cut] if cut > max_chars // 2 else prefix).rstrip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    kept: list[str] = []
+    for sent in reversed(sentences):
+        candidate = f"{sent} {' '.join(kept)}".strip() if kept else sent
+        if len(candidate) <= max_chars:
+            kept.append(sent)
+        elif not kept:
+            tail = sent[-max_chars:]
+            cut = tail.find(" ")
+            return (tail[cut + 1:] if 0 < cut < len(tail) // 2 else tail).strip() or None
+        else:
+            break
+    return " ".join(reversed(kept)).strip() or None
+
+
+def concise_thought(message: dict, max_chars: int = 400) -> str | None:
+    """Bounded visible action-planning thought from a model message (`content` else concluding `reasoning_content`)."""
+    content_raw = TOOL_MARKUP_RE.sub("", THINKING.sub("", str(message.get("content") or ""))).strip()
+    if content_raw:
+        return _clip_thought(content_raw, max_chars, from_end=False)
+    reasoning_raw = TOOL_MARKUP_RE.sub("", THINKING.sub("", str(message.get("reasoning_content") or ""))).strip()
+    if not reasoning_raw:
+        return None
+    paras = [p.strip() for p in re.split(r"\n\s*\n", reasoning_raw) if p.strip()]
+    if not paras:
+        return None
+    return _clip_thought(paras[-1], max_chars, from_end=True)
+
+
+def trajectory_thoughts(trial: Path) -> list[tuple[str, str, str | None]]:
+    """Extract `(tool_name, command_or_empty, concise_thought)` per valid tool call in `litellm-trajectory.jsonl`."""
+    traj = trial / "agent" / "litellm-trajectory.jsonl"
+    if not traj.is_file():
+        return []
+    found: list[tuple[str, str, str | None]] = []
+    for raw in traj.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        rb = row.get("response_body") or row.get("response") or {}
+        if not isinstance(rb, dict):
+            continue
+        choices = rb.get("choices") or []
+        msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
+        if not isinstance(msg, dict):
+            continue
+        tool, arguments, problem = parse_call(msg)
+        if problem:
+            continue
+        thought = concise_thought(msg)
+        if tool == "finish":
+            found.append(("finish", "", thought))
+        elif tool == "shell":
+            cmd = str((arguments or {}).get("command") or "").strip()
+            if cmd:
+                found.append(("shell", cmd, thought))
+    return found
 
 
 def counted(value: object) -> int:
@@ -279,11 +356,11 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
                 event["note"] = problem
                 observation = f"error: {problem}"
             elif tool == "finish":
-                event.update(parsed=True, executed=True, tool="finish", note="finish")
+                event.update(parsed=True, executed=True, tool="finish", note="finish", thought=concise_thought(message))
                 break
             elif tool == "shell" and str((arguments or {}).get("command") or "").strip():
                 command = str(arguments["command"]).strip()
-                event.update(parsed=True, tool="shell", command=command)
+                event.update(parsed=True, tool="shell", command=command, thought=concise_thought(message))
                 if len(calls) > 1:
                     event["note"] = f"only the first of {len(calls)} calls was run"
                 try:

@@ -322,3 +322,61 @@ def test_finish_lesson_emitted_only_after_confirmed_post_edit_check_or_observed_
     assert len(finish_chk) == 1
     assert any(m.get("role") == "assistant" and "unittest" in str(m["tool_calls"][0]["function"]["arguments"].get("command") or "")
                for m in finish_chk[0]["messages"][:-1])
+
+
+def test_messages_of_noncontiguous_spans_read_balancing_and_post_pass_finish(tmp_path: Path) -> None:
+    # 1. Non-contiguous pinned spans reconstruct exact window messages in make_lessons.messages_of.
+    msgs = [
+        {"role": "system", "content": "Fix."},
+        {"role": "user", "content": "Fix calc bug."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "shell", "arguments": {"command": "cat a.py"}}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "x = 1\n"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "shell", "arguments": {"command": "cat big.txt"}}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "noise " * 300},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "shell", "arguments": {"command": "echo 'x = 2' > a.py"}}}],
+         "edited": ["a.py"], "overwrites": ["a.py"]},
+    ]
+    dec = making.windows.decide(Chars(), msgs, making.TOOL_SCHEMA, cutoff_len=1200, boundary=6)
+    assert dec["rejected"] == [] and len(dec["windows"]) == 1
+    picked = making.messages_of(dec["windows"][0], msgs)
+    assert [m.get("tool_calls", [{}])[0].get("id") or m.get("tool_call_id") or m["role"] for m in picked] == [
+        "system", "user", "c1", "c1", "c3"
+    ]
+
+    # 2. Read/edit balancing drops blind /repo, /tmp writes, failed reads, and excess reads while keeping edits + finish.
+    events = [
+        {"kind": "shell", "command": "cd /repo && ls"},
+        {"kind": "shell", "command": "cat /does/not/exist"},
+        {"kind": "shell", "command": "ls extra1"},
+        {"kind": "shell", "command": "ls extra2"},
+        {"kind": "shell", "command": "cat > /tmp/scratch.py <<'EOF'\nprint(1)\nEOF"},
+        {"kind": "shell", "command": "cat a.py"},
+        {"kind": "shell", "command": "printf 'x = 3\\n' > a.py"},
+        {"kind": "shell", "command": "printf 'y = 4\\n' > test_a.py"},
+        {"kind": "shell", "command": "npx jest --coverage=false"},
+    ]
+    cert = {
+        "schema": "legoflow.replay_certificate.v1",
+        "first_pass": 7,
+        "confirmed": True,
+        "events": events,
+        "states": [
+            {"index": 7, "sha256": "e" * 64, "files": ["a.py"], "overwrites": ["a.py"], "reward": 1.0},
+            {"index": 8, "sha256": "f" * 64, "files": ["a.py", "test_a.py"], "overwrites": ["a.py"],
+             "step_files": ["test_a.py"], "step_overwrites": [], "reward": 1.0},
+        ],
+        "observations": {i + 1: ("x = 1\n" if i == 5 else "") for i in range(9)},
+        "exit_codes": {"1": 1, "2": 1, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0, "8": 0, "9": 0},
+    }
+    actions = {"actors": ["teacher"] * 9, "solver": "teacher", "finish_after": None, "finish_actor": "teacher"}
+    fin_idx, fin_actor = certify.finish_target(cert, actions)
+    assert (fin_idx, fin_actor) == (9, "teacher")
+    hist = certify.history_of(cert, actions["actors"])
+    compacted = certify.lesson.compact(hist, cert, {"leaked": False, "noop": False},
+                                       finish_after=fin_idx, finish_actor=fin_actor)
+    record = {"task": "o__r-1", "error": None, "kind": "probe", "solver": "teacher", "teacher_boundary": None,
+              "instruction": "Fix a.py.", "certificate": cert, **{k: compacted[k] for k in compacted}}
+    lines = making.lines_of(record, Chars(), 4096, "inherited", "teacher_only")
+    target_events = [line["target_event"] for line in lines]
+    assert "call-1" not in target_events and "call-2" not in target_events and "call-5" not in target_events
+    assert "call-6" in target_events and "call-7" in target_events and "call-finish" in target_events

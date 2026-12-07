@@ -15,7 +15,7 @@ A request (JSON) and its defaults:
    "dataset_file": "<LF json>", "dataset_name": "round2", "output_dir": "<run dir>",
    "template": "qwen3_5", "cutoff_len": 4096, "enable_thinking": false, "flash_attn": "sdpa",
    "lora": {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0},
-   "batch": {"per_device": 1, "accumulation": 16}, "learning_rate": 1e-4, "epochs": 1.0, "steps": null,
+   "batch": {"per_device": 1, "accumulation": 16}, "learning_rate": 2e-5, "epochs": 1.0, "steps": null,
    "warmup_steps": 0.1, "max_grad_norm": 1.0, "seed": 42, "double_quantization": true,
    "logging_steps": 5, "save_steps": 100, "gpu": 0}
 
@@ -99,7 +99,7 @@ def problems(request: dict) -> list[str]:
         found.append(f"epochs: a number above 0, not {epochs!r}")
     if not whole(request.get("gpu", 0), 0, 15):
         found.append(f"gpu: the card's index, not {request.get('gpu')!r}")
-    if not isinstance(request.get("learning_rate", 1e-4), (int, float)) or request.get("learning_rate", 1e-4) <= 0:
+    if not isinstance(request.get("learning_rate", 2e-5), (int, float)) or request.get("learning_rate", 2e-5) <= 0:
         found.append("learning_rate: a number above 0")
     return found
 
@@ -147,7 +147,7 @@ def training_yaml(request: dict, out: Path) -> dict:
         "save_steps": request.get("save_steps", 100), "save_only_model": True, "overwrite_output_dir": False,
         "plot_loss": True, "report_to": "none",
         "per_device_train_batch_size": batch["per_device"], "gradient_accumulation_steps": batch["accumulation"],
-        "gradient_checkpointing": True, "learning_rate": request.get("learning_rate", 1e-4),
+        "gradient_checkpointing": True, "learning_rate": request.get("learning_rate", 2e-5),
         "lr_scheduler_type": "cosine", "warmup_steps": warmup,
         "max_grad_norm": request.get("max_grad_norm", 1.0), "bf16": True,
         "flash_attn": request.get("flash_attn", "sdpa"),      # the block's own default; a hybrid model needs no flash build

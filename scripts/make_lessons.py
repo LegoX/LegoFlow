@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -51,11 +52,16 @@ def _load(name: str, folder: Path):
 
 
 probe = _load("probe_agent", ROOT)
+certify = _load("certify_agent", ROOT)
+lesson_cut = _load("compact_lesson", ROOT)
 SYSTEM = probe.SYSTEM
 TOOL_SCHEMA = probe.TOOLS
 SHELL, FINISH = TOOL_SCHEMA
 windows = _load("decision_windows", ROOT.parent / "blocks" / "trainer" / "scripts")
 qlora = _load("qlora_config", ROOT.parent / "blocks" / "trainer" / "scripts")
+BLIND_DIR_RE = re.compile(r"(?:^|[\s;|&])cd\s+/(?:repo|workspace)\b|/(?:repo|workspace)(?:/|\s|$|;|&)")
+TMP_WRITE_RE = re.compile(r"(?:>|>>|\btee\s+(?:-a\s+)?)\s*/tmp/|open\(\s*['\"]/tmp/")
+MAX_EXTRA_READS = 2
 
 
 def digest(messages: list[dict]) -> str:
@@ -84,16 +90,15 @@ def shown(messages: list[dict]) -> list[dict]:
 
 
 def messages_of(span: dict, messages: list[dict]) -> list[dict]:
-    """The messages of one window: the task, then the run of messages the window keeps (the first after the task has
-    its own index in the lesson)."""
-    indexes = [entry["index"] for entry in span["spans"] if entry["role"] != "task"]
-    if not indexes:
-        return messages[:1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)]
-    first = min(indexes)
-    if span["spans"][0]["role"] == "task":
-        head = 1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)
-        return messages[:head] + messages[first:max(indexes) + 1]
-    return messages[first:max(indexes) + 1]
+    """The messages of one window in exact span order (including any non-contiguous pinned evidence)."""
+    head = 1 + next((index for index, message in enumerate(messages) if message.get("role") == "user"), 0)
+    picked: list[int] = []
+    for entry in span["spans"]:
+        if entry["role"] == "task":
+            picked.extend(range(head))
+        else:
+            picked.append(int(entry["index"]))
+    return [messages[idx] for idx in picked] if picked else messages[:head]
 
 
 def write_training_records(selected: list[dict], out_path: Path, tokenizer, cutoff: int = 4096, *,
@@ -135,6 +140,103 @@ def load_hf_tokenizer(tokenizer_spec: str, template_path: Path | None = None):
     return tokenizer
 
 
+def _event_num(event_id: object) -> int | None:
+    text = str(event_id or "")
+    if text.startswith("call-") and text[5:].isdigit():
+        return int(text[5:])
+    return int(text) if text.isdigit() else None
+
+
+def _exit_code_of(certificate: dict, ev_num: int | None) -> int | None:
+    if ev_num is None:
+        return None
+    codes = certificate.get("exit_codes") or {}
+    return codes[ev_num] if ev_num in codes else codes.get(str(ev_num))
+
+
+def _command_of_msg(message: dict) -> str:
+    calls = message.get("tool_calls") or []
+    if not calls or not isinstance(calls[0], dict):
+        return ""
+    fn = calls[0].get("function") or {}
+    args = fn.get("arguments")
+    if isinstance(args, dict):
+        return str(args.get("command") or "")
+    if isinstance(args, str):
+        try:
+            loaded = json.loads(args or "{}")
+            return str(loaded.get("command") or "") if isinstance(loaded, dict) else ""
+        except ValueError:
+            return ""
+    return ""
+
+
+def _is_clean_read(message: dict, certificate: dict) -> bool:
+    if message.get("edited"):
+        return False
+    cmd = _command_of_msg(message)
+    if not cmd or BLIND_DIR_RE.search(cmd) or TMP_WRITE_RE.search(cmd):
+        return False
+    code = _exit_code_of(certificate, _event_num(message.get("event")))
+    return code is None or code == 0
+
+
+def _extra_read_events(record: dict, history: list[dict], actor: str,
+                       required_nums: set[int], loc_finals: set[object]) -> set[object]:
+    """Select up to `MAX_EXTRA_READS` clean pre-edit file reads closest before source edits."""
+    certificate = record.get("certificate") or {}
+    edit_positions = [idx for idx, m in enumerate(history) if m.get("role") == "assistant" and m.get("edited")]
+    if not edit_positions:
+        return set()
+    candidates: list[tuple[int, int, object]] = []
+    for idx, msg in enumerate(history):
+        if msg.get("role") != "assistant" or msg.get("actor") != actor:
+            continue
+        ev_id = msg.get("event")
+        ev_num = _event_num(ev_id)
+        if ev_num in required_nums or ev_id in loc_finals or not _is_clean_read(msg, certificate):
+            continue
+        following_edits = [e_idx for e_idx in edit_positions if e_idx > idx]
+        if not following_edits:
+            continue
+        candidates.append((following_edits[0] - idx, -idx, ev_id))
+    candidates.sort()
+    chosen: set[object] = set()
+    for _, _, ev_id in candidates:
+        if ev_id not in chosen:
+            chosen.add(ev_id)
+            if len(chosen) >= MAX_EXTRA_READS:
+                break
+    return chosen
+
+
+def refresh_record(record: dict) -> dict:
+    """Re-cut a confirmed certification record offline from its saved trial + trajectory (preserving unneeded drops)."""
+    cert = record.get("certificate") or {}
+    trial_raw = record.get("trial")
+    if record.get("error") or cert.get("confirmed") is not True or not trial_raw or not Path(str(trial_raw)).is_dir():
+        return record
+    try:
+        actions = certify.actions_of(Path(str(trial_raw)))
+    except (OSError, ValueError, KeyError, TypeError):
+        return record
+    cert_norm = dict(cert)
+    cert_norm["observations"] = {int(k): v for k, v in (cert.get("observations") or {}).items()}
+    if cert.get("exit_codes") is not None:
+        cert_norm["exit_codes"] = {int(k): v for k, v in (cert.get("exit_codes") or {}).items()}
+    unneeded_ids = {str(item.get("id")) for item in (record.get("dropped") or [])
+                    if isinstance(item, dict) and item.get("why") == lesson_cut.UNNEEDED}
+    hist = certify.history_of(cert_norm, actions["actors"], thoughts=actions.get("thoughts"))
+    finish_after, finish_actor = certify.finish_target(cert_norm, actions)
+    report = lesson_cut.compact(
+        hist, cert_norm, record.get("provenance") or {}, None,
+        finish_after=finish_after, finish_actor=finish_actor, finish_thought=actions.get("finish_thought"),
+        unneeded_ids=unneeded_ids,
+    )
+    return {**record, **{k: report[k] for k in ("lessons", "history", "kept", "dropped", "reason",
+                                                "required_evidence", "reasoning_dropped")}}
+
+
 def lines_of(record: dict, tokenizer, cutoff: int, source: str, sibling: str) -> list[dict]:
     """One line for each action of a certification's records that is to be taught; empty when it teaches nothing."""
     certificate = record.get("certificate") or {}
@@ -142,14 +244,27 @@ def lines_of(record: dict, tokenizer, cutoff: int, source: str, sibling: str) ->
         return []
     history, actor, lines = record.get("history") or [], taught_actor(record), []
     opening = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": str(record.get("instruction") or "")}]
+    required_nums = {int(v) for v in (record.get("required_evidence") or {}).values() if isinstance(v, (int, str))}
+    loc_finals = {taught["events"][-1] for taught in record["lessons"]
+                  if taught.get("kind") == "localization" and taught.get("events")}
+    extra_reads = _extra_read_events(record, history, actor, required_nums, loc_finals)
     for taught in record["lessons"]:
         wanted = set(taught["events"])
         kept = [message for message in history if message.get("event") in wanted]      # by the event's own id, never its place
         for position, message in enumerate(kept):
             if message.get("role") != "assistant" or message.get("actor") != actor:
                 continue                              # shown, not taught: another actor's action, or a tool's answer
-            if taught["kind"] == "finish" and message.get("event") != taught["events"][-1]:
-                continue                              # earlier shell turns are supervised by localization/repair alone
+            if taught["kind"] == "finish":
+                if message.get("event") != taught["events"][-1]:
+                    continue                          # earlier shell turns are supervised by localization/repair alone
+            elif not message.get("edited"):
+                if not _is_clean_read(message, certificate):
+                    continue
+                ev_id = message.get("event")
+                ev_num = _event_num(ev_id)
+                is_loc_final = ev_id in loc_finals
+                if not (ev_num in required_nums or is_loc_final or ev_id in extra_reads):
+                    continue
             messages = opening + kept[:position + 1]
             decision = windows.decide(tokenizer, messages, TOOL_SCHEMA, cutoff, boundary=len(messages) - 1)
             if decision["rejected"] or len(decision["windows"]) != 1:
@@ -180,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tokenizer = load_hf_tokenizer(args.tokenizer, args.template)
         rendering = windows.from_transformers(tokenizer)
-        records = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(args.job.glob("*/agent/lesson.json"))]
+        records = [refresh_record(json.loads(path.read_text(encoding="utf-8"))) for path in sorted(args.job.glob("*/agent/lesson.json"))]
         made = [(record, lines_of(record, rendering, args.cutoff, args.source, args.sibling)) for record in records]
     except ImportError as failure:
         print(f"ERROR: no tokenizer here ({failure}); run where transformers is installed", file=sys.stderr)

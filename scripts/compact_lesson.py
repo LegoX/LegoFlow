@@ -57,7 +57,8 @@ def reproduces(again: dict, kept: list[dict], passing: str | None) -> bool:
 
 
 def compact(history: list[dict], certificate: dict, provenance: dict, replayer=None, *,
-            finish_after: int | None = None, finish_actor: str | None = None) -> dict:
+            finish_after: int | None = None, finish_actor: str | None = None,
+            finish_thought: str | None = None, unneeded_ids: set[str] | None = None) -> dict:
     """The lessons a rollout still teaches, with what was kept and why the rest went."""
     report: dict = {"schema": SCHEMA, "lessons": [], "kept": [], "dropped": [], "history": [],
                     "required_evidence": {}, "reason": None, "reasoning_dropped": 0}
@@ -74,9 +75,10 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
         raise ValueError("a history's events are numbered 1, 2, 3 ... with no gap")
     if first > len(events):
         raise ValueError(f"the certificate's first pass is at event {first}; the history has {len(events)}")
-    mutated_after = [int(state.get("index") or 0) for state in certificate.get("states", []) if int(state.get("index") or 0) > first]
+    regressed_after = [int(state.get("index") or 0) for state in certificate.get("states", [])
+                       if int(state.get("index") or 0) > first and state.get("reward") != 1.0]
     effective_finish = (finish_after if finish_after is not None and first <= finish_after <= len(events)
-                        and not any(idx <= finish_after for idx in mutated_after) else None)
+                        and not any(idx <= finish_after for idx in regressed_after) else None)
     cutoff = effective_finish if effective_finish is not None else first
     report["dropped"] += [{"id": event["id"], "why": AFTER_PASS} for event in events if event["index"] > cutoff]
     kept = [event for event in events if event["index"] <= first]
@@ -109,6 +111,10 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
     for event in list(kept):
         if event["index"] in required or event.get("edited") or any(touches(event, path) for path in edited):
             continue                                 # a read of a file later edited is evidence too: an edit presupposes it
+        if unneeded_ids is not None and str(event.get("id")) in unneeded_ids:
+            kept = [other for other in kept if other is not event]
+            report["dropped"].insert(0, {"id": event["id"], "why": UNNEEDED})
+            continue
         if replayer is None:
             continue                                 # nothing in between is dropped without a replay
         trial = [other for other in kept if other is not event]
@@ -142,6 +148,8 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
                      "tool_calls": [{"id": call, "type": "function",
                                      "function": {"name": "shell", "arguments": {"command": command_of(event.get("replay") or {})}}}],
                      "actor": str(event.get("actor") or "teacher"), "event": event["id"]}
+        if isinstance(event.get("thought"), str) and event["thought"].strip():
+            assistant["content"] = event["thought"].strip()
         if event.get("edited"):
             assistant["edited"] = list(event["edited"])         # what that call changed, for the window builder
             if event.get("overwrites") is not None:
@@ -152,13 +160,16 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
     if effective_finish is not None:
         finish_id = "call-finish"
         actor = finish_actor or str((post_checks[-1] if post_checks else kept[-1]).get("actor") or "teacher")
-        report["history"].append({
+        finish_assistant = {
             "role": "assistant",
             "tool_calls": [{"id": finish_id, "type": "function",
                             "function": {"name": "finish", "arguments": {}}}],
             "actor": actor,
             "event": finish_id,
-        })
+        }
+        if isinstance(finish_thought, str) and finish_thought.strip():
+            finish_assistant["content"] = finish_thought.strip()
+        report["history"].append(finish_assistant)
         finish_prefix = repair_events + post_checks
         report["lessons"].append({
             "kind": "finish",

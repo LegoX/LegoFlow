@@ -493,3 +493,59 @@ def test_non_tool_empty_reply_uses_non_empty_whitespace_content_not_null(tmp_pat
     assert asked[3][-2]["content"] is None and len(asked[3][-2]["tool_calls"]) == 1
 
 
+def test_concise_thought_and_trajectory_thoughts(tmp_path: Path) -> None:
+    """`concise_thought` keeps bounded visible/concluding planning text while stripping thinking and tool XML."""
+    msg_content = {
+        "content": "<think>hidden</think>First I will inspect calc.py.<tool_call><function=shell></function></tool_call>",
+        "reasoning_content": "Unused long reasoning",
+    }
+    assert probe.concise_thought(msg_content) == "First I will inspect calc.py."
+
+    long_reasoning = (
+        "Let me inspect the repository structure and check old commits first.\n\n"
+        "Sentence one is just exploratory background fluff that we do not need when there is a clearer action sentence. "
+        "Now I will edit pkg/calc.py to fix the sign bug in add()."
+    )
+    thought = probe.concise_thought({"content": "", "reasoning_content": long_reasoning}, max_chars=90)
+    assert thought is not None and len(thought) <= 90
+    assert thought == "Now I will edit pkg/calc.py to fix the sign bug in add()."
+    assert "<think>" not in thought and "<tool_call>" not in thought
+
+    trial = tmp_path / "trial"
+    (trial / "agent").mkdir(parents=True)
+    rows = [
+        {
+            "response_body": {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Checking a.py before editing.",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "shell", "arguments": '{"command": "cat a.py"}'}}],
+                    }
+                }]
+            }
+        },
+        {
+            "response_body": {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning_content": "Tests passed cleanly.\n\nEverything looks verified, calling finish now.",
+                        "tool_calls": [{"id": "c2", "type": "function",
+                                        "function": {"name": "finish", "arguments": "{}"}}],
+                    }
+                }]
+            }
+        },
+    ]
+    (trial / "agent" / "litellm-trajectory.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    extracted = probe.trajectory_thoughts(trial)
+    assert extracted == [
+        ("shell", "cat a.py", "Checking a.py before editing."),
+        ("finish", "", "Everything looks verified, calling finish now."),
+    ]
+
+
+

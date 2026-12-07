@@ -301,6 +301,47 @@ def decide(tokenizer, messages: list[dict], tools: list[dict], cutoff_len: int, 
     def fits(candidate: list[dict]) -> bool:
         return len(tokenizer.encode(tokenizer.render(candidate, tools))) <= cutoff_len
 
+    def missing_paths(candidate: list[dict], target_msg: dict, overwritten: set[str]) -> list[str]:
+        return [path for path in edited_by(target_msg)
+                if not named(candidate, len(candidate) - 1, path) and (path in overwritten or not in_task(task, path))]
+
+    def pin_and_fit(index: int, message: dict, initial_low: int, overwritten: set[str],
+                    missing: list[str]) -> tuple[list[dict], list[int]] | None:
+        pin_starts: list[int] = []
+        search_limit = initial_low
+        # Allow one refinement pass in case adding pinned evidence evicts another file's read near `initial_low`.
+        for _ in range(2):
+            pairs = [k for k in range(len(task), search_limit - 1)
+                     if messages[k].get("role") == "assistant" and messages[k + 1].get("role") == "tool" and k not in pin_starts]
+            added = False
+            for path in missing:
+                chosen_k = next((k for k in pairs if named([messages[k], messages[k + 1], message], 2, path)
+                                 and fits(task + [messages[k], messages[k + 1], message])), None)
+                if chosen_k is None:
+                    return None
+                if chosen_k not in pin_starts:
+                    pin_starts.append(chosen_k)
+                    added = True
+            if not added and not pin_starts:
+                return None
+            pin_starts.sort()
+            pinned = [messages[i] for k in pin_starts for i in (k, k + 1)]
+            pinned_origin = [i for k in pin_starts for i in (k, k + 1)]
+            if not fits(task + pinned + [message]):
+                return None
+            lo2, hi2 = pin_starts[-1] + 2, index
+            while lo2 < hi2:
+                mid = (lo2 + hi2) // 2
+                lo2, hi2 = (lo2, mid) if fits(task + pinned + messages[mid:index + 1]) else (mid + 1, hi2)
+            lo2 = next((place for place in range(lo2, index + 1) if messages[place].get("role") == "assistant"), index)
+            cand = task + pinned + messages[lo2:index + 1]
+            orig = list(range(len(task))) + pinned_origin + list(range(lo2, index + 1))
+            missing = missing_paths(cand, message, overwritten)
+            if not missing:
+                return cand, orig
+            search_limit = lo2
+        return None
+
     for index, message in enumerate(messages):
         if message.get("role") != "assistant" or index < len(task) or (boundary is not None and index < boundary):
             continue
@@ -313,13 +354,16 @@ def decide(tokenizer, messages: list[dict], tools: list[dict], cutoff_len: int, 
             low, high = (low, middle) if fits(task + messages[middle:index + 1]) else (middle + 1, high)
         low = next((place for place in range(low, index + 1) if messages[place].get("role") == "assistant"), index + 1)
         window = task + messages[low:index + 1]      # a run opens on a call: a result alone is an answer before any question
+        origin = list(range(len(task))) + list(range(low, index + 1))
         overwritten = set(overwritten_by(message))
-        missing = [path for path in edited_by(message)
-                   if not named(window, len(window) - 1, path) and (path in overwritten or not in_task(task, path))]
+        missing = missing_paths(window, message, overwritten)
         if missing:
-            rejected.append({"event": event_of(message), "reason": NO_EVIDENCE, "paths": missing})
-            continue
-        windows_.append(build(tokenizer, window, tools, list(range(len(task))) + list(range(low, index + 1))))
+            recovered = pin_and_fit(index, message, low, overwritten, missing)
+            if recovered is None:
+                rejected.append({"event": event_of(message), "reason": NO_EVIDENCE, "paths": missing})
+                continue
+            window, origin = recovered
+        windows_.append(build(tokenizer, window, tools, origin))
     return {"schema": SCHEMA, "windows": windows_, "rejected": rejected}
 
 

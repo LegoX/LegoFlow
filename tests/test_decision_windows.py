@@ -247,3 +247,38 @@ def test_subdir_cd_dir_listing_and_new_file_stem_evidence() -> None:
         ow_edit = {**call("shell", {"command": f"cat > {path}"}, "t1"), "edited": [path], "overwrites": [path]}
         msgs_ow = [{"role": "system", "content": "Fix."}, {"role": "user", "content": prompt}, ow_edit]
         assert windows.decide(Chars(), msgs_ow, TOOLS, cutoff_len=4096, boundary=2)["rejected"][0]["reason"] == windows.NO_EVIDENCE
+
+
+def test_pin_and_fit_recovers_earlier_evidence_and_still_rejects_oversized_or_unseen() -> None:
+    """When intermediate turns push the original file read past cutoff_len, pin_and_fit retains that evidence pair."""
+    tokenizer = Chars()
+    messages = [
+        {"role": "system", "content": "Fix."},
+        {"role": "user", "content": "Fix calc bug."},
+        call("shell", {"command": "cat pkg/calc.py"}, "s1"),
+        tool("s1", "def add(a, b):\n    return a - b\n"),
+        call("shell", {"command": "cat docs/big1.txt"}, "s2"),
+        tool("s2", "noise1 " * 260),
+        call("shell", {"command": "cat docs/big2.txt"}, "s3"),
+        tool("s3", "noise2 " * 260),
+        {**call("write_file", {"path": "pkg/calc.py", "content": "def add(a, b):\n    return a + b\n"}, "t1"),
+         "edited": ["pkg/calc.py"], "overwrites": ["pkg/calc.py"]},
+    ]
+    report = windows.decide(tokenizer, messages, TOOLS, cutoff_len=2400, boundary=8)
+    assert report["rejected"] == [] and len(report["windows"]) == 1
+    win = report["windows"][0]
+    indices = [s["index"] for s in win["spans"] if s["role"] != "task"]
+    assert 2 in indices and 3 in indices and 8 in indices and len(win["input_ids"]) <= 2400
+
+    # Unseen file still fails NO_EVIDENCE.
+    unseen = list(messages)
+    unseen[-1] = {**call("write_file", {"path": "pkg/other.py", "content": "x = 1\n"}, "t1"),
+                  "edited": ["pkg/other.py"], "overwrites": ["pkg/other.py"]}
+    bad = windows.decide(tokenizer, unseen, TOOLS, cutoff_len=2400, boundary=8)
+    assert bad["rejected"] and bad["rejected"][0]["reason"] == windows.NO_EVIDENCE
+
+    # Oversized evidence pair that does not fit even alone with task + action still rejects NO_EVIDENCE.
+    oversized = list(messages)
+    oversized[3] = tool("s1", "def add(a, b):\n" + "long " * 700)
+    bad2 = windows.decide(tokenizer, oversized, TOOLS, cutoff_len=2400, boundary=8)
+    assert bad2["rejected"] and bad2["rejected"][0]["reason"] == windows.NO_EVIDENCE
