@@ -423,8 +423,11 @@ for cmd in git uv; do
 done
 
 if [[ "$ENV_READY" == "1" ]]; then
-if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\")'" >/tmp/tracer_python_version.$$ 2>/tmp/tracer_python_error.$$; then
-  PY_VERSION="$(tr -d '\n' </tmp/tracer_python_version.$$)"
+_TRACER_TMP="${TMPDIR:-/tmp}"
+_TRACER_TMP="${_TRACER_TMP%/}"
+mkdir -p "$_TRACER_TMP"
+if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\")'" >"$_TRACER_TMP/tracer_python_version.$$" 2>"$_TRACER_TMP/tracer_python_error.$$"; then
+  PY_VERSION="$(tr -d '\n' <"$_TRACER_TMP/tracer_python_version.$$")"
   ok "python check command works: $PYTHON_CHECK_COMMAND ($PY_VERSION)"
   if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'" >/dev/null 2>&1; then
     ok "python version >= 3.12"
@@ -432,10 +435,10 @@ if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; print(f\"{sys.versio
     fail "python version must be >= 3.12 (found ${PY_VERSION:-unknown})"
   fi
 else
-  ERR="$(tr '\n' ' ' </tmp/tracer_python_error.$$ 2>/dev/null || true)"
+  ERR="$(tr '\n' ' ' <"$_TRACER_TMP/tracer_python_error.$$" 2>/dev/null || true)"
   fail "python check command failed: $PYTHON_CHECK_COMMAND ${ERR:+($ERR)}"
 fi
-rm -f /tmp/tracer_python_version.$$ /tmp/tracer_python_error.$$
+rm -f "$_TRACER_TMP/tracer_python_version.$$" "$_TRACER_TMP/tracer_python_error.$$"
 
 for pkg in harbor litellm datasets; do
   MOD_NAME="${pkg//-/_}"

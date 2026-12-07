@@ -156,3 +156,35 @@ def test_dryrun_accepts_host_python_without_runtime_image_and_refuses_missing_im
 def _ensure_dir(path: Path, value: dict) -> dict:
     path.mkdir(parents=True, exist_ok=True)
     return value
+
+
+def test_dryrun_python_check_honors_tmpdir_not_hardcoded_tmp(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    for block_name, prefix in (("evaluator", "eval"), ("tracer", "tracer")):
+        dryrun_text = (repo_root / "blocks" / block_name / "scripts" / "dryrun.sh").read_text()
+        assert f">/tmp/{prefix}_python_" not in dryrun_text
+        start = dryrun_text.index('if [[ "$ENV_READY" == "1" ]]; then')
+        end = dryrun_text.index('\nfor pkg in harbor', start)
+        section = dryrun_text[start:end] + "\nfi\n"
+        custom_tmp = tmp_path / f"{block_name}_tmp"
+        seen_log = tmp_path / f"{block_name}_seen_files.txt"
+        harness = tmp_path / f"check_{block_name}_tmpdir.sh"
+        harness.write_text(
+            'set -euo pipefail\n'
+            'PASS=0; FAIL=0; WARN=0\n'
+            'ok() { echo "OK: $1"; PASS=$((PASS+1)); }\n'
+            'fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }\n'
+            'ENV_READY=1\n'
+            f'PYTHON_CHECK_COMMAND="{sys.executable}"\n'
+            f'run_in_harbor_env() {{ ls -1 "{custom_tmp}" > "{seen_log}"; bash -c "$1"; }}\n'
+            + section
+            + '\n[[ $FAIL -eq 0 ]]\n'
+        )
+        env = {**os.environ, "TMPDIR": f"{custom_tmp}/"}
+        proc = subprocess.run(["bash", str(harness)], check=False, text=True, capture_output=True, env=env, timeout=15)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        seen = seen_log.read_text()
+        assert f"{prefix}_python_version." in seen
+        assert f"{prefix}_python_error." in seen
+        assert list(custom_tmp.iterdir()) == []
+
