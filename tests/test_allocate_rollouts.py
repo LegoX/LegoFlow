@@ -151,3 +151,29 @@ def test_a_draw_takes_whole_pairs_so_that_every_collector_gets_handoffs_and_one_
     assert sum(1 for _, explore in later if explore) == 2 and {task for task, explore in later if explore} <= {"o__c-1", "o__c-2", "o__c-3"}
     thin = allocate.draw({"o__a-1": "o__a", "o__a-2": "o__a"}, 1, set(), 0.25, 7, 1)
     assert len(thin) == 1
+
+
+def test_scarce_pairs_top_up_from_singles_and_share_handoffs_evenly_across_collectors(tmp_path: Path) -> None:
+    """When fewer than 2 * (count // 2) pairs remain across two collectors, scarce pairs are shared evenly and
+    remaining slots top up from single-task repos without raising an out-of-population error."""
+    repos = {"alpha": 2, "prior": 1, **{f"pair{i:02d}": 2 for i in range(40)}, **{f"single{i:02d}": 1 for i in range(27)}}
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text(json.dumps({"assignment": "boot00000001", "collector": "teacher", "round": 1, "state": "done", "task": "o__prior-1", "kind": "fresh"}) + "\n")
+    out = tmp_path / "round2.json"
+    rc = allocate.main([
+        "allocate", "--candidates", str(candidates_at(tmp_path, repos)), "--seal", str(seal_at(tmp_path, ["o__alpha-1"])),
+        "--seed", "20261203", "--collectors", "student-S0,student-S1", "--tasks", "48", "--name", "round2",
+        "--ledger", str(ledger), "--out", str(out),
+    ])
+    assert rc == 0
+    plan = json.loads(out.read_text())["collectors"]
+    s0 = plan["student-S0"]
+    s1 = plan["student-S1"]
+    assert len(s0) == 48 and len(s1) == 48
+    s0_tasks = {row["task"] for row in s0}
+    s1_tasks = {row["task"] for row in s1}
+    assert len(s0_tasks) == 48 and len(s1_tasks) == 48 and not (s0_tasks & s1_tasks)
+    assert sum(1 for row in s0 if row["kind"] == "handoff") == 20
+    assert sum(1 for row in s1 if row["kind"] == "handoff") == 20
+    assert sum(1 for row in s0 if row["kind"] == "fresh") == 28
+    assert sum(1 for row in s1 if row["kind"] == "fresh") == 28

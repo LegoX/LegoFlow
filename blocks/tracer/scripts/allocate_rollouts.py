@@ -104,21 +104,26 @@ def units(population: dict[str, str]) -> tuple[dict[str, tuple[str, str]], dict[
 
 
 def draw(population: dict[str, str], count: int, seen: set[str], exploration: float, seed: int,
-         round_: int) -> list[tuple[str, bool]]:
+         round_: int, max_pairs: int | None = None) -> list[tuple[str, bool]]:
     """`count` tasks from the population, in whole units and stratified by repository; a share `exploration` of them,
     in a later round, from repositories no earlier assignment touched. Each task says whether it is one of those."""
     pairs, singles = units(population)
     of_pair = {unit: population[pair[0]] for unit, pair in pairs.items()}
     picked: list[tuple[str, bool]] = []
     used: set[str] = set()
+    pair_budget = count // 2 if max_pairs is None else min(count // 2, max(0, max_pairs))
 
     def take(candidates: dict, number: int, offset: int) -> list[str]:
-        return stratified_sample(candidates, number, seed + offset)[0] if candidates and number > 0 else []
+        limit = min(number, len(candidates))
+        return stratified_sample(candidates, limit, seed + offset)[0] if candidates and limit > 0 else []
 
     def collect(pair_pool: dict, single_pool: dict, wanted: int, exploring: bool, offset: int) -> None:
         """`wanted` tasks as whole units: pairs, and a single task for the odd one."""
-        taken = take({unit: repo for unit, repo in pair_pool.items() if unit not in used}, wanted // 2, offset)
+        nonlocal pair_budget
+        wanted_pairs = min(wanted // 2, pair_budget)
+        taken = take({unit: repo for unit, repo in pair_pool.items() if unit not in used}, wanted_pairs, offset)
         used.update(taken)
+        pair_budget -= len(taken)
         picked.extend((task, exploring) for unit in taken for task in pairs[unit])
         alone = take({task: repo for task, repo in single_pool.items() if task not in used}, wanted % 2, offset)
         used.update(alone)
@@ -129,8 +134,11 @@ def draw(population: dict[str, str], count: int, seen: set[str], exploration: fl
     collect(unseen(of_pair), unseen(singles), exploring, True, 100 * round_)   # from repositories not yet worked on
     collect(of_pair, singles, count - len(picked), False, 0)                    # the rest from anywhere
     while len(picked) < count:                         # too few pairs of a kind: single tasks top the draw up
-        spare = {**{task: repo for task, repo in singles.items() if task not in used},
-                 **{pair[0]: of_pair[unit] for unit, pair in pairs.items() if unit not in used}}
+        picked_tasks = {task for task, _ in picked}
+        spare = {task: repo for task, repo in singles.items() if task not in used and task not in picked_tasks}
+        if not spare:
+            spare = {task: of_pair[unit] for unit, pair in pairs.items()
+                     if unit not in used for task in pair if task not in picked_tasks}
         alone = take(spare, count - len(picked), seed)
         if not alone:
             break
@@ -173,7 +181,8 @@ def allocate(args: argparse.Namespace) -> dict:
     round_ = 1 + max((int(row.get("round") or 0) for row in ledger), default=0)
     seen = {repository_of(str(row["task"])) for row in ledger}
     plan, lines = {}, []
-    for collector in sorted(args.collectors):        # by name: a task is bought once, so who draws first must not depend on the order given
+    ordered_collectors = sorted(args.collectors)
+    for idx, collector in enumerate(ordered_collectors):  # by name: a task is bought once, so who draws first must not depend on the order given
         seed = collector_seed(args.seed, collector)
         if args.retry_failed:                   # this round buys the tasks whose assignment failed, and nothing else
             last = {str(row["task"]): row for row in ledger if str(row["task"]) in failed and row.get("collector") == collector}
@@ -183,7 +192,10 @@ def allocate(args: argparse.Namespace) -> dict:
             population = {task: repository_of(task) for task in eligible if task not in held}
             if len(population) < args.tasks:
                 raise ValueError(f"{collector} can be given {len(population)} of {args.tasks} tasks; nothing is allocated")
-            rows = pair_kinds(draw(population, args.tasks, seen, args.exploration, seed, round_), seed)
+            avail_pairs, _ = units(population)
+            rem_collectors = len(ordered_collectors) - idx
+            rows = pair_kinds(draw(population, args.tasks, seen, args.exploration, seed, round_,
+                                   max_pairs=len(avail_pairs) // rem_collectors), seed)
         for row in rows:
             row |= {"assignment": assignment_id(args.name, collector, row["task"], row["kind"], round_), "collector": collector,
                     "round": round_, "state": "pending", "cost": {}, "recorded_at": None}
