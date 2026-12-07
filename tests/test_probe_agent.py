@@ -477,3 +477,19 @@ def test_http_transport_defaults_max_tokens_to_4096_and_allows_override(monkeypa
     asyncio.run(agent._transport([{"role": "user", "content": "hi"}], probe.TOOLS))
     assert seen[-1]["max_tokens"] == 2048
 
+
+def test_non_tool_empty_reply_uses_empty_string_content_not_null(tmp_path: Path) -> None:
+    """Gateways reject {\"role\": \"assistant\", \"content\": null} without tool_calls with HTTP 400."""
+    box = Box(tmp_path)
+    empty_none = {"role": "assistant", "content": None, "_usage": {"prompt_tokens": 10, "completion_tokens": 1}}
+    think_only = {"role": "assistant", "content": "<think>considering</think>  ",
+                  "_usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    made, asked = agent_of(tmp_path, [empty_none, think_only, call('{"command": "cat /app/a.py"}')], max_calls=4)
+    record = run(made, box)
+    assert len(record["events"]) == 4
+    assert asked[1][-2] == {"role": "assistant", "content": ""}
+    assert asked[2][-2] == {"role": "assistant", "content": ""}
+    assert asked[2][-1] == {"role": "user", "content": "error: the model called no tool"}
+    assert asked[3][-2]["content"] is None and len(asked[3][-2]["tool_calls"]) == 1
+
+
