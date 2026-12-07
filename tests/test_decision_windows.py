@@ -193,6 +193,7 @@ def test_a_window_that_is_only_the_task_and_the_action_tells_a_new_file_from_one
     assert [(span["index"], span["in_window"]) for span in window["spans"]] == [(0, 0), (4, 2)]   # the conversation is not renumbered
     assert windows.target_of(window) == 4 and messages[windows.target_of(window)]["tool_calls"][0]["id"] == "t1"
     assert windows.edited_by(call("shell", {"command": "cat a.py > /dev/null; echo x 2> /dev/stderr"}, "c")) == []
+    assert windows.edited_by(call("shell", {"command": "cat > /tmp/patch.py; python -c 'if n > 0 and x: pass'; echo > out/$f.ts"}, "c")) == []
 
 
 def test_search_tool_output_naming_edited_file_satisfies_evidence_while_unseen_file_fails() -> None:

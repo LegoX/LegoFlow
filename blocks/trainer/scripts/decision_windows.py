@@ -154,7 +154,8 @@ def edited_by(message: dict) -> list[str]:
         if function.get("name") == "shell" and arguments.get("command"):
             command = str(arguments["command"])
             paths += REDIRECTS.findall(command) + TEE.findall(command)
-    return sorted({path for path in paths if not path.startswith("/dev/")})
+    return sorted({path for path in paths
+                   if not path.startswith(("/dev/", "/tmp/")) and not path.isdigit() and "$" not in path})
 
 
 def named(window: list[dict], before: int, path: str) -> bool:
