@@ -408,10 +408,14 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
             record["workdir"] = (await environment.exec(command="pwd", user="root")).stdout.strip()   # where its commands start
             await self._calls(environment, root, messages, record, stop_at_edit=self._stop_at_edit, snapshot=True, base=base,
                               present=present, before=started)
+        except asyncio.CancelledError:
+            record["error"] = "CancelledError: trial timed out"
+            raise
         except Exception as failure:                  # noqa: BLE001  (the record is written in either case)
             logger.warning("the probe of task %s could not run: %s: %s", record["task"], type(failure).__name__, failure, exc_info=True)
             record["error"] = f"{type(failure).__name__}: {failure}"
-        try:
-            self._write(environment, self._record_name, json.dumps(record, indent=1))
-        except OSError as failure:
-            logger.error("the record of task %s could not be written: %s", record["task"], failure)
+        finally:
+            try:
+                self._write(environment, self._record_name, json.dumps(record, indent=1))
+            except OSError as failure:
+                logger.error("the record of task %s could not be written: %s", record["task"], failure)

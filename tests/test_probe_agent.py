@@ -548,4 +548,28 @@ def test_concise_thought_and_trajectory_thoughts(tmp_path: Path) -> None:
     ]
 
 
+def test_cancelled_run_writes_probe_record_with_snapshot(tmp_path: Path) -> None:
+    box = Box(tmp_path)
+    made, _ = agent_of(
+        tmp_path,
+        [
+            call('{"command": "printf \\"x = 3\\\\n\\" > /app/a.py"}', identifier="c1"),
+            call('{"command": "sleep 30"}', identifier="c2"),
+        ],
+        max_calls=4,
+    )
+
+    async def run_timed() -> None:
+        with pytest.raises((asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
+            await asyncio.wait_for(made.run("Edit a.py and test.", box, None), timeout=0.6)
+
+    asyncio.run(run_timed())
+    record = json.loads((made.logs_dir / made._record_name).read_text())
+    assert record["first_legal_edit"] == 1
+    assert record["snapshot"] == {"call": 1, "patch": "call-1.patch"}
+    assert len(record["events"]) == 2
+    assert record["error"].startswith("CancelledError:")
+    assert (made.logs_dir / "snapshot" / "call-1.patch").is_file()
+
+
 

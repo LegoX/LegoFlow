@@ -28,6 +28,7 @@ git submodule is carried by no snapshot, which is a `git diff`; such a snapshot 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -189,12 +190,16 @@ class HandoffAgent(probe.ProbeAgent):
             if pending is not None:
                 await self._calls(environment, root, pending, record, stop_at_edit=False, snapshot=False,
                                   base=base, present=present, before=patch)
+        except asyncio.CancelledError:
+            record["error"] = "CancelledError: trial timed out"
+            raise
         except Exception as failure:                  # the record is written in either case
             logger.warning("task %s cannot be continued: %s: %s", record["task"], type(failure).__name__, failure, exc_info=True)
             record["error"] = f"{type(failure).__name__}: {failure}"
-        try:
-            self._write(environment, self._record_name, json.dumps(record, indent=1))
-        except OSError as failure:
-            logger.error("the record of task %s could not be written: %s", record["task"], failure)
+        finally:
+            try:
+                self._write(environment, self._record_name, json.dumps(record, indent=1))
+            except OSError as failure:
+                logger.error("the record of task %s could not be written: %s", record["task"], failure)
         if record["error"] is not None:
             raise RuntimeError(record["error"])
