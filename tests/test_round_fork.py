@@ -37,7 +37,11 @@ def load(name: str, folder: Path = ROOT / "scripts"):
 fork = load("round_fork")
 plant_tools = load("receipt_plant", SCRIPTS)
 sys.path.insert(0, str(ROOT / "tests"))
-from test_decision_windows import Chars, call, tool  # noqa: E402  (a tokenizer that makes one token a character)
+from test_decision_windows import (  # a tokenizer that makes one token a character
+    Chars,
+    call,
+    tool,
+)
 
 load("decision_windows", SCRIPTS)
 
@@ -147,7 +151,7 @@ def test_three_children_of_one_parent_are_planned_and_the_active_one_is_the_one_
     assert mixes["active"]["common_support"] == {"mode": "matched", "fresh_tasks": {"active": 5, "frozen": 5}}
     assert mixes["active"]["selected"] == [row for row in mixes["active"]["selected"] if row["sibling"] == "active"]
     assert mixes["teacher_only"]["target_shares"] == {"collector": 0.0, "handoff": 0.0, "inherited": 1.0}   # the teacher's repairs alone
-    counted = lambda line: sum(1 for label in fork.windows.decide(               # noqa: E731  what the window really supervises
+    counted = lambda line: sum(1 for label in fork.windows.decide(               # what the window really supervises
         Chars(), line["messages"], fork.TOOL_SCHEMA, 4096, boundary=line["target"])["windows"][0]["labels"] if label != -100)
     assert mixes["teacher_only"]["labels"] == sum(counted(line) for line in mixes["teacher_only"]["selected"])
     assert 0 < mixes["teacher_only"]["labels"] < mixes["active"]["labels"]
@@ -367,8 +371,17 @@ def test_the_fork_stage_plans_and_then_queues_what_trained(tmp_path: Path) -> No
     assert f"EVAL_CONFIG={forked / 'active' / 'closing.yaml'}" in shown.stdout
 
 
+def _driver_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "rsi_round.sh", repo / "scripts" / "rsi_round.sh")
+    (repo / "blocks" / "trainer" / "scripts").mkdir(parents=True)
+    return repo
+
+
 def test_the_round_driver_s_fork_stage_shows_its_command_and_refuses_what_is_missing(tmp_path: Path) -> None:
     w = world(tmp_path)
+    repo = _driver_repo(tmp_path)
     trainer = tmp_path / "trainer"
     trainer.mkdir()
     profile = trainer / "sft.yaml"
@@ -377,11 +390,11 @@ def test_the_round_driver_s_fork_stage_shows_its_command_and_refuses_what_is_mis
         "output": {"checkpoint_path": {"value": str(w["parent"])}, "round_receipt": {"value": str(w["receipt"])}}}}))
     environment = {**os.environ, "RSI_ROUND": "2", "SFT_CONFIG": str(profile), "RSI_SEAL_DIR": str(w["seal"]),
                    "RSI_LESSONS": str(w["lessons"]), "RSI_ROLLOUT_LEDGER": str(w["ledger"])}
-    driver = ROOT / "scripts" / "rsi_round.sh"
+    driver = repo / "scripts" / "rsi_round.sh"
     shown = subprocess.run(["bash", str(driver), "fork", "--dry-run"], env=environment, capture_output=True, text=True, check=False)
     assert shown.returncode == 0, shown.stderr
-    assert f"DRY-RUN: (cd {ROOT}) && python3 scripts/round_fork.py fork --parent-receipt {w['receipt']}" in shown.stdout
-    assert f"--out {ROOT / 'blocks' / 'trainer' / 'artifacts' / 'model' / 'forks' / 'round_002'}" in shown.stdout
+    assert f"DRY-RUN: (cd {repo}) && python3 scripts/round_fork.py fork --parent-receipt {w['receipt']}" in shown.stdout
+    assert f"--out {repo / 'blocks' / 'trainer' / 'artifacts' / 'model' / 'forks' / 'round_002'}" in shown.stdout
     assert "--round 2 --tokenizer" in shown.stdout and "--students student" in shown.stdout
     assert "--gpu 0" in shown.stdout                                                # the card, unless the round names another
     hub = tmp_path / "hub.yaml"
@@ -400,7 +413,7 @@ def test_the_round_driver_s_fork_stage_shows_its_command_and_refuses_what_is_mis
         "output": {"checkpoint_path": {"value": str(w["parent"])}, "round_receipt": {"value": str(w["receipt"])}}}}))
     block_path = subprocess.run(["bash", str(driver), "fork", "--dry-run"], env={**environment, "SFT_CONFIG": str(local)},
                                 capture_output=True, text=True, check=False)
-    assert f"--base {ROOT / 'blocks' / 'trainer' / 'scripts'} --seal" in block_path.stdout
+    assert f"--base {repo / 'blocks' / 'trainer' / 'scripts'} --seal" in block_path.stdout
     assert "no plan yet" in shown.stdout and not (trainer / "artifacts").exists()   # a dry run plans nothing
     for name in ("RSI_SEAL_DIR", "RSI_LESSONS", "RSI_ROLLOUT_LEDGER"):
         without = {key: value for key, value in environment.items() if key != name}
@@ -539,6 +552,7 @@ def test_round_fork_main_splits_pinned_hub_revision(tmp_path: Path, monkeypatch)
 
 def test_rsi_round_driver_passes_optional_audit_size(tmp_path: Path) -> None:
     w = world(tmp_path)
+    repo = _driver_repo(tmp_path)
     trainer = tmp_path / "trainer"
     trainer.mkdir()
     profile = trainer / "sft.yaml"
@@ -547,7 +561,52 @@ def test_rsi_round_driver_passes_optional_audit_size(tmp_path: Path) -> None:
         "output": {"checkpoint_path": {"value": str(w["parent"])}, "round_receipt": {"value": str(w["receipt"])}}}}))
     environment = {**os.environ, "RSI_ROUND": "2", "SFT_CONFIG": str(profile), "RSI_SEAL_DIR": str(w["seal"]),
                    "RSI_LESSONS": str(w["lessons"]), "RSI_ROLLOUT_LEDGER": str(w["ledger"]), "RSI_AUDIT_SIZE": "64"}
-    shown = subprocess.run(["bash", str(ROOT / "scripts" / "rsi_round.sh"), "fork", "--dry-run"],
+    shown = subprocess.run(["bash", str(repo / "scripts" / "rsi_round.sh"), "fork", "--dry-run"],
                            env=environment, capture_output=True, text=True, check=False)
     assert shown.returncode == 0, shown.stderr
     assert "--audit-size 64" in shown.stdout
+
+
+def test_continuation_only_recomputes_shares_shortfall_and_encoded_exposure(tmp_path: Path) -> None:
+    """When compare() falls back to continuation_only and WINDOW drops oversized lessons, mix.json reports the
+    final post-match, post-cut exposure in shares/shortfall/encoded_exposure while retaining pre_match_selection."""
+    w = world(tmp_path)
+    out = tmp_path / "round-2"
+    rows = []
+    for sibling, n_collector, oversize_h1 in (("active", 2, False), ("frozen", 3, True), ("teacher_only", 0, False)):
+        for i in range(n_collector):
+            rows.append({"id": f"{sibling}-c{i}", "task": f"o__c-{i}", "source": "collector", "labels": 1000,
+                         "content_sha256": f"c{i}", "certified": True, "sibling": sibling,
+                         "messages": window(f"cat c{i}.py"), "target": 1})
+        if sibling != "teacher_only":
+            rows.append({"id": f"{sibling}-h0", "task": "o__h0", "source": "handoff", "labels": 500,
+                         "content_sha256": "h0", "certified": True, "sibling": sibling,
+                         "messages": window("echo ok"), "target": 1})
+            h1_messages = ([{"role": "user", "content": "x" * 5000}, call("shell", {"command": "pwd"}, "h1")]
+                           if oversize_h1 else window("echo ok2"))
+            rows.append({"id": f"{sibling}-h1", "task": "o__h1", "source": "handoff", "labels": 600,
+                         "content_sha256": "h1", "certified": True, "sibling": sibling,
+                         "messages": h1_messages, "target": 1})
+        for i in range(4):
+            rows.append({"id": f"{sibling}-i{i}", "task": f"o__i-{i}", "source": "inherited", "labels": 1000,
+                         "content_sha256": f"i{i}", "certified": True, "sibling": sibling,
+                         "messages": window(f"echo i{i}"), "target": 1})
+    w["lessons"].write_text("".join(json.dumps(r) + "\n" for r in rows))
+    plan = fork.fork(out, w["receipt"], w["base"], w["seal"], w["lessons"], w["ledger"],
+                     tokenizer=Chars(), round_=2, budget=20000)
+    assert plan["children"]["active"]["status"] == "pending"
+    active_mix = json.loads((out / "active" / "mix.json").read_text())
+    frozen_mix = json.loads((out / "frozen" / "mix.json").read_text())
+    teacher_mix = json.loads((out / "teacher_only" / "mix.json").read_text())
+    assert active_mix["common_support"]["mode"] == "continuation_only"
+    assert active_mix["pre_match_selection"]["shares"]["collector"] > 0
+    assert frozen_mix["pre_match_selection"]["shares"]["collector"] > 0
+    assert active_mix["shares"]["collector"] == 0.0 and frozen_mix["shares"]["collector"] == 0.0
+    assert active_mix["shortfall"]["collector"] == 5000 and frozen_mix["shortfall"]["collector"] == 5000
+    assert active_mix["encoded_exposure"]["by_source"]["collector"] == {"tasks": 0, "records": 0, "labels": 0}
+    assert frozen_mix["encoded_exposure"]["windows_rejected_count"] == 1
+    assert frozen_mix["encoded_exposure"]["records"] == frozen_mix["records"] == 5
+    assert frozen_mix["encoded_exposure"]["by_source"]["handoff"] == {"tasks": 1, "records": 1, "labels": 500}
+    assert frozen_mix["encoded_exposure"]["shares"] == frozen_mix["shares"]
+    assert "pre_match_selection" not in teacher_mix
+    assert teacher_mix["encoded_exposure"]["by_source"]["inherited"]["records"] == teacher_mix["records"] == 4

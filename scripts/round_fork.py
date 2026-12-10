@@ -159,6 +159,26 @@ def tasks_of(folder: Path) -> list[str]:
     return sorted({str(lesson.get("task")) for lesson in (mix.get("selected") or []) if isinstance(lesson, dict)})
 
 
+def _exposure_stats(selected: list[dict], target_shares: dict[str, float], budget: int) -> dict:
+    """Recompute per-source label shares, budget shortfalls, and counts from a kept lesson list."""
+    by_source = {}
+    for source in selector.SOURCES:
+        rows = [row for row in selected if row.get("source") == source]
+        by_source[source] = {
+            "tasks": len({str(row["task"]) for row in rows}),
+            "records": len(rows),
+            "labels": sum(int(row.get("labels", 0)) for row in rows),
+        }
+    total = sum(item["labels"] for item in by_source.values())
+    shares = {source: (by_source[source]["labels"] / total if total > 0 else 0.0) for source in selector.SOURCES}
+    shortfall = {
+        source: delta
+        for source, target in target_shares.items()
+        if (delta := int(budget * target - by_source.get(source, {}).get("labels", 0))) > 0
+    }
+    return {"total_labels": total, "shares": shares, "shortfall": shortfall, "by_source": by_source}
+
+
 def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokenizer, round_: int, gpu: int = 0,
             parent_receipt: Path | None = None, parent_plant: dict | None = None) -> dict:
     """One child's directory: its chosen lessons as records (one action a record, the action the line names), its
@@ -170,8 +190,27 @@ def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokeni
         )
     except ValueError as failure:
         raise Refused(str(failure).replace("no lesson fits", f"no lesson of the sibling {name!r} fits")) from failure
-    chosen = {**chosen, "windows_rejected": written["rejected"], "records": written["records"],
-              "labels": written["labels"]}   # what the child really trains on
+    rejected_ids = {item["lesson"] for item in written["rejected"] if isinstance(item, dict) and item.get("lesson")}
+    kept = [row for row in chosen["selected"] if row.get("id") not in rejected_ids]
+    post_cut = _exposure_stats(kept, chosen["target_shares"], chosen["budget"])
+    encoded_exposure = {
+        "records": written["records"],
+        "labels": written["labels"],
+        "estimated_labels": post_cut["total_labels"],
+        "shares": post_cut["shares"],
+        "shortfall": post_cut["shortfall"],
+        "by_source": post_cut["by_source"],
+        "windows_rejected_count": len(written["rejected"]),
+    }
+    chosen = {
+        **chosen,
+        "shares": post_cut["shares"],
+        "shortfall": post_cut["shortfall"],
+        "encoded_exposure": encoded_exposure,
+        "windows_rejected": written["rejected"],
+        "records": written["records"],
+        "labels": written["labels"],
+    }   # what the child really trains on
     write_once(folder / "mix.json", json.dumps(chosen, indent=1) + "\n")
     request = {"base": str(base), "parent_adapter": named(parent), "dataset_file": named(folder / "lf.json"),
                "dataset_name": f"{name}-round-{round_}", "output_dir": named(folder / "training"),
@@ -250,9 +289,26 @@ def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_pa
         raise Refused(f"the round cannot be planned: {failure}") from failure
     chosen = {"teacher_only": own["teacher_only"]}
     for name in ("active", "frozen"):
-        chosen[name] = {**own[name], "selected": matched["selected"][name], "unique": matched["unique"][name],
-                        "common_support": {"mode": matched["mode"], "fresh_tasks": matched["fresh_tasks"]},
-                        "unused_supply": matched["unused_supply"]}
+        post_match = _exposure_stats(matched["selected"][name], own[name]["target_shares"], own[name]["budget"])
+        pre_match = {
+            "selected_count": len(own[name]["selected"]),
+            "labels": sum(int(row.get("labels", 0)) for row in own[name]["selected"]),
+            "shares": own[name]["shares"],
+            "shortfall": own[name]["shortfall"],
+            "by_source": _exposure_stats(
+                own[name]["selected"], own[name]["target_shares"], own[name]["budget"]
+            )["by_source"],
+        }
+        chosen[name] = {
+            **own[name],
+            "selected": matched["selected"][name],
+            "unique": matched["unique"][name],
+            "shares": post_match["shares"],
+            "shortfall": post_match["shortfall"],
+            "pre_match_selection": pre_match,
+            "common_support": {"mode": matched["mode"], "fresh_tasks": matched["fresh_tasks"]},
+            "unused_supply": matched["unused_supply"],
+        }
     identity = {"receipt": str(parent_receipt.resolve()), "checkpoint": str(parent), "checkpoint_sha256": receipt["checkpoint_sha256"],
                 "plant_sha256": receipt.get("plant_sha256")}
     inputs = {"lessons_sha256": sha256_file(lessons_path), "seal_sha256": sha256_file(seal_dir / "seal.json")}
