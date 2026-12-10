@@ -610,3 +610,71 @@ def test_continuation_only_recomputes_shares_shortfall_and_encoded_exposure(tmp_
     assert frozen_mix["encoded_exposure"]["shares"] == frozen_mix["shares"]
     assert "pre_match_selection" not in teacher_mix
     assert teacher_mix["encoded_exposure"]["by_source"]["inherited"]["records"] == teacher_mix["records"] == 4
+
+
+def test_round_fork_equal_budget_bf16_dpo_with_merged_base_and_s1_receipt(tmp_path: Path) -> None:
+    w = world(tmp_path)
+    out = tmp_path / "round-5"
+    merged_base = tmp_path / "s1-merged"
+    merged_base.mkdir()
+    (merged_base / "config.json").write_text('{"model_type": "qwen3"}\n')
+    (merged_base / "model.safetensors").write_bytes(b"merged-s1")
+
+    sys_m = {"role": "system", "content": "Fix."}
+    usr_m = {"role": "user", "content": "Fix bug."}
+    ep_rows = []
+    for sib, n_col in (("active", 3), ("frozen", 1)):
+        for i in range(n_col):
+            chosen = [sys_m, usr_m, call("shell", {"command": f"echo fix > {sib}{i}.py"}, f"c{i}"), tool("f{i}", "ok")]
+            rejected = [sys_m, usr_m, call("finish", {}, "r0"), tool("r0", "")]
+            ep_rows.append({
+                "id": f"{sib}-ep-{i}",
+                "task": f"o__{sib}-{i}",
+                "source": "collector",
+                "sibling": sib,
+                "certified": True,
+                "labels": 500,
+                "content_sha256": f"{sib}{i}",
+                "pair_type": "turn_zero",
+                "chosen_messages": chosen,
+                "rejected_messages": rejected,
+                "tools": [],
+            })
+    w["lessons"].write_text("".join(json.dumps(r) + "\n" for r in ep_rows))
+    plan = fork.fork(
+        out, w["receipt"], w["base"], w["seal"], w["lessons"], w["ledger"],
+        tokenizer=Chars(), round_=5, budget=100000, match_mode="equal_budget",
+        window=16384, precision="bf16", objective="dpo", merged_base=merged_base,
+        children_names=("active", "frozen"),
+    )
+    assert set(plan["children"]) == {"active", "frozen"}
+    assert plan["mix"] == "equal_budget"
+    active_req = json.loads((out / "active" / "request.json").read_text())
+    active_plant = json.loads((out / "active" / "plant.json").read_text())
+    assert active_req["objective"] == "dpo_nll" and active_req["precision"] == "bf16" and active_req["cutoff_len"] == 16384
+    assert "adapter" not in active_plant and "merged_base" in active_plant and "s1_receipt" in active_plant
+    assert (out / "active" / "dpo_arrow" / "dpo_encoding_stats.json").is_file()
+
+    # Stamp a child receipt from merged_base + s1_receipt and verify round continuation marks it `trained`.
+    for sib in ("active", "frozen"):
+        ckpt = out / sib / "training"
+        ckpt.mkdir(parents=True)
+        (ckpt / "adapter_config.json").write_text('{"r": 32}\n')
+        (ckpt / "adapter_model.safetensors").write_bytes(f"weights-{sib}".encode())
+        rc = subprocess.run([
+            sys.executable, str(ROOT / "blocks" / "trainer" / "scripts" / "round_receipt.py"),
+            "--checkpoint-path", str(ckpt), "--out", str(ckpt / "round_receipt.json"),
+            "--plant", str(out / sib / "plant.json"),
+        ], capture_output=True, text=True, check=False)
+        assert rc.returncode == 0, rc.stderr
+
+    resumed = fork.fork(
+        out, w["receipt"], w["base"], w["seal"], w["lessons"], w["ledger"],
+        tokenizer=Chars(), round_=5, budget=100000, match_mode="equal_budget",
+        window=16384, precision="bf16", objective="dpo", merged_base=merged_base,
+        children_names=("active", "frozen"),
+    )
+    assert resumed["children"]["active"]["status"] == "trained"
+    assert resumed["children"]["frozen"]["status"] == "trained"
+    assert len(resumed["evaluation"]) == 2
+

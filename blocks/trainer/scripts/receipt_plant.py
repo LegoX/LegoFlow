@@ -42,8 +42,11 @@ from pathlib import Path
 
 SCHEMA = "legoflow.training_plant.v1"
 SUMMARY = "Everything a training run was made of, each part pinned by its bytes, and the check that none moved."
-INPUTS = ("parent_receipt", "base", "adapter", "collector", "tokenizer_template", "mix", "anchors", "records", "config")
-STRINGS = ("renderer", "quantization")
+INPUTS = (
+    "parent_receipt", "s1_receipt", "base", "merged_base", "adapter",
+    "collector", "tokenizer_template", "mix", "anchors", "records", "dpo_dataset", "config",
+)
+STRINGS = ("renderer", "quantization", "objective")
 ROOT = Path(__file__).resolve().parents[3]          # the repository this script is in: blocks/trainer/scripts -> its root
 _RECEIPT = importlib.util.spec_from_file_location("round_receipt", Path(__file__).with_name("round_receipt.py"))
 assert _RECEIPT is not None and _RECEIPT.loader is not None

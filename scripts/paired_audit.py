@@ -114,8 +114,65 @@ def ratio(candidate: dict, baseline: dict) -> dict:
     return {key: over(candidate.get(key), baseline.get(key)) for key in candidate}
 
 
+def _weighted_eval(picked: list[str], left: dict[str, dict], right: dict[str, dict],
+                   task_stratum: dict[str, str], norm_weights: dict[str, float]) -> tuple[float, float, float]:
+    """Compute stratum-weighted candidate pass@1, baseline pass@1, and paired difference over `picked`."""
+    sums_c: dict[str, float] = {}
+    sums_b: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for task in picked:
+        s = task_stratum.get(task)
+        if s is None or s not in norm_weights:
+            raise ValueError(f"stratum mapping missing task {task!r}")
+        counts[s] = counts.get(s, 0) + 1
+        sums_c[s] = sums_c.get(s, 0.0) + (1.0 if left[task].get("solved") else 0.0)
+        sums_b[s] = sums_b.get(s, 0.0) + (1.0 if right[task].get("solved") else 0.0)
+    avail = sum(norm_weights[s] for s in counts)
+    cand_p = sum((norm_weights[s] / avail) * (sums_c[s] / counts[s]) for s in counts)
+    base_p = sum((norm_weights[s] / avail) * (sums_b[s] / counts[s]) for s in counts)
+    return cand_p, base_p, cand_p - base_p
+
+
+def parse_stratum_weights(spec: str, tasks: list[str]) -> dict:
+    """Load stratum weights from a JSON file or `<seal_dir_or_json>:key1=w1,key2=w2` specification."""
+    if ":" in spec and not Path(spec).is_file():
+        seal_ref, raw_w = spec.rsplit(":", 1)
+        seal_path = Path(seal_ref) / "seal.json" if Path(seal_ref).is_dir() else Path(seal_ref)
+        sealed = json.loads(seal_path.read_text(encoding="utf-8"))
+        req_weights: dict[str, float] = {}
+        for part in raw_w.split(","):
+            key, val = part.split("=", 1)
+            req_weights[key.strip()] = float(val.strip())
+        datasets = {str(src["dataset"]) for src in (sealed.get("inputs") or {}).get("sources", []) if src.get("dataset")}
+        resolved_weights: dict[str, float] = {}
+        for ds in sorted(datasets):
+            if ds in req_weights:
+                resolved_weights[ds] = req_weights[ds]
+            else:
+                matches = [val for k, val in req_weights.items() if k in ds]
+                if len(matches) != 1:
+                    raise ValueError(f"cannot map stratum key to dataset {ds!r} from {sorted(req_weights)}")
+                resolved_weights[ds] = matches[0]
+        task_stratum = {}
+        for task in tasks:
+            info = (sealed.get("tasks") or {}).get(task) or {}
+            path = str(info.get("path") or "")
+            matched_ds = next((ds for ds in datasets if f"/{ds}/" in f"/{path}" or path.startswith(f"{ds}/")), None)
+            if matched_ds is None:
+                raise ValueError(f"cannot infer stratum dataset for task {task!r} from seal path {path!r}")
+            task_stratum[task] = matched_ds
+        w_sum = sum(resolved_weights.values())
+        return {"task_stratum": task_stratum, "weights": {k: v / w_sum for k, v in resolved_weights.items()}}
+    loaded = json.loads(Path(spec).read_text(encoding="utf-8"))
+    if isinstance(loaded, dict) and "task_stratum" in loaded and "weights" in loaded:
+        w_sum = sum(float(v) for v in loaded["weights"].values())
+        return {"task_stratum": {str(k): str(v) for k, v in loaded["task_stratum"].items()},
+                "weights": {str(k): float(v) / w_sum for k, v in loaded["weights"].items()}}
+    raise ValueError(f"unsupported stratum weights spec {spec!r}")
+
+
 def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, audit: list[str] | None = None, *,
-            min_gain: float = TARGET_GAIN, comparator: str | None = None) -> dict:
+            min_gain: float = TARGET_GAIN, comparator: str | None = None, stratum_weights: dict | None = None) -> dict:
     """The paired comparison of two efficiency reports over the same tasks. The interval resamples whole
     repositories: as many as the audit holds, each with the same chance and with replacement, and the difference
     is recomputed over the tasks drawn. A repository of forty losses is then one draw among the repositories, as
@@ -147,12 +204,35 @@ def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, au
     groups = sorted(repositories)
     chooser = random.Random(seed)
     drawn = []
+    weighted_drawn = []
+    w_map = (stratum_weights or {}).get("task_stratum") if stratum_weights else None
+    w_norm = (stratum_weights or {}).get("weights") if stratum_weights else None
     for _ in range(runs if tasks else 0):
         picked = [task for _ in groups for task in repositories[chooser.choice(groups)]]   # whole repositories, with replacement
         drawn.append(sum(net_of[task] for task in picked) / len(picked))                    # over the tasks drawn
+        if w_map is not None and w_norm is not None:
+            weighted_drawn.append(_weighted_eval(picked, left, right, w_map, w_norm)[2])
     drawn.sort()
     interval = [drawn[int(0.025 * (runs - 1))], drawn[int(0.975 * (runs - 1))]] if drawn else [0.0, 0.0]
+    leq_zero = sum(1 for val in drawn if val <= 0.0)
+    p_one_sided = (1 + leq_zero) / (len(drawn) + 1) if drawn else 1.0
+    leq_zero_share = leq_zero / len(drawn) if drawn else 1.0
     verdict = "positive" if interval[0] > 0 else "negative" if interval[1] < 0 else "inconclusive"
+    weighted_out = None
+    if w_map is not None and w_norm is not None:
+        w_c, w_b, w_d = _weighted_eval(tasks, left, right, w_map, w_norm)
+        weighted_drawn.sort()
+        w_int = [weighted_drawn[int(0.025 * (runs - 1))], weighted_drawn[int(0.975 * (runs - 1))]] if weighted_drawn else [0.0, 0.0]
+        w_leq = sum(1 for val in weighted_drawn if val <= 0.0)
+        weighted_out = {
+            "weights": w_norm,
+            "pass_at_1": {"candidate": w_c, "baseline": w_b},
+            "difference": w_d,
+            "interval": w_int,
+            "success": "positive" if w_int[0] > 0 else "negative" if w_int[1] < 0 else "inconclusive",
+            "p_one_sided": (1 + w_leq) / (len(weighted_drawn) + 1) if weighted_drawn else 1.0,
+            "leq_zero_share": w_leq / len(weighted_drawn) if weighted_drawn else 1.0,
+        }
     costs = {"candidate": cost_of(list(left.values())), "baseline": cost_of(list(right.values()))}
     both_solved = [task for task in tasks if left[task].get("solved") and right[task].get("solved")]
     joint = {name: {key: mean([rows[task] for task in both_solved], key) for key in COSTS} if both_solved else None
@@ -165,6 +245,8 @@ def compare(candidate: dict, baseline: dict, runs: int = 2000, seed: int = 7, au
             "pass_at_1": {name: (solved[name] / len(tasks) if tasks else 0.0) for name in ("candidate", "baseline")},
             "pass_at_1_interval": {name: list(wilson(solved[name], len(tasks))) for name in ("candidate", "baseline")},
             "difference": difference, "interval": interval, "success": verdict,
+            "p_one_sided": p_one_sided, "leq_zero_share": leq_zero_share,
+            **({"weighted": weighted_out} if weighted_out is not None else {}),
             "positive_gain": interval[0] > 0, "target_gain": float(min_gain),
             "met_target": interval[0] >= float(min_gain), "comparator": comparator, "runs": runs, "seed": seed,
             "won_tasks": wins, "lost_tasks": losses, "cost": costs, "on_tasks_both_solved": joint,
@@ -224,6 +306,31 @@ def accept(verdict: dict, knowledge: dict) -> dict:
 
 
 
+def fixed_sequence(primary1: dict, primary2: dict, secondary: dict | None = None, alpha: float = 0.05) -> dict:
+    """Hierarchical FWER=0.05 gate: test `primary1` (`S2_active > S2_frozen`), then `primary2` (`S2_active > S1`) iff step 1 holds."""
+    p1 = primary1.get("p_one_sided")
+    p2 = primary2.get("p_one_sided")
+    step1_pass = p1 is not None and float(p1) <= alpha
+    step2_pass = bool(step1_pass and p2 is not None and float(p2) <= alpha)
+    out = {
+        "schema": SCHEMA,
+        "alpha": float(alpha),
+        "primary1": {"comparator": primary1.get("comparator") or "S2_active vs S2_frozen",
+                     "difference": primary1.get("difference"), "interval": primary1.get("interval"),
+                     "p_one_sided": p1, "passed": step1_pass},
+        "primary2": {"comparator": primary2.get("comparator") or "S2_active vs S1",
+                     "difference": primary2.get("difference"), "interval": primary2.get("interval"),
+                     "p_one_sided": p2, "tested": step1_pass, "passed": step2_pass},
+        "rsi_confirmed": step1_pass and step2_pass,
+    }
+    if secondary is not None:
+        p_sec = secondary.get("p_one_sided")
+        out["secondary"] = {"comparator": secondary.get("comparator") or "S1 vs S0",
+                            "difference": secondary.get("difference"), "interval": secondary.get("interval"),
+                            "p_one_sided": p_sec, "passed": bool(p_sec is not None and float(p_sec) <= alpha)}
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=SUMMARY)
     parser.add_argument("--candidate", type=Path, help="the candidate's efficiency report")
@@ -237,29 +344,45 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--min-gain", type=float, default=TARGET_GAIN, help="target lower-bound gain in pass@1 (default 0.10)")
     parser.add_argument("--comparator", default=None, help="optional label naming the paired comparison")
+    parser.add_argument("--stratum-weights", default=None, help="optional `<seal>:ds1=w1,ds2=w2` or JSON weights spec")
+    parser.add_argument("--sequence", default=None, help="comma-separated verdict JSON paths: P1,P2[,S1_VS_S0]")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     try:
-        if args.knowledge:
+        if args.sequence:
+            paths = [Path(part.strip()) for part in args.sequence.split(",") if part.strip()]
+            if len(paths) not in (2, 3):
+                raise ValueError("--sequence requires 2 or 3 comma-separated verdict JSON paths")
+            loaded = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+            verdict = fixed_sequence(loaded[0], loaded[1], loaded[2] if len(loaded) == 3 else None)
+        elif args.knowledge:
             verdict = retention(json.loads(args.knowledge.read_text(encoding="utf-8")),
                                 json.loads(args.knowledge_baseline.read_text(encoding="utf-8")), args.runs, args.seed)
         elif args.accept:
             verdict = accept(json.loads(args.accept.read_text(encoding="utf-8")),
                              json.loads(args.accept_knowledge.read_text(encoding="utf-8")))
         elif args.candidate and args.baseline:
-            verdict = compare(json.loads(args.candidate.read_text(encoding="utf-8")),
-                              json.loads(args.baseline.read_text(encoding="utf-8")), args.runs, args.seed,
-                              read_names(args.audit) if args.audit else None,
-                              min_gain=args.min_gain, comparator=args.comparator)
+            cand_rep = json.loads(args.candidate.read_text(encoding="utf-8"))
+            base_rep = json.loads(args.baseline.read_text(encoding="utf-8"))
+            audit_names = read_names(args.audit) if args.audit else None
+            task_keys = sorted(set(by_task(cand_rep)) | set(by_task(base_rep)))
+            s_weights = parse_stratum_weights(args.stratum_weights, task_keys) if args.stratum_weights else None
+            verdict = compare(cand_rep, base_rep, args.runs, args.seed, audit_names,
+                              min_gain=args.min_gain, comparator=args.comparator, stratum_weights=s_weights)
         else:
             print("ERROR: give --candidate and --baseline, or --knowledge and --knowledge-baseline, or --accept and "
-                  "--accept-knowledge", file=sys.stderr)
+                  "--accept-knowledge, or --sequence", file=sys.stderr)
             return 2
     except (OSError, ValueError, KeyError, TypeError) as failure:
         print(f"ERROR: {failure}", file=sys.stderr)
         return 2
     if args.out:
         args.out.write_text(json.dumps(verdict, indent=1) + "\n", encoding="utf-8")
+    if "rsi_confirmed" in verdict:
+        print(f"fixed-sequence FWER={verdict['alpha']}: P1={verdict['primary1']['passed']} "
+              f"(p={verdict['primary1']['p_one_sided']:.4g}), P2={verdict['primary2']['passed']} "
+              f"(p={verdict['primary2']['p_one_sided']:.4g}) -> rsi_confirmed={verdict['rsi_confirmed']}")
+        return 0
     if "accepted" in verdict:
         print(f"{'accepted' if verdict['accepted'] else 'NOT accepted'}: " + ", ".join(
             f"{name} {'met' if met else 'not met'}" for name, met in verdict["checks"].items()))
@@ -269,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{verdict['tasks']} tasks over {verdict['repositories']} repositories{comp}: {verdict['wins']} won, "
               f"{verdict['losses']} lost; pass@1 {verdict['pass_at_1']['candidate']:.3f} against "
               f"{verdict['pass_at_1']['baseline']:.3f}; difference {verdict['difference']:+.3f}, "
-              f"interval {verdict['interval']}: {verdict['success']} "
+              f"interval {verdict['interval']}, p_one={verdict['p_one_sided']:.4g}: {verdict['success']} "
               f"(target +{verdict.get('target_gain', TARGET_GAIN) * 100:.0f}pp "
               f"{'met' if verdict.get('met_target') else 'not met'})")
     else:

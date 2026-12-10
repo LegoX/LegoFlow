@@ -227,3 +227,51 @@ def test_paired_audit_distinguishes_positive_gain_from_ten_pp_target_and_compara
     written = json.loads(out_p.read_text())
     assert (written["positive_gain"], written["met_target"], written["comparator"]) == (True, False, "S1 vs S0")
     assert "S1 vs S0" in capsys.readouterr().out
+
+
+def test_paired_audit_stratum_weights_p_one_sided_and_fixed_sequence(tmp_path: Path) -> None:
+    # Two strata: verified (12 tasks across 4 repos) with +6/12 gain, multilingual (4 tasks across 4 repos) with 0/4 gain.
+    v_base = [row(f"o__v{r}-{t}", False, 10, 1000, 100) for r in range(4) for t in range(3)]
+    v_cand = [{**entry, "solved": int(entry["task"].split("-")[-1]) < 2} for entry in v_base]  # 8/12 solved -> +8/12 - 0 = +0.667
+    m_base = [row(f"o__m{r}-0", False, 10, 1000, 100) for r in range(4)]
+    m_cand = [dict(entry) for entry in m_base]  # 0/4 solved
+
+    seal_dir = tmp_path / "seal"
+    seal_dir.mkdir()
+    seal_tasks = {}
+    for entry in v_base:
+        seal_tasks[entry["task"]] = {"path": f"datasets/swebench-verified/{entry['task']}"}
+    for entry in m_base:
+        seal_tasks[entry["task"]] = {"path": f"datasets/swebench_multilingual/{entry['task']}"}
+    (seal_dir / "seal.json").write_text(json.dumps({
+        "inputs": {"sources": [{"dataset": "swebench-verified"}, {"dataset": "swebench_multilingual"}]},
+        "tasks": seal_tasks,
+    }))
+
+    tasks = sorted(seal_tasks)
+    sw = audit.parse_stratum_weights(f"{seal_dir}:verified=0.75,multilingual=0.25", tasks)
+    verdict = audit.compare(report(v_cand + m_cand), report(v_base + m_base), runs=400, seed=5, stratum_weights=sw)
+    assert verdict["p_one_sided"] < 0.05
+    assert verdict["difference"] == pytest.approx(8 / 16)
+    # 75/25 reweighted: 0.75 * (8/12) + 0.25 * 0 = 0.50 on these exact strata.
+    assert verdict["weighted"]["difference"] == pytest.approx(0.75 * (8 / 12) + 0.25 * 0.0)
+    assert verdict["weighted"]["p_one_sided"] < 0.05
+
+    # Fixed-sequence FWER=0.05 gate: P2 passes only if P1 <= 0.05 AND P2 <= 0.05.
+    p1_fail = {**verdict, "p_one_sided": 0.12, "comparator": "S2_active vs S2_frozen"}
+    p2_strong = {**verdict, "p_one_sided": 0.005, "comparator": "S2_active vs S1"}
+    p1_p, p2_p, out_seq = tmp_path / "p1.json", tmp_path / "p2.json", tmp_path / "seq.json"
+    p1_p.write_text(json.dumps(p1_fail))
+    p2_p.write_text(json.dumps(p2_strong))
+    assert audit.main(["--sequence", f"{p1_p},{p2_p}", "--out", str(out_seq)]) == 0
+    seq_blocked = json.loads(out_seq.read_text())
+    assert seq_blocked["primary1"]["passed"] is False and seq_blocked["primary2"]["tested"] is False
+    assert seq_blocked["rsi_confirmed"] is False
+
+    p1_pass = {**verdict, "p_one_sided": 0.01, "comparator": "S2_active vs S2_frozen"}
+    p1_p.write_text(json.dumps(p1_pass))
+    assert audit.main(["--sequence", f"{p1_p},{p2_p}", "--out", str(out_seq)]) == 0
+    seq_ok = json.loads(out_seq.read_text())
+    assert seq_ok["primary1"]["passed"] is True and seq_ok["primary2"]["passed"] is True
+    assert seq_ok["rsi_confirmed"] is True
+

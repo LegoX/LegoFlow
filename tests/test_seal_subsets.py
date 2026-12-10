@@ -198,3 +198,40 @@ def test_a_source_that_cannot_fill_its_share_refuses_to_seal_a_smaller_audit(tmp
     assert seal.main(["seal", "--source", f"{small[0]}:bench@1.0:{small[1]}", "--source",
                       f"{big[0]}:other@1.0:{big[1]}", "--sizes", "8", "--out", str(tmp_path / "seal")]) == 2
     assert "ERROR" in capsys.readouterr().err and not (tmp_path / "seal" / "seal.json").exists()
+
+
+def test_weighted_draw_75_25_and_historical_round4_seal_intact(tmp_path: Path) -> None:
+    one = source(tmp_path, "one", "verified", {"alpha": 16})
+    two = source(tmp_path, "two", "multilingual", {"delta": 8})
+    out = tmp_path / "seal-weighted"
+    rc = seal.main([
+        "seal",
+        "--source", f"{one[0]}:verified@1.0:{one[1]}",
+        "--source", f"{two[0]}:multilingual@1.0:{two[1]}",
+        "--sizes", "16,8,4",
+        "--weights", "3,1",
+        "--seed", "9",
+        "--out", str(out),
+    ])
+    assert rc == 0
+    sealed = json.loads((out / "seal.json").read_text())
+    assert sealed["weights"] == [3, 1]
+    assert sum(t.startswith("o__alpha") for t in sealed["subsets"]["16"]) == 12
+    assert sum(t.startswith("o__alpha") for t in sealed["subsets"]["8"]) == 6
+    assert sum(t.startswith("o__alpha") for t in sealed["subsets"]["4"]) == 3
+    assert set(sealed["subsets"]["4"]) <= set(sealed["subsets"]["8"]) <= set(sealed["subsets"]["16"])
+    assert seal.intact(sealed, out)["seal_sha256"] == sealed["seal_sha256"]
+
+    # Invalid weights must fail cleanly without creating output.
+    bad_out = tmp_path / "bad-weights"
+    assert seal.main([
+        "seal", "--source", f"{one[0]}:verified@1.0:{one[1]}", "--source", f"{two[0]}:multilingual@1.0:{two[1]}",
+        "--sizes", "8", "--weights", "0,1", "--out", str(bad_out),
+    ]) == 2
+    assert not bad_out.exists()
+
+    # Historical Round-4 seal must verify unchanged when present.
+    r4 = Path(__file__).resolve().parents[1] / "blocks" / "evaluator" / "artifacts" / "sealed" / "round4"
+    if (r4 / "seal.json").is_file():
+        assert seal.intact(json.loads((r4 / "seal.json").read_text()), r4)["seal_sha256"]
+

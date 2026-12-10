@@ -41,10 +41,33 @@ def canonical_of(name: str, aliases: dict[str, str]) -> str:
         seen.add(name)
         name = aliases[name]
     return name
-def share(total: int, count: int) -> list[int]:
-    """One audit size split as evenly as possible over the sources, an odd task going to the earlier ones."""
-    base, extra = divmod(total, count)
-    return [base + (1 if index < extra else 0) for index in range(count)]
+def share(total: int, count: int, weights: list[int] | None = None) -> list[int]:
+    """One audit size split over the sources: evenly when `weights` is omitted, else by largest remainder."""
+    if weights is None:
+        base, extra = divmod(total, count)
+        return [base + (1 if index < extra else 0) for index in range(count)]
+    if len(weights) != count or any(weight <= 0 for weight in weights):
+        raise ValueError(f"weights must give {count} positive integers, not {weights!r}")
+    weight_sum = sum(weights)
+    exact = [total * weight / weight_sum for weight in weights]
+    floors = [int(value) for value in exact]
+    remainder = total - sum(floors)
+    for index in sorted(range(count), key=lambda idx: (-(exact[idx] - floors[idx]), -weights[idx], idx))[:remainder]:
+        floors[index] += 1
+    return floors
+
+
+def weights_of(text: str | None, count: int) -> list[int] | None:
+    """Parse optional comma-separated positive source weights matching `count`."""
+    if text is None:
+        return None
+    try:
+        weights = [int(part.strip()) for part in text.split(",")]
+    except ValueError:
+        raise ValueError(f"weights must be comma-separated positive integers, not {text!r}") from None
+    if len(weights) != count or any(weight <= 0 for weight in weights):
+        raise ValueError(f"weights must name {count} positive integers, not {text!r}")
+    return weights
 def sizes_of(text: str) -> list[int]:
     try:
         sizes = [int(part) for part in text.split(",")]
@@ -74,21 +97,21 @@ def reserves_of(population: dict[str, str], audited: set[str], ratio: float, see
         reserves[repo] = random.Random(f"{seed}|reserve|{repo}").sample(rest, min(max(1, math.ceil(seats * ratio)), len(rest)))
     return reserves
 def draw(populations: list[dict[str, str]], sizes: list[int], seed: int, ratio: float,
-         names: list[str]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """The nested audit sets and the reserves. Each size is shared evenly over the sources; a smaller set is drawn
-    from the largest, so every set holds the next smaller one."""
+         names: list[str], weights: list[int] | None = None) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """The nested audit sets and the reserves. Each size is shared evenly or by `weights` over the sources; a
+    smaller set is drawn from the largest, so every set holds the next smaller one."""
     for size in sizes:
-        for name, population, seats in zip(names, populations, share(size, len(populations)), strict=True):
+        for name, population, seats in zip(names, populations, share(size, len(populations), weights), strict=True):
             if seats > len(population):
                 raise ValueError(f"source {name} can fill {len(population)} of its {seats} tasks of an audit of "
                                  f"{size}: a smaller audit is weaker than planned, so nothing is sealed")
     members = [stratified_sample(population, seats, seed)[0]
-               for population, seats in zip(populations, share(sizes[0], len(populations)), strict=True)]
+               for population, seats in zip(populations, share(sizes[0], len(populations), weights), strict=True)]
     subsets = {str(sizes[0]): sorted(task for inner in members for task in inner)}
     level = members
     for size in sizes[1:]:
         level = [stratified_sample({task: population[task] for task in inner}, seats, seed * 1000 + size)[0] if seats else []
-                 for inner, population, seats in zip(level, populations, share(size, len(populations)), strict=True)]
+                 for inner, population, seats in zip(level, populations, share(size, len(populations), weights), strict=True)]
         subsets[str(size)] = sorted(task for inner in level for task in inner)
     reserves: dict[str, list[str]] = {}
     for population, inner in zip(populations, members, strict=True):

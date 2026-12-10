@@ -169,3 +169,26 @@ def test_bootstrap_counts_confirmed_repairs_when_final_step_missed_cutoff() -> N
     boot = select.bootstrap(rows, set(), set(), 1)
     assert boot["unique"]["tasks"] == 16
     assert "o__loconly-1" not in {w["task"] for w in boot["selected"]}
+
+
+def test_equal_budget_backfill_and_compare_preserves_unmatched_supply() -> None:
+    rows = [
+        *[lesson(f"o__a-{i}", "collector", "active", labels=1000) for i in range(6)],
+        lesson("o__ah-0", "handoff", "active", labels=800),
+        lesson("o__f-0", "collector", "frozen", labels=1000),
+        *[lesson(f"o__fh-{i}", "handoff", "frozen", labels=1000) for i in range(2)],
+    ]
+    a_sel = select.select(rows, "active", select.MIXES["equal_budget"], 10000, set(), set(), 1)
+    f_sel = select.select(rows, "frozen", select.MIXES["equal_budget"], 10000, set(), set(), 1)
+    # All 6 active collector lessons kept via backfill even though 50% share was 5000 labels.
+    assert a_sel["unique"]["collector"]["tasks"] == 6 and a_sel["unique"]["handoff"]["tasks"] == 1
+    assert f_sel["unique"]["collector"]["tasks"] == 1 and f_sel["unique"]["handoff"]["tasks"] == 2
+
+    # Under equal_budget, compare keeps every collector and handoff lesson per arm even when frozen < FRESH_MIN.
+    compared = select.compare({"active": a_sel, "frozen": f_sel}, mode="equal_budget")
+    assert compared["mode"] == "equal_budget"
+    assert len(compared["selected"]["active"]) == 7
+    assert len(compared["selected"]["frozen"]) == 3
+    assert compared["unique"]["active"]["collector"]["tasks"] == 6
+    assert compared["unique"]["frozen"]["collector"]["tasks"] == 1
+

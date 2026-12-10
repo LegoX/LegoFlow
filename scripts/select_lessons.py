@@ -46,6 +46,7 @@ SOURCES = ("collector", "handoff", "inherited")
 FRESH_MIN = 4                               # distinct tasks the collector itself must have solved
 MIXES = {"first_fork": {"collector": 0.25, "handoff": 0.50, "inherited": 0.25},
          "second_fork": {"collector": 0.50, "handoff": 0.25, "inherited": 0.25},
+         "equal_budget": {"collector": 0.50, "handoff": 0.50, "inherited": 0.0},
          "teacher_only": {"collector": 0.0, "handoff": 0.0, "inherited": 1.0}}
 BOOTSTRAP = {"target": 32, "min_tasks": 16, "min_repos": 8}
 _SEAL = importlib.util.spec_from_file_location("seal_subsets", Path(__file__).resolve().parent.parent / "blocks" / "evaluator" / "scripts" / "seal_subsets.py")
@@ -104,6 +105,7 @@ def select(lessons: list[dict], sibling: str, shares: dict[str, float], budget: 
     kept = list(best.values())
     selected, unused = [], {}
     supply_of = {source: counts([window for window in kept if window["source"] == source], duplicates[source]) for source in SOURCES}
+    remaining_by_source: dict[str, list[dict]] = {}
     for source, share in shares.items():
         supply = [window for window in kept if window["source"] == source]
         random.Random(f"{seed}|{sibling}|{source}").shuffle(supply)
@@ -114,10 +116,33 @@ def select(lessons: list[dict], sibling: str, shares: dict[str, float], budget: 
             taken.append(window)
             labels += int(window["labels"])
         selected += taken
-        rest = counts([window for window in supply if window not in taken])
+        leftover = [window for window in supply if window not in taken]
+        remaining_by_source[source] = leftover
+        rest = counts(leftover)
         if rest["lessons"]:
             unused[source] = rest
     total = sum(int(window["labels"]) for window in selected)
+    # In equal_budget mode, backfill any remaining label budget from collector (priority) then handoff without task duplication.
+    if shares == MIXES["equal_budget"] and total < budget:
+        seen_tasks = {window["task"] for window in selected}
+        for source in ("collector", "handoff"):
+            added: list[dict] = []
+            for window in remaining_by_source.get(source, []):
+                if total >= budget:
+                    break
+                if window["task"] in seen_tasks:
+                    continue
+                added.append(window)
+                seen_tasks.add(window["task"])
+                total += int(window["labels"])
+            if added:
+                selected.extend(added)
+                still_left = [w for w in remaining_by_source[source] if w not in added]
+                rest = counts(still_left)
+                if rest["lessons"]:
+                    unused[source] = rest
+                else:
+                    unused.pop(source, None)
     if not selected:
         raise ValueError(f"nothing to train on: no certified lesson belongs to the sibling {sibling!r}")
     labels_of = {source: sum(int(w["labels"]) for w in selected if w["source"] == source) for source in SOURCES}
@@ -140,14 +165,16 @@ def lesson_key(window: dict) -> tuple[str, str]:
     return window["task"], window["content_sha256"]
 
 
-def compare(selections: dict[str, dict]) -> dict:
-    """Two siblings on common support: what one lacks, the other does not use. A sibling whose own collector solved
-    fewer than `FRESH_MIN` tasks has no own experience to compare, so both are compared on the continuations alone.
-    Inherited lessons are matched as lessons (the same task and content in both); own solves and continuations,
-    which belong to one collector's tasks, are matched by how many tasks each holds."""
+def compare(selections: dict[str, dict], *, mode: str = "matched") -> dict:
+    """Two siblings on common support (`matched`) or full arm-specific collection under equal rollout budget (`equal_budget`).
+    In `matched` mode, a sibling whose own collector solved fewer than `FRESH_MIN` tasks compares on continuations alone,
+    inherited lessons are matched as lessons, and collector/handoff counts are down-matched. In `equal_budget` mode,
+    all collector/handoff solves are preserved per arm without collapsing to continuation_only or down-matching."""
+    if mode not in ("matched", "equal_budget"):
+        raise ValueError(f"unsupported compare mode {mode!r}")
     names = list(selections)
     fresh = {name: fresh_tasks(selections[name]) for name in names}
-    sources = SOURCES if min(fresh.values()) >= FRESH_MIN else ("handoff", "inherited")
+    sources = SOURCES if (mode == "equal_budget" or min(fresh.values()) >= FRESH_MIN) else ("handoff", "inherited")
     kept = {name: [dict(window) for window in selections[name]["selected"] if window["source"] in sources] for name in names}
     unused: dict[str, list[str]] = {}
 
@@ -168,6 +195,8 @@ def compare(selections: dict[str, dict]) -> dict:
             for name in names:
                 dropped(name, source, lesson_key, common)
             continue
+        if mode == "equal_budget":
+            continue
         least = min(len({window["task"] for window in kept[name] if window["source"] == source}) for name in names)
         for name in names:
             tasks = sorted({window["task"] for window in kept[name] if window["source"] == source})
@@ -176,7 +205,8 @@ def compare(selections: dict[str, dict]) -> dict:
                                                    if window["source"] == source],
                                      selections[name]["unique"][source]["duplicates"]) for source in SOURCES}
               for name in names}
-    return {"schema": SCHEMA, "mode": "matched" if sources is SOURCES else "continuation_only", "fresh_tasks": fresh,
+    out_mode = "equal_budget" if mode == "equal_budget" else ("matched" if sources is SOURCES else "continuation_only")
+    return {"schema": SCHEMA, "mode": out_mode, "fresh_tasks": fresh,
             "selected": kept, "unused_supply": {key: value for key, value in unused.items() if value}, "unique": unique}
 
 
@@ -220,6 +250,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     matching = sub.add_parser("compare", help="two siblings on common support")
     matching.add_argument("--active", type=Path, required=True)
     matching.add_argument("--frozen", type=Path, required=True)
+    matching.add_argument("--mode", choices=("matched", "equal_budget"), default="matched")
     starting = sub.add_parser("bootstrap", help="the first training's teacher repairs")
     starting.add_argument("--lessons", type=Path, required=True)
     starting.add_argument("--seed", type=int, default=20261203)
@@ -238,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             report = select(load(args.lessons), args.sibling, MIXES[args.mix], args.budget, protected, repositories, args.seed)
         elif args.subcommand == "compare":
             report = compare({"active": json.loads(args.active.read_text(encoding="utf-8")),
-                              "frozen": json.loads(args.frozen.read_text(encoding="utf-8"))})
+                              "frozen": json.loads(args.frozen.read_text(encoding="utf-8"))}, mode=args.mode)
         else:
             report = bootstrap(load(args.lessons), protected, repositories, args.seed)
     except (OSError, ValueError, KeyError, TypeError) as failure:

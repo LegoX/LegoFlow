@@ -163,3 +163,51 @@ def test_a_receipt_written_where_the_training_ran_is_read_where_the_next_round_i
         (folder / "training_args.bin").write_bytes(f"configured differently {index}".encode())
     assert plant_tools.weights_of(twins[0]) == plant_tools.weights_of(twins[1]) == {"sha256": plant_tools.weights_of(twins[0])["sha256"], "files": 1}
     assert plant_tools.located("run/checkpoint") == tmp_path / "machine-b" / "repo" / "run" / "checkpoint"
+
+
+def test_dpo_merged_base_and_objective_plant_verification(tmp_path: Path, capsys) -> None:
+    s1_plant, _, _ = run_at(tmp_path / "s1")
+    s1_receipt_path = receipt_of(s1_plant)
+    run = tmp_path / "s2"
+    ckpt = run / "checkpoint"
+    ckpt.mkdir(parents=True)
+    (ckpt / "adapter_config.json").write_text('{"r": 32}\n')
+    (ckpt / "adapter_model.safetensors").write_bytes(b"s2 dpo weights")
+    merged = run / "s1-merged"
+    merged.mkdir()
+    (merged / "config.json").write_text('{"model_type": "qwen3"}\n')
+    (merged / "model.safetensors").write_bytes(b"merged weights")
+    dpo_ep = run / "dpo_episodes.jsonl"
+    dpo_ep.write_text('{"task": "o__r-1", "pair_type": "turn_zero"}\n')
+    mix = run / "mix.json"
+    mix.write_text('{"selected": []}\n')
+    cfg = run / "request.json"
+    cfg.write_text('{"objective": "dpo_nll"}\n')
+    p_file = run / "plant.json"
+    p_file.write_text(json.dumps({
+        "s1_receipt": str(s1_receipt_path),
+        "merged_base": "s1-merged",
+        "dpo_dataset": "dpo_episodes.jsonl",
+        "mix": "mix.json",
+        "config": "request.json",
+        "renderer": "decision_windows.dpo.v1",
+        "quantization": "bf16-dpo",
+        "objective": "dpo_nll",
+    }))
+    out_receipt = run / "checkpoint" / "round_receipt.json"
+    res = subprocess.run(
+        [sys.executable, str(SCRIPTS / "round_receipt.py"), "--checkpoint-path", str(ckpt),
+         "--out", str(out_receipt), "--plant", str(p_file)],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert plant_tools.main(["verify", "--receipt", str(out_receipt)]) == 0
+    receipt = json.loads(out_receipt.read_text())
+    assert set(receipt["plant"]["inputs"]) == {"s1_receipt", "merged_base", "dpo_dataset", "mix", "config"}
+    assert receipt["plant"]["strings"]["objective"] == "dpo_nll"
+
+    # Mutating dpo_dataset invalidates receipt verification.
+    dpo_ep.write_text('{"task": "o__r-2", "pair_type": "turn_zero"}\n')
+    assert plant_tools.main(["verify", "--receipt", str(out_receipt)]) == 3
+    assert "dpo_dataset" in capsys.readouterr().out
+

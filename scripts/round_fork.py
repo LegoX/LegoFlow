@@ -103,24 +103,38 @@ def located(name: str) -> Path:
     return path if path.is_absolute() else ROOT.parent / path
 
 
-CHILD_FILES = ("request.json", "lf.json", "train.yaml", "mix.json", "plant.json")   # what a child's plan is made of
+CHILD_FILES = ("request.json", "lf.json", "train.yaml", "mix.json", "plant.json", "dpo_episodes.jsonl")   # what a child's plan is made of
 
 
-def plant_spec(folder: Path, parent: Path, parent_receipt: Path, parent_plant: dict, chosen: dict) -> dict:
-    """What a child's training run is made of, as the Trainer's `receipt_plant.py` names it: the parent's receipt, the
-    parent's adapter, what the parent's plant pinned besides (the base, the tokenizer, the anchors), the child's own
-    mix, and the quantization and the renderer by name. Paths are relative to the child's directory, so the plan
-    reads the same on another machine."""
+def plant_spec(folder: Path, parent: Path, parent_receipt: Path, parent_plant: dict, chosen: dict, *,
+               precision: str = "nf4", objective: str = "sft", merged_base: Path | None = None) -> dict:
+    """What a child's training run is made of, as the Trainer's `receipt_plant.py` names it."""
     inherited = parent_plant.get("inputs") or {}
 
     def near(path) -> str:
         return os.path.relpath(path, folder)
 
-    spec = {"parent_receipt": near(parent_receipt), "adapter": near(parent), "mix": "mix.json",   # the lessons chosen
-            "records": "lf.json", "config": "train.yaml",                                    # and what was really trained
-            "renderer": "decision_windows.v1", "quantization": "bnb-nf4-4bit",
-            "labels": {"coding": int(chosen.get("labels") or sum(int(window["labels"]) for window in chosen["selected"]))},
-            "steps": None}
+    quant_name = "bnb-nf4-4bit" if precision == "nf4" else ("bf16-lora" if objective == "sft" else "bf16-dpo")
+    spec: dict = {
+        "parent_receipt": near(parent_receipt),
+        "mix": "mix.json",
+        "renderer": "decision_windows.v1" if objective == "sft" else "decision_windows.dpo.v1",
+        "quantization": quant_name,
+        "labels": {"coding": int(chosen.get("labels") or sum(int(window.get("labels") or 0) for window in chosen["selected"]))},
+        "steps": None,
+    }
+    if merged_base is not None:
+        spec["s1_receipt"] = near(parent_receipt)
+        spec["merged_base"] = near(merged_base)
+    else:
+        spec["adapter"] = near(parent)
+    if objective == "dpo":
+        spec["dpo_dataset"] = "dpo_episodes.jsonl"
+        spec["config"] = "request.json"
+        spec["objective"] = "dpo_nll"
+    else:
+        spec["records"] = "lf.json"
+        spec["config"] = "train.yaml"
     for name in ("base", "tokenizer_template", "anchors"):
         if (inherited.get(name) or {}).get("path"):
             spec[name] = near(inherited[name]["path"])
@@ -180,13 +194,56 @@ def _exposure_stats(selected: list[dict], target_shares: dict[str, float], budge
 
 
 def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokenizer, round_: int, gpu: int = 0,
-            parent_receipt: Path | None = None, parent_plant: dict | None = None) -> dict:
-    """One child's directory: its chosen lessons as records (one action a record, the action the line names), its
-    mix, its request, its YAML and its plant."""
+            parent_receipt: Path | None = None, parent_plant: dict | None = None, *, window: int = WINDOW,
+            precision: str = "nf4", objective: str = "sft", merged_base: Path | None = None) -> dict:
+    """One child's directory: its chosen lessons/episodes, mix, request, trainer YAML (SFT) or DPO dataset, and plant."""
     folder = out / name
+    if objective == "dpo":
+        folder.mkdir(parents=True, exist_ok=True)
+        dpo_enc = tools("encode_native_dpo")
+        ep_path = folder / "dpo_episodes.jsonl"
+        rows = chosen["selected"]
+        write_once(ep_path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+        stats = dpo_enc.encode_dpo_dataset(
+            ep_path, folder / "dpo_arrow", str(merged_base or base), cutoff_len=int(window),
+            overwrite=False, rendered_tokenizer=tokenizer,
+        )
+        encoded_exposure = {
+            "records": stats["records"],
+            "labels": stats["chosen_nll_labels"],
+            "turn_zero_pairs": stats["turn_zero_pairs"],
+            "false_finish_pairs": stats["false_finish_pairs"],
+            "positive_only": stats["positive_only"],
+            "chosen_dpo_labels": stats["chosen_dpo_labels"],
+            "rejected_dpo_labels": stats["rejected_dpo_labels"],
+        }
+        chosen = {**chosen, "encoded_exposure": encoded_exposure, "records": stats["records"], "labels": stats["chosen_nll_labels"]}
+        write_once(folder / "mix.json", json.dumps(chosen, indent=1) + "\n")
+        request = {
+            "base": named(merged_base) if merged_base is not None else str(base),
+            "objective": "dpo_nll",
+            "precision": precision,
+            "cutoff_len": int(window),
+            "dpo_arrow": named(folder / "dpo_arrow"),
+            "dataset_file": named(ep_path),
+            "dataset_name": f"{name}-round-{round_}",
+            "output_dir": named(folder / "training"),
+            "learning_rate": 5e-6,
+            "gpu": int(gpu),
+        }
+        write_once(folder / "request.json", json.dumps(request, indent=1) + "\n")
+        if parent_receipt is not None:
+            write_once(folder / "plant.json", json.dumps(
+                plant_spec(folder, parent, parent_receipt, parent_plant or {}, chosen,
+                           precision=precision, objective=objective, merged_base=merged_base), indent=1) + "\n")
+        return {"status": "pending", "parent": named(merged_base) if merged_base else str(parent),
+                "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
+                "weights_sha256": None, "reason": None, "records": stats["records"],
+                "request": str(folder / "request.json"), "files": fingerprints(folder)}
+
     try:
         written = maker.write_training_records(
-            chosen["selected"], folder / "lf.json", tokenizer, cutoff=WINDOW, default_tools=TOOL_SCHEMA, overwrite=False,
+            chosen["selected"], folder / "lf.json", tokenizer, cutoff=int(window), default_tools=TOOL_SCHEMA, overwrite=False,
         )
     except ValueError as failure:
         raise Refused(str(failure).replace("no lesson fits", f"no lesson of the sibling {name!r} fits")) from failure
@@ -212,20 +269,30 @@ def prepare(out: Path, name: str, parent: Path, base: Path, chosen: dict, tokeni
         "labels": written["labels"],
     }   # what the child really trains on
     write_once(folder / "mix.json", json.dumps(chosen, indent=1) + "\n")
-    request = {"base": str(base), "parent_adapter": named(parent), "dataset_file": named(folder / "lf.json"),
-               "dataset_name": f"{name}-round-{round_}", "output_dir": named(folder / "training"),
-               "learning_rate": 2e-5, "gpu": int(gpu)}
+    request: dict = {
+        "base": named(merged_base) if merged_base is not None else str(base),
+        **({} if merged_base is not None else {"parent_adapter": named(parent)}),
+        "dataset_file": named(folder / "lf.json"),
+        "dataset_name": f"{name}-round-{round_}",
+        "output_dir": named(folder / "training"),
+        "learning_rate": 2e-5,
+        "gpu": int(gpu),
+        **({"cutoff_len": int(window)} if int(window) != WINDOW else {}),
+        **({"precision": precision} if precision != "nf4" else {}),
+    }
     write_once(folder / "request.json", json.dumps(request, indent=1) + "\n")
     if parent_receipt is not None:
-        write_once(folder / "plant.json", json.dumps(plant_spec(folder, parent, parent_receipt, parent_plant or {}, chosen), indent=1) + "\n")
+        write_once(folder / "plant.json", json.dumps(
+            plant_spec(folder, parent, parent_receipt, parent_plant or {}, chosen,
+                       precision=precision, objective=objective, merged_base=merged_base), indent=1) + "\n")
     if not (folder / "train.yaml").exists():
         qlora.training_yaml(request, folder)
-    return {"status": "pending", "parent": str(parent), "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
-            "weights_sha256": None, "reason": None, "records": written["records"], "request": str(folder / "request.json"),
-            "files": fingerprints(folder)}
+    return {"status": "pending", "parent": str(merged_base or parent), "receipt": None, "plant_sha256": None,
+            "checkpoint_sha256": None, "weights_sha256": None, "reason": None, "records": written["records"],
+            "request": str(folder / "request.json"), "files": fingerprints(folder)}
 
 
-def child_status(folder: Path, parent: str) -> dict:
+def child_status(folder: Path, parent: str, *, parent_receipt_path: Path | None = None, merged_base: Path | None = None) -> dict:
     """`trained`, `refused` or `pending`, from the child's round receipt when it has one: where the Trainer
     writes it, in the request's output directory."""
     request = folder / "request.json"
@@ -244,8 +311,18 @@ def child_status(folder: Path, parent: str) -> dict:
                 "reason": f"its receipt cannot be read: {failure}"}
     shown |= {"plant_sha256": receipt.get("plant_sha256"), "checkpoint_sha256": receipt.get("checkpoint_sha256"),
               "weights_sha256": (receipt.get("weights") or {}).get("sha256")}
-    trained_from = ((receipt.get("plant") or {}).get("inputs") or {}).get("adapter", {}).get("path")
-    if trained_from is None or located(str(trained_from)).resolve() != Path(located(str(parent))).resolve():
+    inputs = (receipt.get("plant") or {}).get("inputs") or {}
+    trained_from = (inputs.get("adapter") or {}).get("path")
+    if merged_base is not None:
+        got_mb = (inputs.get("merged_base") or {}).get("path")
+        got_s1 = (inputs.get("s1_receipt") or inputs.get("parent_receipt") or {}).get("path")
+        if got_mb is None or located(str(got_mb)).resolve() != merged_base.resolve():
+            return {**shown, "status": "refused",
+                    "reason": f"it was trained from merged_base {got_mb}, which is not {merged_base}"}
+        if parent_receipt_path is not None and (got_s1 is None or located(str(got_s1)).resolve() != parent_receipt_path.resolve()):
+            return {**shown, "status": "refused",
+                    "reason": f"its s1_receipt {got_s1} does not match {parent_receipt_path}"}
+    elif trained_from is None or located(str(trained_from)).resolve() != Path(located(str(parent))).resolve():
         return {**shown, "status": "refused",
                 "reason": f"it was trained from {trained_from}, which is not this round's parent {parent}"}
     return {**shown, "status": "refused" if problems else "trained", "reason": "; ".join(problems) or None}
@@ -266,8 +343,18 @@ def planned_status(folder: Path, sealed: dict, recorded: dict | None) -> str | N
 
 def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_path: Path, ledger_path: Path, tokenizer,
          round_: int = 2, students: set[str] | None = None, budget: int = 200000, gpu: int = 0,
-         audit_size: int = AUDIT) -> dict:
+         audit_size: int = AUDIT, *, match_mode: str = "matched", window: int = WINDOW, precision: str = "nf4",
+         objective: str = "sft", merged_base: Path | None = None, children_names: tuple[str, ...] | None = None) -> dict:
     """Plan the fork, or continue one already planned: the same call does both."""
+    if match_mode not in ("matched", "equal_budget"):
+        raise ValueError(f"unsupported match_mode {match_mode!r}")
+    if precision not in ("nf4", "bf16") or objective not in ("sft", "dpo"):
+        raise ValueError(f"unsupported precision={precision!r} or objective={objective!r}")
+    merged_base = merged_base.resolve() if merged_base is not None else None
+    parent_receipt = parent_receipt.resolve()
+    active_children = tuple(children_names or CHILDREN)
+    if not active_children or any(name not in CHILDREN for name in active_children):
+        raise ValueError(f"children must be a non-empty subset of {CHILDREN}, got {active_children!r}")
     students = students or set()
     receipt = json.loads(parent_receipt.read_text(encoding="utf-8"))
     problems = plant.verify(receipt, parent_receipt.resolve())
@@ -278,17 +365,26 @@ def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_pa
     protected, repositories = set(sealed["protected"]["ids"]), set(sealed["protected"]["repositories"])
     lessons = selector.load(lessons_path)
     ledger = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()] if ledger_path.is_file() else []
-    mix = "second_fork" if fresh_repairs(ledger, students) >= SECOND_FORK_AFTER else "first_fork"
+    mix = "equal_budget" if match_mode == "equal_budget" else (
+        "second_fork" if fresh_repairs(ledger, students) >= SECOND_FORK_AFTER else "first_fork"
+    )
     # Each child draws from its own collector's lessons in the round's shares; Teacher-only from the teacher's alone.
-    # Active and Frozen are then matched to what both have, as select_lessons.compare does.
     try:
         own = {name: selector.select(lessons, name, selector.MIXES["teacher_only" if name == "teacher_only" else mix], budget,
-                                     protected, repositories, SEED + round_) for name in CHILDREN}
-        matched = selector.compare({"active": own["active"], "frozen": own["frozen"]})
+                                     protected, repositories, SEED + round_) for name in active_children}
+        matched = (
+            selector.compare({"active": own["active"], "frozen": own["frozen"]}, mode=match_mode)
+            if ("active" in own and "frozen" in own) else None
+        )
     except ValueError as failure:                    # a child with nothing to train on is a round that cannot be planned
         raise Refused(f"the round cannot be planned: {failure}") from failure
-    chosen = {"teacher_only": own["teacher_only"]}
+    chosen = {"teacher_only": own["teacher_only"]} if "teacher_only" in own else {}
     for name in ("active", "frozen"):
+        if name not in own:
+            continue
+        if matched is None:
+            chosen[name] = own[name]
+            continue
         post_match = _exposure_stats(matched["selected"][name], own[name]["target_shares"], own[name]["budget"])
         pre_match = {
             "selected_count": len(own[name]["selected"]),
@@ -322,25 +418,29 @@ def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_pa
         raise Refused(f"the {' and the '.join(changed)} changed since {out} was planned; the children would no longer "
                      f"be comparable. Give a new --out")
     children: dict[str, dict] = {}
-    for name in CHILDREN:
+    for name in active_children:
         folder = out / name
         if not (folder / "request.json").is_file():
             children[name] = prepare(out, name, parent, base, chosen[name], tokenizer, round_, gpu, parent_receipt.resolve(),
-                                      receipt.get("plant") or {})
+                                      receipt.get("plant") or {}, window=window, precision=precision,
+                                      objective=objective, merged_base=merged_base)
             continue
         recorded = ((previous or {}).get("children") or {}).get(name) or {}
         reason = planned_status(folder, sealed, recorded.get("files"))
         children[name] = {"status": "pending", "receipt": None, "plant_sha256": None, "checkpoint_sha256": None,
                           "weights_sha256": None, "reason": None, **prepare_shown(folder),
                           "files": recorded.get("files") or fingerprints(folder)}
-        children[name].update({"status": "refused", "reason": reason} if reason else child_status(folder, str(parent)))
-    for first, second in itertools.combinations(CHILDREN, 2):     # two children with one set of weights
+        children[name].update(
+            {"status": "refused", "reason": reason}
+            if reason else child_status(folder, str(parent), parent_receipt_path=parent_receipt, merged_base=merged_base)
+        )
+    for first, second in itertools.combinations(active_children, 2):     # two children with one set of weights
         one, two = children[first], children[second]
         if one["status"] == two["status"] == "trained" and one["weights_sha256"] and one["weights_sha256"] == two["weights_sha256"]:
             for name, other in ((first, second), (second, first)):
                 children[name].update(status="refused", reason=f"its checkpoint has {other}'s weights: two children of one "
                                                               f"round cannot be the same checkpoint")
-    for name in CHILDREN:                             # the name each child's adapter will be served under
+    for name in active_children:                             # the name each child's adapter will be served under
         children[name]["served_name"] = served_name_of(children[name].get("weights_sha256"), children[name].get("checkpoint_sha256"))
     plan = {"schema": SCHEMA, "round": round_, "mix": mix, "fresh_repairs": fresh_repairs(ledger, students), "parent": identity,
             "inputs": inputs, "audit_size": int(audit_size), "children": children, "promote": "active",
@@ -348,7 +448,7 @@ def fork(out: Path, parent_receipt: Path, base: Path, seal_dir: Path, lessons_pa
                             "checkpoint": str(Path(children[name]["receipt"]).parent) if children[name]["receipt"] else None,
                             "served_name": children[name]["served_name"],
                             "registry": str(seal_dir / f"registry_{int(audit_size)}.json")}
-                           for name in CHILDREN if children[name]["status"] == "trained"],
+                           for name in active_children if children[name]["status"] == "trained"],
             "allocation": {"ledger": str(ledger_path), "lines": len(ledger), "sha256": sha256_file(ledger_path) if ledger_path.is_file() else None}}
     out.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
@@ -421,6 +521,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     planning.add_argument("--budget", type=int, default=200000, help="coding labels a child trains on")
     planning.add_argument("--gpu", type=int, default=0, help="the card every child trains on, as the host numbers it")
     planning.add_argument("--audit-size", type=int, default=AUDIT, help="number of sealed tasks in each closing evaluation")
+    planning.add_argument("--match-mode", choices=("matched", "equal_budget"), default="matched")
+    planning.add_argument("--window", type=int, default=WINDOW, help="cutoff length in tokens for training records")
+    planning.add_argument("--precision", choices=("nf4", "bf16"), default="nf4")
+    planning.add_argument("--objective", choices=("sft", "dpo"), default="sft")
+    planning.add_argument("--merged-base", type=Path, help="merged BF16 base model directory (for S1-merged -> S2 DPO)")
+    planning.add_argument("--children", default="active,frozen,teacher_only", help="comma-separated child arms")
     queuing = sub.add_parser("closing", help="each trained child's closing profile, and the stages that follow")
     queuing.add_argument("--plan", type=Path, required=True, help="the round's plan.json")
     queuing.add_argument("--closing", type=Path, required=True, help="the round's evaluator profile")
@@ -433,9 +539,11 @@ def plan_round(args: argparse.Namespace) -> int:
     if not args.tokenizer:
         raise ValueError("--tokenizer is needed: without the student's tokenizer no window can be cut to what fits")
     tokenizer = windows.from_transformers(maker.load_hf_tokenizer(args.tokenizer))
+    children_names = tuple(name.strip() for name in args.children.split(",") if name.strip())
     plan = fork(args.out, args.parent_receipt, args.base, args.seal, args.lessons, args.ledger, tokenizer, args.round,
                 {name.strip() for name in args.students.split(",") if name.strip()}, args.budget, args.gpu,
-                audit_size=args.audit_size)
+                audit_size=args.audit_size, match_mode=args.match_mode, window=args.window, precision=args.precision,
+                objective=args.objective, merged_base=args.merged_base, children_names=children_names)
     states = {name: child["status"] for name, child in plan["children"].items()}
     print(f"round {plan['round']} ({plan['mix']}) of {plan['parent']['checkpoint']}: {states}; to evaluate "
           f"{[item['child'] for item in plan['evaluation']]}; promoted: {plan['promote']}; plan {args.out / 'plan.json'}")

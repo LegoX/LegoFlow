@@ -37,7 +37,7 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from seal_draw import canonical_of, draw, population_of, repository_of, sizes_of  # noqa: I001  (beside this script)
+from seal_draw import canonical_of, draw, population_of, repository_of, sizes_of, weights_of  # noqa: I001  (beside this script)
 
 SCHEMA = "legoflow.sealed_subsets.v1"
 SUMMARY = "Seal the audit's tasks: nested sets drawn from the tasks a qualification found sound."
@@ -145,7 +145,10 @@ def finish(sealed: dict) -> dict:
     aliased = {alias for alias in aliases if canonical_of(alias, aliases) in canonical}
     sealed["protected"] = {"ids": sorted(tasks | aliased),
                            "repositories": sorted({repository_of(issue) for issue in canonical})}
-    sealed["draw_sha256"] = digest({key: sealed[key] for key in ("inputs", "seed", "sizes", "reserve_ratio", "draw")})
+    draw_keys = ["inputs", "seed", "sizes", "reserve_ratio", "draw"]
+    if sealed.get("weights") is not None:
+        draw_keys.append("weights")
+    sealed["draw_sha256"] = digest({key: sealed[key] for key in draw_keys})
     sealed["seal_sha256"] = digest({key: value for key, value in sealed.items() if key != "seal_sha256"})
     return sealed
 
@@ -222,16 +225,18 @@ def build(args: argparse.Namespace) -> dict:
         raise ValueError("the reserve ratio is a share, so not negative and a number")
     sizes, aliases, excluded = sizes_of(args.sizes), read_aliases(args.aliases), read_names(args.exclude)
     sources = [source_of(spec) for spec in args.source]
+    weights = weights_of(getattr(args, "weights", None), len(sources))
     names = [f"{source['dataset']}@{source['version']}" for source in sources]
     if len(set(names)) != len(names):
         raise ValueError(f"the sources repeat a dataset: {names}")
     populations = [population_of(source, aliases, excluded) for source in sources]
-    subsets, reserves = draw(populations, sizes, args.seed, args.reserve_ratio, names)
+    subsets, reserves = draw(populations, sizes, args.seed, args.reserve_ratio, names, weights=weights)
     drawn = ({task for members in subsets.values() for task in members}
              | {task for rest in reserves.values() for task in rest})
     picked = [(index, task) for index, source in enumerate(sources) for task in sorted(source["tasks"]) if task in drawn]
     sealed = {
         "schema": SCHEMA, "name": args.name, "seed": args.seed, "sizes": sizes, "reserve_ratio": args.reserve_ratio,
+        **({"weights": weights} if weights is not None else {}),
         "inputs": {"sources": [{key: source[key] for key in ("dataset", "version", "registry_sha256", "qualification_sha256")}
                                | {"eligible": len(population)} for source, population in zip(sources, populations, strict=True)],
                    "aliases_sha256": digest(aliases), "exclude_sha256": digest(sorted(excluded))},
@@ -253,6 +258,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sealing = sub.add_parser("seal", help="draw the nested audit sets")
     sealing.add_argument("--source", action="append", required=True, metavar="REGISTRY:DATASET[@VERSION]:QUALIFICATION")
     sealing.add_argument("--sizes", default="320,32,24", help="nested audit sizes, largest first (default: 320,32,24)")
+    sealing.add_argument("--weights", default=None, help="optional comma-separated source weights (default: even split)")
     sealing.add_argument("--seed", type=int, default=20261203)
     sealing.add_argument("--reserve-ratio", type=float, default=0.25,
                          help="reserves kept for a repository, as a share of its audit seats, at least one")
@@ -288,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 moved = sorted(key for key in ("sources", "aliases_sha256", "exclude_sha256")
                                if old.get("inputs", {}).get(key) != fresh["inputs"][key])
+                if old.get("weights") != fresh.get("weights"):
+                    moved.append("weights")
                 print(f"ERROR: {stored} was sealed from other inputs ({', '.join(moved) or 'the seed, the sizes or the reserves'});"
                       " refusing to redraw the audit without --refreeze.", file=sys.stderr)
                 return 3
