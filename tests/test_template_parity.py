@@ -378,3 +378,106 @@ def test_relative_output_dir_places_tokenized_dataset_where_trainer_reads_it(
     assert (tmp_path / "rel/run/tokenized/native_encoding_stats.json").is_file()
     assert not (tmp_path / "rel/run/rel").exists()
     assert check_records.main(["--yaml", "rel/run/train.yaml"]) == 0
+
+
+def test_dense_episode_four_tool_make_lessons_encodes_and_checks_with_supervised_turns(
+    pinned_tokenizer, monkeypatch, tmp_path: Path
+) -> None:
+    encode_native_sft = load_mod("encode_native_sft", TRAINER_SCRIPTS / "encode_native_sft.py")
+    setup_lf_env(monkeypatch)
+    history = [
+        {"role": "assistant", "actor": "student", "event": "e1", "content": None,
+         "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "view_file", "arguments": {"path": "pkg/calc.py", "start_line": 1, "end_line": 10}}}]},
+        {"role": "tool", "actor": "student", "event": "e1", "tool_call_id": "e1", "content": "1: def add(a, b):\n2:     return a - b\n"},
+        {"role": "assistant", "actor": "student", "event": "e2", "edited": ["pkg/calc.py"], "content": None,
+         "tool_calls": [{"id": "e2", "type": "function", "function": {"name": "str_replace", "arguments": {"path": "pkg/calc.py", "old_str": "a - b", "new_str": "a * b"}}}]},
+        {"role": "tool", "actor": "student", "event": "e2", "tool_call_id": "e2", "content": "replaced pkg/calc.py"},
+        {"role": "assistant", "actor": "student", "event": "e3", "content": None,
+         "tool_calls": [{"id": "e3", "type": "function", "function": {"name": "shell", "arguments": {"command": "pytest -q"}}}]},
+        {"role": "tool", "actor": "student", "event": "e3", "tool_call_id": "e3", "content": "1 failed\n(exit status 1)"},
+        {"role": "assistant", "actor": "student", "event": "e4", "edited": ["pkg/calc.py"], "content": None,
+         "tool_calls": [{"id": "e4", "type": "function", "function": {"name": "str_replace", "arguments": {"path": "pkg/calc.py", "old_str": "a * b", "new_str": "a + b"}}}]},
+        {"role": "tool", "actor": "student", "event": "e4", "tool_call_id": "e4", "content": "replaced pkg/calc.py"},
+        {"role": "assistant", "actor": "student", "event": "e5", "content": None,
+         "tool_calls": [{"id": "e5", "type": "function", "function": {"name": "finish", "arguments": {}}}]},
+        {"role": "tool", "actor": "student", "event": "e5", "tool_call_id": "e5", "content": ""},
+    ]
+    record = {
+        "task": "demo__calc-1",
+        "solver": "student",
+        "instruction": "Fix pkg/calc.py add(2, 3) == 5.",
+        "history": history,
+        "lessons": [
+            {"kind": "repair", "events": ["e1", "e4"]},
+            {"kind": "finish", "events": ["e5"]},
+        ],
+        "certificate": {
+            "confirmed": True,
+            "first_pass": 4,
+            "states": [
+                {"index": 1, "reward": 0.0, "passed": []},
+                {"index": 2, "reward": 0.0, "passed": []},
+                {"index": 4, "reward": 1.0, "passed": ["tests/test_calc.py::test_add"]},
+            ],
+        },
+    }
+    rendered = decision_windows.from_transformers(pinned_tokenizer, enable_thinking=False)
+    lines = make_lessons.dense_episode_of(record, rendered, 16384, "collector", "active", max_supervised_tokens=12000)
+    assert len(lines) == 1
+    ep = lines[0]
+    assert ep["episode_mode"] == "dense_episode"
+    # Opening has 2 msgs: view_file=2, failed str_replace=4 (excluded!), diag shell=6, recovery str_replace=8, finish=10.
+    assert ep["supervised_turns"] == [2, 6, 8, 10]
+
+    train_jsonl = tmp_path / "train_dense.jsonl"
+    written = make_lessons.write_training_records(lines, train_jsonl, rendered, cutoff=16384)
+    assert written["records"] == 1 and written["labels"] == ep["labels"]
+    run_dir = tmp_path / "dense_run"
+    qlora_config.training_yaml({
+        "base": f"{PINNED_MODEL}@{PINNED_REVISION}",
+        "dataset_file": str(train_jsonl),
+        "dataset_name": "dense",
+        "output_dir": str(run_dir),
+        "cutoff_len": 16384,
+        "precision": "bf16",
+        "enable_thinking": False,
+        "mask_history": False,
+    }, run_dir)
+    assert encode_native_sft.main(["--yaml", str(run_dir / "train.yaml"), "--overwrite"]) == 0
+    stats = json.loads((run_dir / "tokenized" / "native_encoding_stats.json").read_text(encoding="utf-8"))
+    assert stats["records"] == 1 and stats["total_labels"] == ep["labels"]
+    assert check_records.main(["--yaml", str(run_dir / "train.yaml")]) == 0
+
+    # Sequential two-file constructive edit (a.py reward=0.0, then b.py reward=1.0) must keep both edits supervised.
+    two_file_rec = {
+        "task": "demo__two_files-2",
+        "solver": "student",
+        "instruction": "Fix pkg/a.py and pkg/b.py.",
+        "history": [
+            {"role": "assistant", "actor": "student", "event": "1", "content": None,
+             "tool_calls": [{"id": "1", "type": "function", "function": {"name": "view_file", "arguments": {"path": "pkg/a.py"}}}]},
+            {"role": "tool", "actor": "student", "event": "1", "tool_call_id": "1", "content": "1: X = 1\n"},
+            {"role": "assistant", "actor": "student", "event": "2", "edited": ["pkg/a.py"], "content": None,
+             "tool_calls": [{"id": "2", "type": "function", "function": {"name": "str_replace", "arguments": {"path": "pkg/a.py", "old_str": "1", "new_str": "2"}}}]},
+            {"role": "tool", "actor": "student", "event": "2", "tool_call_id": "2", "content": "replaced pkg/a.py"},
+            {"role": "assistant", "actor": "student", "event": "3", "content": None,
+             "tool_calls": [{"id": "3", "type": "function", "function": {"name": "view_file", "arguments": {"path": "pkg/b.py"}}}]},
+            {"role": "tool", "actor": "student", "event": "3", "tool_call_id": "3", "content": "1: Y = 1\n"},
+            {"role": "assistant", "actor": "student", "event": "4", "edited": ["pkg/b.py"], "content": None,
+             "tool_calls": [{"id": "4", "type": "function", "function": {"name": "str_replace", "arguments": {"path": "pkg/b.py", "old_str": "1", "new_str": "2"}}}]},
+            {"role": "tool", "actor": "student", "event": "4", "tool_call_id": "4", "content": "replaced pkg/b.py"},
+            {"role": "assistant", "actor": "student", "event": "5", "content": None,
+             "tool_calls": [{"id": "5", "type": "function", "function": {"name": "finish", "arguments": {}}}]},
+            {"role": "tool", "actor": "student", "event": "5", "tool_call_id": "5", "content": ""},
+        ],
+        "lessons": [{"kind": "repair", "events": ["1", "2", "3", "4"]}, {"kind": "finish", "events": ["5"]}],
+        "certificate": {
+            "confirmed": True,
+            "first_pass": 4,
+            "states": [{"index": 2, "reward": 0.0, "passed": []}, {"index": 4, "reward": 1.0, "passed": ["tests/test_ab.py"]}],
+        },
+    }
+    two_lines = make_lessons.dense_episode_of(two_file_rec, rendered, 16384, "collector", "active")
+    assert len(two_lines) == 1 and two_lines[0]["supervised_turns"] == [2, 4, 6, 8, 10]
+
+

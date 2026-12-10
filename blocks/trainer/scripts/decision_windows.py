@@ -149,7 +149,7 @@ def edited_by(message: dict) -> list[str]:
         arguments = _parsed_arguments(function)
         if not isinstance(arguments, dict):
             continue
-        if function.get("name") == "write_file" and arguments.get("path"):
+        if function.get("name") in ("write_file", "str_replace") and arguments.get("path"):
             paths.append(str(arguments["path"]))
         if function.get("name") == "shell" and arguments.get("command"):
             command = str(arguments["command"])
@@ -221,7 +221,7 @@ def _first_mismatch(left: list[int], right: list[int]) -> int | None:
 
 
 def build(tokenizer, window: list[dict], tools: list[dict], origin: list[int] | None = None,
-          mask_history: bool = True) -> dict:
+          mask_history: bool = True, supervised_turns: set[int] | None = None) -> dict:
     """Token ids, labels and the message-to-token spans of one window, rendered on its own.
 
     Uses `add_generation_prompt=True` before each assistant turn so prompt-supplied generation headers
@@ -258,7 +258,7 @@ def build(tokenizer, window: list[dict], tools: list[dict], origin: list[int] | 
                     if input_ids[pos] == eos_id:
                         label_end = pos + 1
                         break
-            supervised = (index == len(window) - 1) if mask_history else True
+            supervised = (index in supervised_turns) if supervised_turns is not None else ((index == len(window) - 1) if mask_history else True)
             if supervised:
                 labels[start:label_end] = input_ids[start:label_end]
             spans.append({"index": origin[index], "in_window": index, "role": role, "start": start, "end": end,
@@ -273,9 +273,10 @@ def build(tokenizer, window: list[dict], tools: list[dict], origin: list[int] | 
 
 
 def encode_record(tokenizer, messages: list[dict], tools: list[dict] | None, cutoff_len: int,
-                  mask_history: bool = True) -> dict:
+                  mask_history: bool = True, *, supervised_turns: list[int] | set[int] | None = None) -> dict:
     """Encode a full SFT record with native template parity and left-to-right truncation up to `cutoff_len`."""
-    built = build(tokenizer, messages, tools or [], mask_history=mask_history)
+    sup_set = {int(i) for i in supervised_turns} if supervised_turns is not None else None
+    built = build(tokenizer, messages, tools or [], mask_history=mask_history, supervised_turns=sup_set)
     if len(built["input_ids"]) <= cutoff_len:
         return built
     if mask_history:
@@ -287,6 +288,60 @@ def encode_record(tokenizer, messages: list[dict], tools: list[dict] | None, cut
         "spans": [span for span in built["spans"] if span["start"] < cutoff_len],
         "truncated": True,
     }
+
+
+def encode_dense_episode(tokenizer, messages: list[dict], tools: list[dict] | None, cutoff_len: int,
+                         supervised_turns: set[int], max_supervised_tokens: int = 12000) -> dict:
+    """Encode a full certified multi-turn episode up to `cutoff_len` without splitting XML tags and cap labels."""
+    tools_list = tools or []
+    messages = mapping_arguments(messages)
+    head = len(opening(messages))
+    # Binary-search longest prefix ending at a complete turn boundary that fits within cutoff_len.
+    kept_len = len(messages)
+    truncated = False
+    if len(tokenizer.encode(tokenizer.render(messages, tools_list, add_generation_prompt=False))) > cutoff_len:
+        valid_ends = [i + 1 for i in range(head, len(messages))
+                      if messages[i].get("role") in ("tool", "assistant")
+                      and not (i + 1 < len(messages) and messages[i].get("role") == "assistant" and messages[i + 1].get("role") == "tool")]
+        lo, hi = 0, len(valid_ends) - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            end_i = valid_ends[mid]
+            if len(tokenizer.encode(tokenizer.render(messages[:end_i], tools_list, add_generation_prompt=False))) <= cutoff_len:
+                best = end_i
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best <= head:
+            raise ValueError(f"dense episode exceeds cutoff_len={cutoff_len} before first supervised turn")
+        kept_len = best
+        truncated = True
+    kept_messages = messages[:kept_len]
+    kept_sup = {int(i) for i in supervised_turns if int(i) < kept_len}
+    built = build(tokenizer, kept_messages, tools_list, mask_history=False, supervised_turns=kept_sup)
+    # Enforce per-episode supervised token cap by unmasking earliest non-edit/non-finish turns first.
+    labels = list(built["labels"])
+    spans = [dict(s) for s in built["spans"]]
+    total_sup = sum(1 for v in labels if v != IGNORE)
+    if total_sup > max_supervised_tokens:
+        # Priority for trimming: earliest non-edited reads before edits, always preserving final supervised turn.
+        sup_spans = [s for s in spans if s.get("supervised")]
+        if sup_spans:
+            last_idx = sup_spans[-1]["index"]
+            trimmable = sorted(
+                (s for s in sup_spans if s["index"] != last_idx),
+                key=lambda s: (bool(kept_messages[s["index"]].get("edited")), int(s["index"])),
+            )
+            for s in trimmable:
+                if total_sup <= max_supervised_tokens:
+                    break
+                start, end = int(s["start"]), int(s.get("label_end", s["end"]))
+                removed = sum(1 for v in labels[start:end] if v != IGNORE)
+                labels[start:end] = [IGNORE] * (end - start)
+                s["supervised"] = False
+                total_sup -= removed
+    return {**built, "labels": labels, "spans": spans, "truncated": truncated}
 
 
 def target_of(window: dict) -> int | None:

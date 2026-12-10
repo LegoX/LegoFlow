@@ -58,10 +58,16 @@ def normalize_args(arguments: object) -> dict:
     return {}
 
 
-def expected_calls_of(record: dict, last_only: bool = True) -> list[tuple[str, dict]]:
+def expected_calls_of(record: dict, last_only: bool = True, indices: list[int] | set[int] | None = None) -> list[tuple[str, dict]]:
     """The expected `(function_name, normalized_args)` tuples for a record's supervised assistant turn(s)."""
     messages = record.get("messages") or []
-    turns = [messages[-1]] if last_only and messages else [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
+    if indices is not None:
+        wanted = {int(i) for i in indices}
+        turns = [messages[i] for i in sorted(wanted) if 0 <= i < len(messages) and isinstance(messages[i], dict)]
+    elif last_only and messages:
+        turns = [messages[-1]]
+    else:
+        turns = [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
     found: list[tuple[str, dict]] = []
     for msg in turns:
         for call in (msg.get("tool_calls") if isinstance(msg, dict) else None) or []:
@@ -107,17 +113,22 @@ def check_row(index: int, row: dict, record: dict, tokenizer, cutoff_len: int, m
     text = tokenizer.decode(taught, skip_special_tokens=False)
     if not taught:
         return False, 0, text
-    expected = expected_calls_of(record, last_only=mask_history)
+    sup_indices = record.get("supervised_turns")
+    expected = expected_calls_of(record, last_only=mask_history, indices=sup_indices)
 
-    if mask_history:
+    if mask_history or sup_indices is not None:
         if taught[-1] != tokenizer.eos_token_id or not expected:
             return False, len(taught), text
         parsed = parse_qwen3_coder_calls(text)
-        if parsed != expected:
+        if mask_history and parsed != expected:
+            return False, len(taught), text
+        if not mask_history and not all(call in expected for call in parsed):
+            return False, len(taught), text
+        if sup_indices is not None and not parsed:
             return False, len(taught), text
         messages = record.get("messages") or []
         tools = record.get("tools") or []
-        if messages and not record.get("input_ids"):
+        if mask_history and messages and not record.get("input_ids"):
             prepared = windows.mapping_arguments(messages[:-1])
             try:
                 prompt_text = tokenizer.apply_chat_template(

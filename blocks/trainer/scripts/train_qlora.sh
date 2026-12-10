@@ -64,6 +64,11 @@ import json, sys
 print(int(json.load(open(sys.argv[1])).get("gpu", 0)))
 PY
 )"
+PRECISION="$(python3 - "$REQUEST" <<'PY'
+import json, sys
+print(str(json.load(open(sys.argv[1])).get("precision", "nf4")).strip().lower())
+PY
+)"
 
 # ------------------------------------------------------------------------------
 # 2. The card: refuse one that is in use. The training needs the card alone.
@@ -94,7 +99,11 @@ build_environment() {
   "${pip[@]}" "torch==$TORCH_VERSION" "torchvision==$TORCHVISION_VERSION" "torchaudio==$TORCHAUDIO_VERSION" --index-url "$TORCH_INDEX"
   mkdir -p "$SOURCE"
   rsync -a --delete --exclude .git "$FACTORY/" "$SOURCE/"
-  "${pip[@]}" "$SOURCE" bitsandbytes
+  if [[ "$PRECISION" == "nf4" ]]; then
+    "${pip[@]}" "$SOURCE" bitsandbytes
+  else
+    "${pip[@]}" "$SOURCE"
+  fi
   "${pip[@]}" --no-deps --upgrade "flash-linear-attention==$FLA_VERSION" "fla-core==$FLA_VERSION" \
       "transformers==$TRANSFORMERS_VERSION" "fsspec==$FSSPEC_VERSION"
   "${pip[@]}" "tilelang==$TILELANG_VERSION"
@@ -102,7 +111,13 @@ build_environment() {
 
 echo "plan for $REQUEST:"
 echo "  card:        $GPU ($USED of $TOTAL MiB taken)"
-[[ -x "$ENV_DIR/bin/llamafactory-cli" ]] || echo "  environment: build $ENV_DIR from $FACTORY with bitsandbytes (one card, 4-bit)"
+if [[ ! -x "$ENV_DIR/bin/llamafactory-cli" ]]; then
+  if [[ "$PRECISION" == "nf4" ]]; then
+    echo "  environment: build $ENV_DIR from $FACTORY with bitsandbytes (one card, 4-bit)"
+  else
+    echo "  environment: build $ENV_DIR from $FACTORY (one card, $PRECISION)"
+  fi
+fi
 echo "  encode:      $ENV_DIR/bin/python $BLOCK_DIR/scripts/encode_native_sft.py --yaml $RUN_DIR/train.yaml --overwrite"
 echo "  check:       $ENV_DIR/bin/python $BLOCK_DIR/scripts/check_records.py --yaml $RUN_DIR/train.yaml"
 echo "  training:    $ENV_DIR/bin/llamafactory-cli train $RUN_DIR/train.yaml"

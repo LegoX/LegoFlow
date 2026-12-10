@@ -283,3 +283,45 @@ def test_pin_and_fit_recovers_earlier_evidence_and_still_rejects_oversized_or_un
     oversized[3] = tool("s1", "def add(a, b):\n" + "long " * 700)
     bad2 = windows.decide(tokenizer, oversized, TOOLS, cutoff_len=2400, boundary=8)
     assert bad2["rejected"] and bad2["rejected"][0]["reason"] == windows.NO_EVIDENCE
+
+
+def test_encode_dense_episode_preserves_turns_bounds_labels_and_rejects_oversized_prefix() -> None:
+    tok = Chars()
+    messages = [
+        {"role": "system", "content": "Fix."},
+        {"role": "user", "content": "Fix pkg/calc.py."},
+        call("view_file", {"path": "pkg/calc.py"}, "c1"),
+        tool("c1", "def add(a, b): return a - b"),
+        {**call("str_replace", {"path": "pkg/calc.py", "old_str": "a - b", "new_str": "a * b"}, "c2"), "edited": ["pkg/calc.py"]},
+        tool("c2", "updated"),
+        call("shell", {"command": "pytest -q"}, "c3"),
+        tool("c3", "FAILED"),
+        {**call("str_replace", {"path": "pkg/calc.py", "old_str": "a * b", "new_str": "a + b"}, "c4"), "edited": ["pkg/calc.py"]},
+        tool("c4", "updated"),
+        call("finish", {}, "c5"),
+        tool("c5", ""),
+    ]
+    # Dead-end failed edit at index 4 stays in context masked; clean read (2), diag shell (6), recovery edit (8), finish (10) supervised.
+    full = windows.encode_dense_episode(tok, messages, TOOLS, cutoff_len=4096, supervised_turns={2, 6, 8, 10})
+    sup_indices = [s["index"] for s in full["spans"] if s.get("supervised")]
+    assert sup_indices == [2, 6, 8, 10] and full["truncated"] is False
+    c2_span = next(s for s in full["spans"] if s["index"] == 4)
+    assert all(v == -100 for v in full["labels"][c2_span["start"]:c2_span["end"]])
+
+    # Cutting between c3 and c4 drops tail cleanly at a complete turn boundary (after tool c3 at index 7).
+    upto_c3_len = len(tok.encode(tok.render(windows.mapping_arguments(messages[:8]), TOOLS, add_generation_prompt=False)))
+    trunc = windows.encode_dense_episode(tok, messages, TOOLS, cutoff_len=upto_c3_len + 10, supervised_turns={2, 6, 8, 10})
+    assert trunc["truncated"] is True and len(trunc["input_ids"]) <= upto_c3_len + 10
+    assert [s["index"] for s in trunc["spans"] if s.get("supervised")] == [2, 6]
+
+    # Tight max_supervised_tokens trims non-edit turns (c1=2, c3=6) first while preserving edits & final supervised turn.
+    capped = windows.encode_dense_episode(tok, messages, TOOLS, cutoff_len=4096, supervised_turns={2, 6, 8, 10}, max_supervised_tokens=160)
+    capped_sup = [s["index"] for s in capped["spans"] if s.get("supervised")]
+    assert sum(1 for v in capped["labels"] if v != -100) <= 160
+    assert 8 in capped_sup or 10 in capped_sup
+    assert 2 not in capped_sup
+
+    # Prefix exceeding cutoff_len before the first supervised turn rejects loudly.
+    with pytest.raises(ValueError, match="exceeds cutoff_len"):
+        windows.encode_dense_episode(tok, messages, TOOLS, cutoff_len=120, supervised_turns={2, 6, 8, 10})
+

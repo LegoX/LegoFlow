@@ -138,3 +138,65 @@ def test_warmup_maps_legacy_ratio_or_steps_to_transformers_v5_warmup_steps(tmp_p
         assert "warmup_ratio" not in cfg
         assert qlora.known_to_trainer("warmup_steps")
         assert all(qlora.known_to_trainer(key) for key in cfg)
+
+
+def test_bf16_precision_omits_nf4_fields_and_train_qlora_dry_run_skips_bitsandbytes(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    ds = tmp_path / "train.jsonl"
+    ds.write_text('{"messages": [{"role": "user", "content": "hi"}], "tools": []}\n', encoding="utf-8")
+    parent_dir = tmp_path / "parent"
+    parent_dir.mkdir()
+    (parent_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    out = tmp_path / "bf16_run"
+    req = {
+        "base": "Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        "dataset_file": str(ds),
+        "dataset_name": "r5",
+        "output_dir": str(out),
+        "cutoff_len": 16384,
+        "precision": "bf16",
+        "mask_history": False,
+        "parent_adapter": str(parent_dir),
+    }
+    res = qlora.training_yaml(req, out)
+    cfg = yaml.safe_load(res["yaml"])
+    assert "quantization_bit" not in cfg
+    assert "quantization_method" not in cfg
+    assert "upcast_layernorm" not in cfg
+    assert cfg["bf16"] is True and cfg["adapter_name_or_path"] == str(tmp_path / "parent")
+    assert res["effective"]["quantization"] == "bf16-lora"
+
+    bad = qlora.problems({**req, "precision": "fp8"})
+    assert any("precision" in item for item in bad)
+
+    # Verify train_qlora.sh --dry-run skips bitsandbytes under bf16 and requests it under nf4.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_nvsmi = fake_bin / "nvidia-smi"
+    fake_nvsmi.write_text("#!/bin/sh\necho '0, 81920'\n", encoding="utf-8")
+    fake_nvsmi.chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake_bin}:{Path(sys.executable).parent}:{os.environ.get('PATH', '')}"}
+
+    req_bf16 = tmp_path / "req_bf16.json"
+    req_bf16.write_text(json.dumps(req), encoding="utf-8")
+    p_bf16 = subprocess.run(
+        ["bash", str(root / "blocks/trainer/scripts/train_qlora.sh"), "--request", str(req_bf16), "--dry-run"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert p_bf16.returncode == 0, p_bf16.stderr
+    assert "one card, bf16" in p_bf16.stdout and "bitsandbytes" not in p_bf16.stdout
+
+    req_nf4 = tmp_path / "req_nf4.json"
+    out_nf4 = tmp_path / "nf4_run"
+    req_nf4.write_text(json.dumps({**req, "precision": "nf4", "output_dir": str(out_nf4)}), encoding="utf-8")
+    p_nf4 = subprocess.run(
+        ["bash", str(root / "blocks/trainer/scripts/train_qlora.sh"), "--request", str(req_nf4), "--dry-run"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert p_nf4.returncode == 0, p_nf4.stderr
+    assert "bitsandbytes" in p_nf4.stdout
+

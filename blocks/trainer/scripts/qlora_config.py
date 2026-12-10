@@ -41,6 +41,7 @@ SCHEMA = "legoflow.qlora_config.v1"
 SUMMARY = "The one-card training profile: a request into LLaMA-Factory's YAML, and what is wrong with a request."
 LORA = {"rank": 16, "alpha": 32, "target": "all", "dropout": 0.0}
 BATCH = {"per_device": 1, "accumulation": 16}
+PRECISIONS = ("nf4", "bf16")
 REPO = Path(__file__).resolve().parents[1] / "repos" / "LLaMA-Factory"     # the pinned trainer, read for the settings it names
 HUB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 REVISION_RE = re.compile(r"[A-Za-z0-9._-]+")
@@ -101,6 +102,9 @@ def problems(request: dict) -> list[str]:
         found.append(f"gpu: the card's index, not {request.get('gpu')!r}")
     if not isinstance(request.get("learning_rate", 2e-5), (int, float)) or request.get("learning_rate", 2e-5) <= 0:
         found.append("learning_rate: a number above 0")
+    precision = str(request.get("precision", "nf4")).strip().lower()
+    if precision not in PRECISIONS:
+        found.append(f"precision: one of {PRECISIONS}, not {precision!r}")
     return found
 
 
@@ -130,12 +134,17 @@ def training_yaml(request: dict, out: Path) -> dict:
     if request.get("revision") is not None and not revision:
         revision = str(request["revision"])
     mask_history = bool(request.get("mask_history", True))
+    precision = str(request.get("precision", "nf4")).strip().lower()
     warmup = request["warmup_steps"] if request.get("warmup_steps") is not None else request.get("warmup_ratio", 0.1)
+    quant_fields = (
+        {"quantization_bit": 4, "quantization_method": "bnb", "double_quantization": bool(request.get("double_quantization", True))}
+        if precision == "nf4" else {}
+    )
     config = {
         "model_name_or_path": model_id,
         **({"model_revision": revision} if revision else {}),
         "trust_remote_code": True,
-        "quantization_bit": 4, "quantization_method": "bnb", "double_quantization": bool(request.get("double_quantization", True)),
+        **quant_fields,
         "stage": "sft", "do_train": True, "finetuning_type": "lora",
         "lora_rank": lora["rank"], "lora_alpha": lora["alpha"], "lora_target": lora["target"], "lora_dropout": lora["dropout"],
         "dataset_dir": str(out), "dataset": dataset, "template": request.get("template", "qwen3_5"),
@@ -162,7 +171,8 @@ def training_yaml(request: dict, out: Path) -> dict:
         config["num_train_epochs"] = float(request.get("epochs", 1.0))
     if request.get("parent_adapter"):
         config["adapter_name_or_path"] = str(request["parent_adapter"])
-        config["upcast_layernorm"] = True             # the trainer asks for it with bf16 on a quantized base
+        if precision == "nf4":
+            config["upcast_layernorm"] = True         # the trainer asks for it with bf16 on a quantized base
     (out / "train.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     # The trainer's OpenAI reader: a record is {"messages": [{role, content, tool_calls}], "tools": [...]}.
     info = {dataset: {"file_name": str(Path(str(request["dataset_file"])).resolve()), "formatting": "openai",
@@ -173,7 +183,7 @@ def training_yaml(request: dict, out: Path) -> dict:
     (out / "dataset_info.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
     effective = {key: config[key] for key in ("model_name_or_path", "lora_rank", "cutoff_len")} | {
         "max_steps": config.get("max_steps"), "parent_adapter": config.get("adapter_name_or_path"),
-        "quantization": "bnb-4bit-nf4"}
+        "quantization": "bnb-4bit-nf4" if precision == "nf4" else "bf16-lora"}
     (out / "effective.json").write_text(json.dumps({"schema": SCHEMA, **effective}, indent=1) + "\n", encoding="utf-8")
     return {"schema": SCHEMA, "yaml": (out / "train.yaml").read_text(encoding="utf-8"), "dataset_info": info, "effective": effective}
 

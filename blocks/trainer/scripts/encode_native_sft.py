@@ -97,6 +97,17 @@ def encode_dataset(yaml_path: Path, overwrite: bool = False) -> dict:
             if len(ids) != len(labs) or len(ids) > cutoff_len:
                 raise ValueError(f"pre-tokenized record {idx} invalid length {len(ids)}/{len(labs)} vs cutoff {cutoff_len}")
             enc = {"input_ids": ids, "labels": labs}
+        elif "supervised_turns" in record:
+            enc = windows.encode_dense_episode(
+                rendered,
+                record.get("messages") or [],
+                record.get("tools") or [],
+                cutoff_len=cutoff_len,
+                supervised_turns={int(i) for i in record["supervised_turns"]},
+                max_supervised_tokens=int(record.get("max_supervised_tokens") or 12000),
+            )
+            if enc.get("truncated"):
+                truncated += 1
         else:
             enc = windows.encode_record(
                 rendered,

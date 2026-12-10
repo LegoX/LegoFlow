@@ -55,7 +55,9 @@ probe = _load("probe_agent", ROOT)
 certify = _load("certify_agent", ROOT)
 lesson_cut = _load("compact_lesson", ROOT)
 SYSTEM = probe.SYSTEM
+SYSTEM_FOUR_TOOL = probe.SYSTEM_FOUR_TOOL
 TOOL_SCHEMA = probe.TOOLS
+FOUR_TOOLS = probe.FOUR_TOOLS
 SHELL, FINISH = TOOL_SCHEMA
 windows = _load("decision_windows", ROOT.parent / "blocks" / "trainer" / "scripts")
 qlora = _load("qlora_config", ROOT.parent / "blocks" / "trainer" / "scripts")
@@ -103,12 +105,31 @@ def messages_of(span: dict, messages: list[dict]) -> list[dict]:
 
 def write_training_records(selected: list[dict], out_path: Path, tokenizer, cutoff: int = 4096, *,
                            default_tools: list[dict] | None = None, overwrite: bool = True) -> dict:
-    """Cut each selected lesson line to a single-target training record and write JSONL (`lf.json`)."""
+    """Cut each selected lesson line to a training record (window or dense episode) and write JSONL (`lf.json`)."""
     records, rejected, labels = [], [], 0
     schema = default_tools if default_tools is not None else TOOL_SCHEMA
     for lesson in selected:
-        target = int(lesson["target"])
         tools_list = lesson.get("tools") or schema
+        if "supervised_turns" in lesson:
+            sup_set = {int(i) for i in lesson["supervised_turns"]}
+            try:
+                enc = windows.encode_dense_episode(
+                    tokenizer, lesson["messages"], tools_list, cutoff_len=cutoff,
+                    supervised_turns=sup_set, max_supervised_tokens=int(lesson.get("max_supervised_tokens") or 12000),
+                )
+            except ValueError as failure:
+                rejected.append({"lesson": lesson["id"], "event": lesson.get("target_event"), "reason": str(failure)})
+                continue
+            labels += sum(1 for lab in enc["labels"] if lab != windows.IGNORE)
+            kept_sup = [int(s["index"]) for s in enc["spans"] if s.get("supervised")]
+            records.append({
+                "messages": shown(windows.mapping_arguments(lesson["messages"])),
+                "tools": tools_list,
+                "supervised_turns": kept_sup,
+                "max_supervised_tokens": int(lesson.get("max_supervised_tokens") or 12000),
+            })
+            continue
+        target = int(lesson["target"])
         decision = windows.decide(tokenizer, lesson["messages"], tools_list, cutoff_len=cutoff, boundary=target)
         rejected += [{"lesson": lesson["id"], **item} for item in decision["rejected"]]
         if decision["rejected"] or len(decision["windows"]) != 1:
@@ -144,6 +165,8 @@ def _event_num(event_id: object) -> int | None:
     text = str(event_id or "")
     if text.startswith("call-") and text[5:].isdigit():
         return int(text[5:])
+    if text.startswith("e") and text[1:].isdigit():
+        return int(text[1:])
     return int(text) if text.isdigit() else None
 
 
@@ -171,13 +194,23 @@ def _command_of_msg(message: dict) -> str:
     return ""
 
 
+def _tool_name_of_msg(message: dict) -> str:
+    calls = message.get("tool_calls") or []
+    if not calls or not isinstance(calls[0], dict):
+        return ""
+    return str((calls[0].get("function") or {}).get("name") or "")
+
+
 def _is_clean_read(message: dict, certificate: dict) -> bool:
     if message.get("edited"):
         return False
+    name = _tool_name_of_msg(message)
+    code = _exit_code_of(certificate, _event_num(message.get("event")))
+    if name == "view_file":
+        return code is None or code == 0
     cmd = _command_of_msg(message)
     if not cmd or BLIND_DIR_RE.search(cmd) or TMP_WRITE_RE.search(cmd):
         return False
-    code = _exit_code_of(certificate, _event_num(message.get("event")))
     return code is None or code == 0
 
 
@@ -281,6 +314,144 @@ def lines_of(record: dict, tokenizer, cutoff: int, source: str, sibling: str) ->
     return lines
 
 
+def _uses_four_tools(history: list[dict], record: dict) -> bool:
+    if record.get("tool_set") == "four_tool":
+        return True
+    return any(_tool_name_of_msg(msg) in ("view_file", "str_replace") for msg in history if msg.get("role") == "assistant")
+
+
+_FAIL_EXIT_RE = re.compile(r"\(exit status (?!0\))[1-9]\d*\)")
+_FAIL_TEXT_RE = re.compile(r"\b(?:FAILED|AssertionError|Traceback)\b|\bERROR\b")
+_GIT_REVERT_RE = re.compile(r"\bgit\s+(?:checkout|restore)\b")
+
+
+def _is_dead_end_failed_edit(
+    messages: list[dict], pos: int, edited_files: set[str],
+    by_index: dict[int, dict], first_pass: object | None, ev_num: int | None,
+) -> bool:
+    """Return True iff every file in `edited_files` is later re-edited and a failure or rollback signal occurred."""
+    if not edited_files:
+        return False
+    state = by_index.get(ev_num) if ev_num is not None else None
+    has_failure = bool(
+        state is not None and state.get("reward") == 0.0 and (first_pass is None or ev_num < int(first_pass))
+    )
+    uncovered = set(edited_files)
+    for k in range(pos + 1, len(messages)):
+        later = messages[k]
+        if later.get("role") != "assistant":
+            continue
+        if later.get("edited"):
+            uncovered -= set(later.get("edited") or [])
+            if not uncovered:
+                break
+        elif _tool_name_of_msg(later) == "shell":
+            cmd = _command_of_msg(later)
+            if cmd and _GIT_REVERT_RE.search(cmd) and any(p in cmd or Path(p).name in cmd for p in edited_files):
+                has_failure = True
+            if cmd and certify.VERIFICATION_RE.search(cmd) and k + 1 < len(messages) and messages[k + 1].get("role") == "tool":
+                obs = str(messages[k + 1].get("content") or "")
+                if _FAIL_EXIT_RE.search(obs) or _FAIL_TEXT_RE.search(obs):
+                    has_failure = True
+    return not uncovered and has_failure
+
+
+def _supervised_episode_turns(messages: list[dict], certificate: dict, actor: str, finish_event_id: object | None) -> list[int]:
+    """Choose constructive assistant turn indices inside `messages` for `dense_episode` training:
+    clean localization/reads, edits + recovery edits (plus immediately-preceding failed test diagnostic before recovery),
+    and verified `finish`, while masking failed dead-end edits and error turns."""
+    states = certificate.get("states") or []
+    first_pass = certificate.get("first_pass")
+    by_index = {int(s["index"]): s for s in states if isinstance(s, dict) and s.get("index") is not None}
+    assistant_positions = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    selected: set[int] = set()
+    seen_failed_edit = False
+    for pos in assistant_positions:
+        msg = messages[pos]
+        if msg.get("actor") != actor:
+            continue
+        ev_id = msg.get("event")
+        if finish_event_id is not None and ev_id == finish_event_id:
+            selected.add(pos)
+            continue
+        ev_num = _event_num(ev_id)
+        if msg.get("edited"):
+            edited_files = {str(p) for p in (msg.get("edited") or []) if p}
+            is_failing_edit = _is_dead_end_failed_edit(messages, pos, edited_files, by_index, first_pass, ev_num)
+            if is_failing_edit:
+                seen_failed_edit = True
+                continue          # dead-end failed edit stays in context, masked to -100
+            selected.add(pos)
+            seen_failed_edit = False
+            continue
+        name = _tool_name_of_msg(msg)
+        if name == "view_file" and _is_clean_read(msg, certificate):
+            selected.add(pos)
+            continue
+        if _is_clean_read(msg, certificate):
+            selected.add(pos)
+            continue
+        # If a failed edit left the agent debugging via a failing test right before recovery, supervise the diagnostic test
+        if seen_failed_edit and name == "shell":
+            cmd = _command_of_msg(msg)
+            if cmd and certify.VERIFICATION_RE.search(cmd) and not BLIND_DIR_RE.search(cmd):
+                selected.add(pos)
+    return sorted(selected)
+
+
+def dense_episode_of(record: dict, tokenizer, cutoff: int, source: str, sibling: str, *,
+                     max_supervised_tokens: int = 12000) -> list[dict]:
+    """Encode a confirmed trajectory as one dense multi-turn episode lesson line (16K/24K mode)."""
+    certificate = record.get("certificate") or {}
+    if record.get("error") or not record.get("lessons") or certificate.get("confirmed") is not True:
+        return []
+    history = record.get("history") or []
+    actor = taught_actor(record)
+    use_four = _uses_four_tools(history, record)
+    tools_list = FOUR_TOOLS if use_four else TOOL_SCHEMA
+    sys_prompt = SYSTEM_FOUR_TOOL if use_four else SYSTEM
+    opening = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": str(record.get("instruction") or "")}]
+    messages = shown(windows.mapping_arguments(opening + history))
+    finish_lesson = next((taught for taught in record["lessons"] if taught.get("kind") == "finish" and taught.get("events")), None)
+    finish_ev = finish_lesson["events"][-1] if finish_lesson else None
+    sup_turns = _supervised_episode_turns(opening + history, certificate, actor, finish_ev)
+    if not sup_turns:
+        return []
+    try:
+        enc = windows.encode_dense_episode(
+            tokenizer, messages, tools_list, cutoff_len=cutoff,
+            supervised_turns=set(sup_turns), max_supervised_tokens=max_supervised_tokens,
+        )
+    except ValueError:
+        return []
+    kept_sup = [int(s["index"]) for s in enc["spans"] if s.get("supervised")]
+    labels = sum(1 for v in enc["labels"] if v != windows.IGNORE)
+    if not labels or not kept_sup:
+        return []
+    kind = source_of(record, source)
+    return [{
+        "schema": SCHEMA,
+        "episode_mode": "dense_episode",
+        "id": f"{record['task']}:{kind}:episode",
+        "task": record["task"],
+        "source": kind,
+        "sibling": sibling,
+        "solver": record.get("solver"),
+        "labels": labels,
+        "target": kept_sup[-1],
+        "target_event": "episode",
+        "target_actor": actor,
+        "lesson": "repair",
+        "final": True,
+        "content_sha256": digest(messages),
+        "certified": True,
+        "supervised_turns": kept_sup,
+        "max_supervised_tokens": max_supervised_tokens,
+        "messages": messages,
+        "tools": tools_list,
+    }]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=SUMMARY)
     parser.add_argument("--job", type=Path, required=True, help="the certification job's directory")
@@ -290,13 +461,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tokenizer", required=True, help="the student's tokenizer, by name or path")
     parser.add_argument("--template", type=Path, help="the chat template the student is trained and served with, when it is not the tokenizer's own")
     parser.add_argument("--cutoff", type=int, default=4096)
+    parser.add_argument("--episode-mode", choices=("window", "dense_episode"), default="window")
+    parser.add_argument("--max-episode-labels", type=int, default=12000)
     parser.add_argument("--out", type=Path, help="where the lines are written (the default prints them)")
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
     try:
         tokenizer = load_hf_tokenizer(args.tokenizer, args.template)
         rendering = windows.from_transformers(tokenizer)
         records = [refresh_record(json.loads(path.read_text(encoding="utf-8"))) for path in sorted(args.job.glob("*/agent/lesson.json"))]
-        made = [(record, lines_of(record, rendering, args.cutoff, args.source, args.sibling)) for record in records]
+        if args.episode_mode == "dense_episode":
+            made = [(record, dense_episode_of(record, rendering, args.cutoff, args.source, args.sibling,
+                                               max_supervised_tokens=args.max_episode_labels))
+                    for record in records]
+        else:
+            made = [(record, lines_of(record, rendering, args.cutoff, args.source, args.sibling)) for record in records]
     except ImportError as failure:
         print(f"ERROR: no tokenizer here ({failure}); run where transformers is installed", file=sys.stderr)
         return 2
