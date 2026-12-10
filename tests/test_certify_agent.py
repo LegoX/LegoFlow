@@ -380,3 +380,56 @@ def test_messages_of_noncontiguous_spans_read_balancing_and_post_pass_finish(tmp
     target_events = [line["target_event"] for line in lines]
     assert "call-1" not in target_events and "call-2" not in target_events and "call-5" not in target_events
     assert "call-6" in target_events and "call-7" in target_events and "call-finish" in target_events
+
+
+def test_terminal_patch_and_sequence_check_certify_modes(tmp_path: Path) -> None:
+    """`terminal_patch` runs tests only on base and terminal patch while resolving `first_pass` via backward
+    matching, and `sequence_check` replays the action prefix end-to-end and confirms reward == 1.0."""
+    trial = tmp_path / "jobs" / "a-task__4T"
+    (trial / "agent" / "snapshot").mkdir(parents=True)
+    (trial / "artifacts").mkdir()
+    patch_text = "diff --git a/a.py b/a.py\nindex 9015a7a..b5c8d2f 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 3\n"
+    (trial / "agent" / "snapshot" / "terminal.patch").write_text(patch_text)
+    (trial / "artifacts" / "predict_patch.diff").write_text(patch_text)
+    events = [
+        {"call": 1, "actor": "student", "attempted": True, "parsed": True, "executed": True, "legal_edit": False,
+         "tool": "view_file", "command": None, "arguments": {"path": "a.py"}, "files": []},
+        {"call": 2, "actor": "student", "attempted": True, "parsed": True, "executed": True, "legal_edit": True,
+         "tool": "str_replace", "command": None, "arguments": {"path": "a.py", "old_str": "x = 1", "new_str": "x = 3"},
+         "files": ["a.py"]},
+        {"call": 3, "actor": "student", "attempted": True, "parsed": True, "executed": True, "legal_edit": False,
+         "tool": "shell", "command": "cat a.py", "arguments": {"command": "cat a.py"}, "files": []},
+    ]
+    (trial / "agent" / "probe.json").write_text(json.dumps({
+        "task": "a-task", "actor": "student", "tool_set": "four_tool", "clip_mode": "head_tail",
+        "events": events, "snapshot_terminal": {"call": 3, "patch": "terminal.patch"}, "error": None,
+    }))
+    (trial / "result.json").write_text(json.dumps({"task_name": "a-task", "verifier_result": {"rewards": {"reward": 1.0}}}))
+
+    box1 = Box(tmp_path / "box1")
+    runs1 = box1.root / "tmp" / "runs1"
+    task_at(tmp_path, box1, runs1)
+    mapping = tmp_path / "map4t.json"
+    mapping.write_text(json.dumps({"a-task": str(trial)}))
+    agent1 = certify.CertifyAgent(logs_dir=box1.root / "trial" / "agent", certify_map=str(mapping),
+                                  certify_cut=0, certify_mode="terminal_patch")
+    asyncio.run(agent1.run("Fix a.py.", box1, None))
+    rec1 = json.loads((agent1.logs_dir / "lesson.json").read_text())
+    assert rec1["error"] is None and rec1["provenance"]["problems"] == []
+    cert1 = rec1["certificate"]
+    assert cert1["mode"] == "terminal_patch" and cert1["base_reward"] == 0.0 and cert1["terminal_reward"] == 1.0
+    assert cert1["confirmed"] is True and cert1["first_pass"] == 2
+    assert len(runs1.read_text().splitlines()) == 2            # only base check + terminal.patch check
+    assert rec1["history"][0]["tool_calls"][0]["function"]["name"] == "view_file"
+    assert rec1["history"][2]["tool_calls"][0]["function"]["name"] == "str_replace"
+
+    box2 = Box(tmp_path / "box2")
+    runs2 = box2.root / "tmp" / "runs2"
+    task_at(tmp_path / "seq_task", box2, runs2)
+    (trial / "agent" / "lesson.json").write_text(json.dumps(rec1))
+    agent2 = certify.CertifyAgent(logs_dir=box2.root / "trial" / "agent", certify_map=str(mapping),
+                                  certify_cut=0, certify_mode="sequence_check")
+    asyncio.run(agent2.run("Fix a.py.", box2, None))
+    rec2 = json.loads((agent2.logs_dir / "lesson.json").read_text())
+    assert rec2["certificate"]["mode"] == "sequence_check" and rec2["certificate"]["confirmed"] is True
+    assert len(runs2.read_text().splitlines()) == 1

@@ -88,10 +88,14 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
     passing = next((state.get("sha256") for state in certificate.get("states", []) if state.get("index") == first), None)
 
     def touches(event: dict, path: str) -> bool:
-        """Whether an event named an edited path: in what it was told to do, or in what it was shown."""
+        """Whether an event named an edited path: in its structured target path, command, or observation."""
         obs = str(event.get("observation") or "")
-        cmd = str((event.get("replay") or {}).get("command") or "")
-        if path in obs or path in cmd:
+        rep = event.get("replay") or {}
+        cmd = str(rep.get("command") or "")
+        rep_path = str(rep.get("path") or "")
+        if rep_path and (rep_path == path or rep_path.endswith("/" + path) or path.endswith("/" + rep_path)):
+            return True
+        if path in obs or path in cmd or path in rep_path:
             return True
         parts = Path(path).parts
         cds = [match.rstrip("/") for match in CD_RE.findall(cmd)]
@@ -144,9 +148,16 @@ def compact(history: list[dict], certificate: dict, provenance: dict, replayer=N
         # The student's harness has a shell tool and a finish: a write is taught as the command that writes.
         # The arguments are a mapping, which is what a chat template reads and a trainer's reader takes as well.
         call = str(event["id"]) if str(event["id"]).startswith("call-") else f"call-{event['id']}"   # the call's own id
+        rep = event.get("replay") or {}
+        if rep.get("kind") in ("view_file", "str_replace"):
+            fn_name = str(rep["kind"])
+            fn_args = {k: v for k, v in rep.items() if k != "kind" and v is not None}
+        else:
+            fn_name = "shell"
+            fn_args = {"command": command_of(rep)}
         assistant = {"role": "assistant",
                      "tool_calls": [{"id": call, "type": "function",
-                                     "function": {"name": "shell", "arguments": {"command": command_of(event.get("replay") or {})}}}],
+                                     "function": {"name": fn_name, "arguments": fn_args}}],
                      "actor": str(event.get("actor") or "teacher"), "event": event["id"]}
         if isinstance(event.get("thought"), str) and event["thought"].strip():
             assistant["content"] = event["thought"].strip()

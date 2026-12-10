@@ -255,3 +255,31 @@ def test_compact_emits_bounded_thoughts_while_dropping_private_reasoning() -> No
         "All tests pass; finishing.",
     ]
     assert "<think>" not in json.dumps(report["history"])
+
+
+def test_compact_preserves_native_four_tool_calls_and_view_file_visibility() -> None:
+    events = [
+        {"kind": "view_file", "path": "a.py", "start_line": 1, "end_line": 20},
+        {"kind": "str_replace", "path": "a.py", "old_str": "x = 1", "new_str": "x = 3"},
+    ]
+    certificate = {
+        "schema": "legoflow.replay_certificate.v1",
+        "first_pass": 2,
+        "confirmed": True,
+        "events": events,
+        "states": [{"index": 2, "sha256": "e" * 64, "files": ["a.py"], "overwrites": ["a.py"], "reward": 1.0}],
+        "observations": {1: "1: x = 1\n[showing lines 1-1 of 1 in a.py]", 2: "--- a/a.py\n+++ b/a.py\n(exit status 0)"},
+    }
+    history = [
+        {"id": "call-1", "index": 1, "actor": "teacher", "replay": events[0], "observation": certificate["observations"][1],
+         "edited": [], "overwrites": []},
+        {"id": "call-2", "index": 2, "actor": "teacher", "replay": events[1], "observation": certificate["observations"][2],
+         "edited": ["a.py"], "overwrites": ["a.py"]},
+    ]
+    report = compact.compact(history, certificate, {"leaked": False, "noop": False})
+    assert report["required_evidence"]["a.py"] == 1
+    fns = [m["tool_calls"][0]["function"] for m in report["history"] if m["role"] == "assistant"]
+    assert fns == [
+        {"name": "view_file", "arguments": {"path": "a.py", "start_line": 1, "end_line": 20}},
+        {"name": "str_replace", "arguments": {"path": "a.py", "old_str": "x = 1", "new_str": "x = 3"}},
+    ]

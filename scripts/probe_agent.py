@@ -31,6 +31,8 @@ environment variable that holds the key; the key itself is never an argument.
 from __future__ import annotations
 
 import asyncio
+import base64
+import http.client
 import json
 import logging
 import os
@@ -54,13 +56,159 @@ TOOLS = [
     {"type": "function", "function": {"name": "finish", "description": "End the attempt.",
                                        "parameters": {"type": "object", "properties": {}, "required": []}}},
 ]
+FOUR_TOOLS = [
+    {"type": "function", "function": {
+        "name": "view_file",
+        "description": "Read numbered UTF-8 lines from a source file (up to 400 lines / 12,000 chars per call).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path relative to the working directory or inside the repository."},
+                "start_line": {"type": "integer", "description": "1-indexed start line (default 1)."},
+                "end_line": {"type": "integer", "description": "1-indexed inclusive end line (default start_line + 249, max +399)."},
+            },
+            "required": ["path"],
+        },
+    }},
+    {"type": "function", "function": {
+        "name": "str_replace",
+        "description": "Replace one exact unique substring in a UTF-8 file and show a unified diff.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Target source file path."},
+                "old_str": {"type": "string", "description": "Exact unique existing substring to replace."},
+                "new_str": {"type": "string", "description": "Replacement text."},
+            },
+            "required": ["path", "old_str", "new_str"],
+        },
+    }},
+    {"type": "function", "function": {
+        "name": "shell",
+        "description": "Run one shell command in the repository and show its output.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_sec": {"type": "integer", "description": "Optional timeout in seconds (clamped to [5, 300])."},
+            },
+            "required": ["command"],
+        },
+    }},
+    {"type": "function", "function": {"name": "finish", "description": "End the attempt.",
+                                       "parameters": {"type": "object", "properties": {}, "required": []}}},
+]
 SYSTEM = "You are fixing one issue in a repository. Use the shell tool to read files and to edit them. When the work is done, call finish."
-OUTPUT_CAP = 8000                                    # characters kept of one observation
+SYSTEM_FOUR_TOOL = (
+    "You are fixing one issue in a repository. Use view_file to read files, str_replace for targeted edits, "
+    "shell for search and tests, and finish when the work is done."
+)
+OUTPUT_CAP = 8000                                    # characters kept of one observation under `head` mode
+HEAD_TAIL_CAP = 12000                                # characters kept under `head_tail` mode (6000 head + 6000 tail)
+VIEW_MAX_LINES = 400
+VIEW_DEFAULT_LINES = 250
+VIEW_MAX_CHARS = 12000
 DEFAULT_MAX_TOKENS = 4096                            # output budget per reply (fits multi-line edit heredocs)
 NOT_SOURCE = ("/logs/", "/tests/", "/solution/", "/tmp/", ".git/")   # the grader's and the agent's own places
 LEAVINGS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}     # what running code leaves behind
-THINKING = re.compile(r"<think>.*?(</think>|$)", re.S)
-TOOL_MARKUP_RE = re.compile(r"<tool_call>.*|</?function[^>]*>.*|</?parameter[^>]*>.*", re.S)
+THINKING = re.compile(r"<think>.*?(</think>|$)", re.DOTALL)
+TOOL_MARKUP_RE = re.compile(r"<tool_call>.*|</?function[^>]*>.*|</?parameter[^>]*>.*", re.DOTALL)
+TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+
+
+def tools_for(tool_set: str) -> tuple[list[dict], str]:
+    """Return `(tool_schemas, system_prompt)` for `two_tool` or `four_tool`."""
+    if tool_set == "two_tool":
+        return TOOLS, SYSTEM
+    if tool_set == "four_tool":
+        return FOUR_TOOLS, SYSTEM_FOUR_TOOL
+    raise ValueError(f"unsupported probe_tool_set {tool_set!r}; want 'two_tool' or 'four_tool'")
+
+
+def view_file_command(path: str, start_line: int = 1, end_line: int | None = None, root: str = "") -> str:
+    """Build a deterministic self-contained container command executing `view_file`."""
+    payload = base64.b64encode(json.dumps({
+        "path": str(path),
+        "start_line": int(start_line) if start_line is not None else 1,
+        "end_line": int(end_line) if end_line is not None else None,
+        "root": str(root or ""),
+    }).encode("utf-8")).decode("ascii")
+    runner = (
+        "import base64,json,os,sys;"
+        "p=json.loads(base64.b64decode(sys.argv[1]).decode());"
+        "raw=p['path'];root=os.path.realpath(p['root'] or os.getcwd());parent=os.path.realpath(os.path.dirname(root));"
+        "cand=raw if os.path.isabs(raw) else os.path.join(os.getcwd(),raw);"
+        "real=os.path.realpath(cand);"
+        "abs_c=os.path.abspath(cand);"
+        "in_repo=(real==root or real.startswith(root+os.sep));"
+        "rel_parts=(os.path.relpath(real,root).split(os.sep) if in_repo else []);"
+        "sib=[os.path.realpath(os.path.join(parent,d)) for d in ('tests','solution','logs','tmp')];"
+        "blk=('.git' in rel_parts or any(abs_c==('/'+x) or abs_c.startswith('/'+x+'/') for x in ('tests','solution','logs')) "
+        "or (not in_repo and any(real==x or real.startswith(x+os.sep) for x in sib)));"
+        "blk and (print(f'error: path not permitted: {raw}'),sys.exit(2));"
+        "(not os.path.isfile(real)) and (print(f'error: file not found: {raw}'),sys.exit(2));"
+        "data=open(real,'rb').read();"
+        "(b'\\x00' in data[:8192]) and (print(f'error: cannot view binary file: {raw}'),sys.exit(2));"
+        "lines=data.decode('utf-8',errors='replace').splitlines();"
+        "tot=len(lines);"
+        "s=max(1,int(p['start_line'] or 1));"
+        "e=int(p['end_line']) if p['end_line'] is not None else (s+249);"
+        "e=min(tot,max(s,e),s+399);"
+        "out=[];ch=0;shown_e=s-1;"
+        "\nfor i in range(s,e+1):\n"
+        " line=f'{i}: {lines[i-1]}'\n"
+        " if out and ch+len(line)+1>12000: break\n"
+        " if not out and len(line)>12000: line=line[:12000]\n"
+        " out.append(line);ch+=len(line)+1;shown_e=i\n"
+        "if tot==0:\n"
+        " print(f'[empty file: {raw}]')\n"
+        "else:\n"
+        " hdr=f'[showing lines {s}-{shown_e} of {tot} in {raw}]' if s<=tot else f'[start_line {s} beyond EOF ({tot} lines) in {raw}]'\n"
+        " print('\\n'.join(out+[hdr]) if out else hdr)"
+    )
+    return f"command -v python3 >/dev/null 2>&1 && PY=python3 || PY=python; \"$PY\" -c {shlex.quote(runner)} {shlex.quote(payload)}"
+
+
+def str_replace_command(path: str, old_str: str, new_str: str, root: str = "") -> str:
+    """Build a deterministic self-contained container command executing unique `str_replace`."""
+    payload = base64.b64encode(json.dumps({
+        "path": str(path),
+        "old_str": str(old_str),
+        "new_str": str(new_str),
+        "root": str(root or ""),
+    }).encode("utf-8")).decode("ascii")
+    runner = (
+        "import base64,difflib,json,os,sys,tempfile;"
+        "p=json.loads(base64.b64decode(sys.argv[1]).decode());"
+        "raw=p['path'];old=p['old_str'];new=p['new_str'];root=os.path.realpath(p['root'] or os.getcwd());parent=os.path.realpath(os.path.dirname(root));"
+        "cand=raw if os.path.isabs(raw) else os.path.join(os.getcwd(),raw);"
+        "real=os.path.realpath(cand);abs_c=os.path.abspath(cand);"
+        "in_repo=(real==root or real.startswith(root+os.sep));"
+        "rel_parts=(os.path.relpath(real,root).split(os.sep) if in_repo else []);"
+        "sib=[os.path.realpath(os.path.join(parent,d)) for d in ('tests','solution','logs','tmp')];"
+        "blk=('.git' in rel_parts or any(abs_c==('/'+x) or abs_c.startswith('/'+x+'/') for x in ('tests','solution','logs')) "
+        "or (not in_repo and any(real==x or real.startswith(x+os.sep) for x in sib)));"
+        "blk and (print(f'error: path not permitted: {raw}'),sys.exit(2));"
+        "(not old) and (print('error: old_str must be non-empty'),sys.exit(1));"
+        "(not os.path.isfile(real)) and (print(f'error: file not found: {raw}'),sys.exit(2));"
+        "raw_b=open(real,'rb').read();"
+        "(b'\\x00' in raw_b[:8192]) and (print(f'error: cannot edit binary file: {raw}'),sys.exit(2));"
+        "\ntry: text=raw_b.decode('utf-8')\n"
+        "except UnicodeDecodeError: print(f'error: file is not valid UTF-8: {raw}');sys.exit(2)\n"
+        "cnt=text.count(old)\n"
+        "if cnt==0: print(f'error: old_str not found in {raw}');sys.exit(1)\n"
+        "if cnt>1: print(f'error: old_str matched {cnt} times in {raw}; provide more context');sys.exit(1)\n"
+        "upd=text.replace(old,new,1)\n"
+        "st=os.stat(real);fd,tmp=tempfile.mkstemp(dir=os.path.dirname(real),prefix='.legoflow_edit_')\n"
+        "try:\n"
+        " with os.fdopen(fd,'wb') as fh: fh.write(upd.encode('utf-8'))\n"
+        " os.chmod(tmp,st.st_mode);os.replace(tmp,real)\n"
+        "except BaseException:\n"
+        " os.path.exists(tmp) and os.unlink(tmp);raise\n"
+        "diff=''.join(difflib.unified_diff(text.splitlines(True),upd.splitlines(True),fromfile='a/'+raw,tofile='b/'+raw,n=3))\n"
+        "print(diff.rstrip() or f'updated {raw}')"
+    )
+    return f"command -v python3 >/dev/null 2>&1 && PY=python3 || PY=python; \"$PY\" -c {shlex.quote(runner)} {shlex.quote(payload)}"
 
 
 def is_source(name: str) -> bool:
@@ -71,14 +219,23 @@ def is_source(name: str) -> bool:
         and not name.endswith((".pyc", ".pyo"))
 
 
-def bounded(text: str) -> str:
-    """An observation as the model sees it: its start, and a line saying the rest was cut."""
+def bounded(text: str, *, mode: str = "head", cap: int | None = None) -> str:
+    """An observation as the model sees it: head-only (`head`, 8k) or head+tail (`head_tail`, 12k)."""
     text = (text or "").strip()
     if not text:
         return "(no output)"
-    if len(text) <= OUTPUT_CAP:
+    if mode == "head_tail":
+        limit = int(cap or HEAD_TAIL_CAP)
+        if len(text) <= limit:
+            return text
+        half = limit // 2
+        return f"{text[:half]}\n...[truncated {len(text) - (2 * half)} chars]...\n{text[-half:]}"
+    if mode != "head":
+        raise ValueError(f"unsupported probe_clip_mode {mode!r}; want 'head' or 'head_tail'")
+    limit = int(cap or OUTPUT_CAP)
+    if len(text) <= limit:
         return text
-    return text[:OUTPUT_CAP] + "\n... (the rest of the output was cut)"
+    return text[:limit] + "\n... (the rest of the output was cut)"
 
 
 def _post(base_url: str, body: dict, key: str | None, route: str = "") -> dict:
@@ -103,17 +260,42 @@ def trajectory_route(logs_dir: Path) -> str:
 
 
 def http_transport(base_url: str, model: str, key: str | None, thinking: bool, route: str = "",
-                   max_tokens: int = DEFAULT_MAX_TOKENS):
-    """The model behind an OpenAI-compatible endpoint, as the block's proxy serves it."""
+                   max_tokens: int = DEFAULT_MAX_TOKENS, *, temperature: float = 0.0, top_p: float = 1.0,
+                   reasoning_effort: str | None = None, extra_body: dict | None = None,
+                   http_retries: int = 4, retry_backoff_sec: float = 0.5):
+    """The model behind an OpenAI-compatible endpoint, as the block's proxy serves it, with transient HTTP retries."""
     async def transport(messages: list[dict], tools: list[dict]) -> dict:
-        body = {"model": model, "messages": messages, "tools": tools, "temperature": 0.0, "max_tokens": int(max_tokens),
-                **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}})}
-        try:
-            reply = await asyncio.to_thread(_post, base_url, body, key, route)   # never on the loop the other trials run on
-            message = reply["choices"][0]["message"]
-        except (urllib.error.URLError, OSError, TimeoutError, KeyError, IndexError, TypeError, ValueError) as failure:
-            raise ConnectionError(f"the endpoint answered nothing usable: {failure}") from failure
-        return message | {"_usage": reply.get("usage")}
+        body: dict = {
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+            **({} if thinking else {"chat_template_kwargs": {"enable_thinking": False}}),
+        }
+        if float(top_p) != 1.0:
+            body["top_p"] = float(top_p)
+        if reasoning_effort:
+            body["reasoning_effort"] = str(reasoning_effort)
+        if isinstance(extra_body, dict) and extra_body:
+            body.update(extra_body)
+        attempts = max(1, int(http_retries) + 1)
+        last_failure: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                reply = await asyncio.to_thread(_post, base_url, body, key, route)   # never on the loop the other trials run on
+                message = reply["choices"][0]["message"]
+                return message | {"_usage": reply.get("usage")}
+            except urllib.error.HTTPError as failure:
+                if failure.code not in TRANSIENT_HTTP_CODES:
+                    raise ConnectionError(f"the endpoint answered nothing usable: {failure}") from failure
+                last_failure = failure
+            except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError,
+                    KeyError, IndexError, TypeError, ValueError) as failure:
+                last_failure = failure
+            if attempt + 1 < attempts and retry_backoff_sec > 0:
+                await asyncio.sleep(float(retry_backoff_sec) * (2 ** attempt))
+        raise ConnectionError(f"the endpoint answered nothing usable: {last_failure}") from last_failure
 
     return transport
 
@@ -211,6 +393,8 @@ def trajectory_thoughts(trial: Path) -> list[tuple[str, str, str | None]]:
             cmd = str((arguments or {}).get("command") or "").strip()
             if cmd:
                 found.append(("shell", cmd, thought))
+        elif tool in ("view_file", "str_replace"):
+            found.append((tool, json.dumps(arguments or {}, sort_keys=True), thought))
     return found
 
 
@@ -268,6 +452,10 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
 
     _command_timeout = 600                          # seconds one shell command may take
     _stop_at_edit = False                           # whether the attempt stops at the first real edit
+    _tool_set = "two_tool"
+    _tools = TOOLS
+    _system_prompt = SYSTEM
+    _clip_mode = "head"
 
     @staticmethod
     def name() -> str:
@@ -279,16 +467,30 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
     def __init__(self, logs_dir: Path, model_name: str | None = None, probe_base_url: str | None = None,
                  probe_model: str | None = None, probe_api_key_env: str = "LF_LLM_API_KEY", probe_max_calls: int = 6,
                  probe_thinking: bool = False, probe_stop_at_edit: int = 0, probe_actor: str = "student",
-                 probe_max_tokens: int = DEFAULT_MAX_TOKENS, probe_transport=None, **kwargs):
+                 probe_max_tokens: int = DEFAULT_MAX_TOKENS, probe_tool_set: str = "two_tool",
+                 probe_clip_mode: str = "head", probe_temperature: float = 0.0, probe_top_p: float = 1.0,
+                 probe_reasoning_effort: str | None = None, probe_extra_body: dict | str | None = None,
+                 probe_http_retries: int = 4, probe_transport=None, **kwargs):
         if BaseAgent is object:
             self.logs_dir, self.model_name = logs_dir, model_name
         else:
             super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self._max_calls, self._stop_at_edit = int(probe_max_calls), bool(int(probe_stop_at_edit))
         self._actor, self._record_name = str(probe_actor), Path("probe.json")     # who is at work: the student, or a teacher
-        self._transport = probe_transport or http_transport(probe_base_url or "", probe_model or model_name or "",
-                                                            os.environ.get(probe_api_key_env), bool(probe_thinking),
-                                                            trajectory_route(logs_dir), int(probe_max_tokens))
+        self._tool_set = str(probe_tool_set or "two_tool")
+        self._tools, self._system_prompt = tools_for(self._tool_set)
+        if str(probe_clip_mode or "head") not in ("head", "head_tail"):
+            raise ValueError(f"unsupported probe_clip_mode {probe_clip_mode!r}; want 'head' or 'head_tail'")
+        self._clip_mode = str(probe_clip_mode or "head")
+        extra = json.loads(probe_extra_body) if isinstance(probe_extra_body, str) and probe_extra_body.strip() else probe_extra_body
+        self._transport = probe_transport or http_transport(
+            probe_base_url or "", probe_model or model_name or "",
+            os.environ.get(probe_api_key_env), bool(probe_thinking),
+            trajectory_route(logs_dir), int(probe_max_tokens),
+            temperature=float(probe_temperature), top_p=float(probe_top_p),
+            reasoning_effort=probe_reasoning_effort, extra_body=extra if isinstance(extra, dict) else None,
+            http_retries=int(probe_http_retries),
+        )
 
     async def setup(self, environment) -> None:
         return None
@@ -301,9 +503,10 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
         path.write_text(text, encoding="utf-8")
 
     def _record(self) -> dict:
-        return {"task": None, "actor": self._actor, "max_calls": self._max_calls, "calls_left": self._max_calls, "events": [],
-                "first_legal_edit": None, "snapshot": None, "solved": None,
-                "cost": {"prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0}, "error": None}
+        return {"task": None, "actor": self._actor, "tool_set": self._tool_set, "clip_mode": self._clip_mode,
+                "max_calls": self._max_calls, "calls_left": self._max_calls, "events": [],
+                "first_legal_edit": None, "snapshot": None, "snapshot_pre_edit": None, "snapshot_terminal": None,
+                "solved": None, "cost": {"prompt_tokens": 0, "completion_tokens": 0, "seconds": 0.0}, "error": None}
 
     def _name_task(self, record: dict) -> None:
         """The task's full name, as Harbor's configuration gives it: a trial directory's name holds only its first
@@ -322,6 +525,27 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
             raise RuntimeError("the container has no repository to work in")
         return root
 
+    def _prepare_tool(self, tool: str | None, arguments: dict | None, root: str) -> tuple[str | None, int, dict | None, str | None]:
+        """Resolve parsed tool call into `(container_command, timeout_sec, normalized_arguments, error_note)`."""
+        args = arguments or {}
+        if tool == "shell" and str(args.get("command") or "").strip():
+            command = str(args["command"]).strip()
+            raw_timeout = args.get("timeout_sec") if self._tool_set == "four_tool" else None
+            timeout_sec = max(5, min(300, int(raw_timeout))) if raw_timeout is not None else self._command_timeout
+            return command, timeout_sec, {"command": command}, None
+        if self._tool_set == "four_tool" and tool == "view_file" and str(args.get("path") or "").strip():
+            path = str(args["path"]).strip()
+            start = max(1, int(args["start_line"])) if args.get("start_line") is not None else 1
+            end = int(args["end_line"]) if args.get("end_line") is not None else None
+            norm = {"path": path, **({"start_line": start} if args.get("start_line") is not None else {}),
+                    **({"end_line": end} if end is not None else {})}
+            return view_file_command(path, start, end, root=root), 60, norm, None
+        if self._tool_set == "four_tool" and tool == "str_replace" and str(args.get("path") or "").strip() \
+                and "old_str" in args and "new_str" in args:
+            path, old_str, new_str = str(args["path"]).strip(), str(args.get("old_str") or ""), str(args.get("new_str") or "")
+            return str_replace_command(path, old_str, new_str, root=root), 60, {"path": path, "old_str": old_str, "new_str": new_str}, None
+        return None, self._command_timeout, None, "the call names no tool this probe runs, or invalid arguments"
+
     async def _calls(self, environment, root: str, messages: list[dict], record: dict, stop_at_edit: bool,
                      snapshot: bool, base: str = "HEAD", present: list[str] | None = None, before: str = "") -> None:
         """Up to the probe's calls through the model, each one an event in the record, from the history
@@ -331,13 +555,13 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
         leaves the tree different from how it found it (`before` is the tree before the first call)."""
         for call in range(1, self._max_calls + 1):
             event = {"call": call, "actor": self._actor, "attempted": True, "parsed": False, "executed": False,
-                     "legal_edit": False, "tool": None, "command": None, "observation": None, "files": [], "seconds": 0.0,
-                     "usage": None, "note": None}
+                     "legal_edit": False, "tool": None, "command": None, "arguments": None, "observation": None,
+                     "files": [], "seconds": 0.0, "usage": None, "note": None}
             started = time.monotonic()
             record["events"].append(event)
             record["calls_left"] = self._max_calls - len(record["events"])     # kept with the event: a crash leaves it right
             try:
-                message = await self._transport(messages, TOOLS)
+                message = await self._transport(messages, self._tools)
             except Exception as failure:        # noqa: BLE001  (the model could not be reached: one attempt, nothing run)
                 event["note"] = f"the model could not be reached: {type(failure).__name__}: {failure}"[:300]
                 record["error"] = event["note"]
@@ -352,31 +576,39 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
             tool, arguments, problem = parse_call(message)
             observation = "error: call a tool with a JSON object as its arguments."
             state = {"patch": "", "files": [], "changed": False, "overwritten": []}
+            pre_patch = before
             if problem:
                 event["note"] = problem
                 observation = f"error: {problem}"
             elif tool == "finish":
-                event.update(parsed=True, executed=True, tool="finish", note="finish", thought=concise_thought(message))
+                event.update(parsed=True, executed=True, tool="finish", arguments={}, note="finish", thought=concise_thought(message))
+                if snapshot and record.get("snapshot_terminal") is not None:
+                    self._write(environment, Path("snapshot") / "terminal_history.json", json.dumps(messages, indent=1))
                 break
-            elif tool == "shell" and str((arguments or {}).get("command") or "").strip():
-                command = str(arguments["command"]).strip()
-                event.update(parsed=True, tool="shell", command=command, thought=concise_thought(message))
-                if len(calls) > 1:
-                    event["note"] = f"only the first of {len(calls)} calls was run"
-                try:
-                    shown = await environment.exec(command=command, user="root", timeout_sec=self._command_timeout)
-                    event["executed"] = True
-                    observation = bounded((shown.stdout or "") + (shown.stderr or "")) + f"\n(exit status {shown.return_code})"
-                    state = await source_state(environment, root, base, present)
-                    event.update(legal_edit=state["changed"] and state["patch"] != before, files=state["files"],
-                                 overwrites=state["overwritten"])
-                    before = state["patch"]
-                except RuntimeError as failure:     # Harbor raises when a command runs out of time: one call spent
-                    event["note"] = f"the command did not finish: {failure}"
-                    observation = f"error: {event['note']}"
             else:
-                event["note"] = "the call names no tool this probe runs, or an empty command"
-                observation = f"error: {event['note']}"
+                exec_cmd, exec_timeout, norm_args, prep_err = self._prepare_tool(tool, arguments, root)
+                if prep_err is not None or exec_cmd is None:
+                    event["note"] = prep_err or "the call names no tool this probe runs, or an empty command"
+                    observation = f"error: {event['note']}"
+                else:
+                    event.update(parsed=True, tool=tool, arguments=norm_args,
+                                 command=(norm_args["command"] if tool == "shell" else None),
+                                 thought=concise_thought(message))
+                    if len(calls) > 1:
+                        event["note"] = f"only the first of {len(calls)} calls was run"
+                    try:
+                        shown = await environment.exec(command=exec_cmd, user="root", timeout_sec=exec_timeout)
+                        event["executed"] = True
+                        raw_obs = (shown.stdout or "") + (shown.stderr or "")
+                        clipped = bounded(raw_obs, mode=self._clip_mode)
+                        observation = clipped if (tool == "view_file" and shown.return_code == 0) else f"{clipped}\n(exit status {shown.return_code})"
+                        state = await source_state(environment, root, base, present)
+                        event.update(legal_edit=state["changed"] and state["patch"] != before, files=state["files"],
+                                     overwrites=state["overwritten"])
+                        before = state["patch"]
+                    except RuntimeError as failure:     # Harbor raises when a command runs out of time: one call spent
+                        event["note"] = f"the command did not finish: {failure}"
+                        observation = f"error: {event['note']}"
             event["observation"] = observation
             content = said(message)
             messages.append({"role": "assistant", "content": content if calls else (content or " ")}
@@ -391,8 +623,25 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
                     self._write(environment, Path("snapshot") / "history.json", json.dumps(messages, indent=1))
                     self._write(environment, Path("snapshot") / f"call-{call}.patch", state["patch"])
                     record["snapshot"] = {"call": call, "patch": f"call-{call}.patch"}
+                    self._write(environment, Path("snapshot") / "pre_edit_history.json", json.dumps(messages[:-2], indent=1))
+                    self._write(environment, Path("snapshot") / "pre_edit.patch", pre_patch)
+                    record["snapshot_pre_edit"] = {"call": call - 1, "edit_call": call, "history": "pre_edit_history.json",
+                                                   "patch": "pre_edit.patch"}
                 if stop_at_edit:
+                    if snapshot:
+                        self._write(environment, Path("snapshot") / "terminal_history.json", json.dumps(messages, indent=1))
+                        self._write(environment, Path("snapshot") / "terminal.patch", state["patch"])
+                        record["snapshot_terminal"] = {"call": call, "files": list(state["files"]),
+                                                       "patch": "terminal.patch", "history": "terminal_history.json"}
                     break                            # the first real edit is where a teacher would continue
+            if snapshot and state["changed"]:
+                self._write(environment, Path("snapshot") / "terminal_history.json", json.dumps(messages, indent=1))
+                self._write(environment, Path("snapshot") / "terminal.patch", state["patch"])
+                record["snapshot_terminal"] = {"call": call, "files": list(state["files"]),
+                                               "patch": "terminal.patch", "history": "terminal_history.json"}
+            elif snapshot and record.get("snapshot_terminal") is not None:
+                self._write(environment, Path("snapshot") / "terminal_history.json", json.dumps(messages, indent=1))
+                record["snapshot_terminal"]["call"] = call
 
     async def run(self, instruction: str, environment, context) -> None:
         """Probe the task and write the record, whatever went wrong."""
@@ -404,14 +653,14 @@ class ProbeAgent(BaseAgent):                          # type: ignore[misc,valid-
             record["base_commit"] = base
             present = await untracked(environment, root)              # what the image itself left, never the actor's
             started = (await source_state(environment, root, base, present))["patch"]   # the tree as the model finds it
-            messages: list[dict] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": instruction}]
+            messages: list[dict] = [{"role": "system", "content": self._system_prompt}, {"role": "user", "content": instruction}]
             record["workdir"] = (await environment.exec(command="pwd", user="root")).stdout.strip()   # where its commands start
             await self._calls(environment, root, messages, record, stop_at_edit=self._stop_at_edit, snapshot=True, base=base,
                               present=present, before=started)
         except asyncio.CancelledError:
             record["error"] = "CancelledError: trial timed out"
             raise
-        except Exception as failure:                  # noqa: BLE001  (the record is written in either case)
+        except Exception as failure:                  # the record is written in either case
             logger.warning("the probe of task %s could not run: %s: %s", record["task"], type(failure).__name__, failure, exc_info=True)
             record["error"] = f"{type(failure).__name__}: {failure}"
         finally:

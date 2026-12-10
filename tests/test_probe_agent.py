@@ -572,4 +572,112 @@ def test_cancelled_run_writes_probe_record_with_snapshot(tmp_path: Path) -> None
     assert (made.logs_dir / "snapshot" / "call-1.patch").is_file()
 
 
+def test_four_tool_harness_head_tail_dual_snapshots_and_handoff_modes(tmp_path: Path) -> None:
+    """Exercise 4-tool agent execution, grader path blocking, unique str_replace checks, head_tail clipping,
+    dual snapshots (`snapshot_pre_edit` + `snapshot_terminal`), and `terminal_repair`/`pre_edit` handoffs."""
+    task_root = tmp_path / "tasks" / "a-task"
+    (task_root / "tests").mkdir(parents=True)
+    (task_root / "task.toml").write_text("[verifier]\ntimeout_sec = 60\n")
+    (task_root / "tests" / "test.sh").write_text('#!/bin/bash\n[ "$(cat /app/a.py)" = "x = 3" ] && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n')
+
+    s_home = tmp_path / "student4"
+    s_box = Box(s_home)
+    (s_box.root / "app" / "b.py").write_text("y = 1\ny = 1\n")
+    subprocess.run([*GIT, "-C", str(s_box.root / "app"), "add", "b.py"], check=True, capture_output=True)
+    subprocess.run([*GIT, "-C", str(s_box.root / "app"), "commit", "-qm", "add b"], check=True, capture_output=True)
+    (s_home / "trial" / "agent").mkdir(parents=True)
+    (s_home / "trial" / "config.json").write_text(json.dumps({"task": {"path": str(task_root)}}))
+
+    long_py = "print('H' * 7000 + 'M' * 2000 + 'T' * 7000)"
+    transport_s, asked_s = scripted([
+        call('{"path": "/tests/test.sh"}', name="view_file", identifier="vf-blk"),
+        call('{"path": "a.py"}', name="view_file", identifier="vf-ok"),
+        call('{"path": "b.py", "old_str": "y = 1", "new_str": "y = 2"}', name="str_replace", identifier="sr-dup"),
+        call('{"path": "a.py", "old_str": "x = 1", "new_str": "x = 2"}', name="str_replace", identifier="sr-wrong"),
+        call(json.dumps({"command": f'python3 -c "{long_py}"', "timeout_sec": 30}), name="shell", identifier="sh-ht"),
+    ])
+    agent = probe.ProbeAgent(
+        logs_dir=s_home / "trial" / "agent",
+        probe_max_calls=5,
+        probe_tool_set="four_tool",
+        probe_clip_mode="head_tail",
+        probe_transport=transport_s,
+    )
+    record = run(agent, s_box)
+    assert record["tool_set"] == "four_tool" and record["clip_mode"] == "head_tail"
+    assert len(asked_s) == 5
+    assert "error: path not permitted" in record["events"][0]["observation"]
+    assert "1: x = 1" in record["events"][1]["observation"]
+    assert "matched 2 times" in record["events"][2]["observation"] and (s_box.root / "app" / "b.py").read_text() == "y = 1\ny = 1\n"
+    assert record["events"][3]["legal_edit"] is True and record["events"][3]["tool"] == "str_replace"
+    obs_ht = record["events"][4]["observation"]
+    assert "truncated" in obs_ht and obs_ht.startswith("HHHH") and "TTTT\n(exit status 0)" in obs_ht
+    assert record["snapshot_pre_edit"]["call"] == 3 and record["snapshot_terminal"]["call"] == 5
+    pre_hist = json.loads((agent.logs_dir / "snapshot" / "pre_edit_history.json").read_text())
+    assert [m["role"] for m in pre_hist] == ["system", "user", "assistant", "tool", "assistant", "tool", "assistant", "tool"]
+    assert (agent.logs_dir / "snapshot" / "terminal.patch").is_file()
+
+    mapping = tmp_path / "map4.json"
+    mapping.write_text(json.dumps({"a-task": str(s_home / "trial")}))
+
+    # 1. `terminal_repair` restores student's broken terminal patch & lets teacher repair via str_replace.
+    h_home = Box(tmp_path / "fresh_term")
+    task_at(tmp_path / "task_term", h_home, passes_when="x = 3")
+    t_term, asked_term = scripted([call('{"path": "a.py", "old_str": "x = 2", "new_str": "x = 3"}', name="str_replace", identifier="t1")])
+    h_term = handoff.HandoffAgent(
+        logs_dir=h_home.root / "trial" / "agent",
+        handoff_map=str(mapping),
+        handoff_max_calls=4,
+        handoff_mode="terminal_repair",
+        probe_tool_set="four_tool",
+        probe_clip_mode="head_tail",
+        probe_transport=t_term,
+    )
+    rec_term = run(h_term, h_home)
+    assert rec_term["continued"] is True and rec_term["restored"] is True and rec_term["prefix_reward"] == 0.0
+    assert (h_home.root / "app" / "a.py").read_text() == "x = 3\n"
+    assert "Prior diff:" in asked_term[0][rec_term["teacher_boundary"] - 1]["content"]
+
+    # 2. `pre_edit` restores before student's wrong edit (a.py == x = 1) with clean reads intact.
+    p_home = Box(tmp_path / "fresh_pre")
+    task_at(tmp_path / "task_pre", p_home, passes_when="x = 3")
+    t_pre, _ = scripted([call('{"path": "a.py", "old_str": "x = 1", "new_str": "x = 3"}', name="str_replace", identifier="p1")])
+    h_pre = handoff.HandoffAgent(
+        logs_dir=p_home.root / "trial" / "agent",
+        handoff_map=str(mapping),
+        handoff_max_calls=4,
+        handoff_mode="pre_edit",
+        probe_tool_set="four_tool",
+        probe_clip_mode="head_tail",
+        probe_transport=t_pre,
+    )
+    rec_pre = run(h_pre, p_home)
+    assert rec_pre["continued"] is True and rec_pre["restored"] is True
+    assert (p_home.root / "app" / "a.py").read_text() == "x = 3\n"
+
+
+def test_http_transport_sampling_and_transient_retry(monkeypatch) -> None:
+    """Verify sampling/reasoning fields and exponential-backoff retry on transient HTTP errors."""
+    seen_bodies: list[dict] = []
+    attempts = {"n": 0}
+
+    def fake_post(base_url: str, body: dict, key: str | None, route: str = "") -> dict:
+        attempts["n"] += 1
+        seen_bodies.append(body)
+        if attempts["n"] == 1:
+            raise probe.urllib.error.HTTPError(base_url, 503, "busy", {}, None)
+        return {"choices": [{"message": {"role": "assistant", "tool_calls": []}}], "usage": {"prompt_tokens": 5}}
+
+    monkeypatch.setattr(probe, "_post", fake_post)
+    transport = probe.http_transport(
+        "http://127.0.0.1:4101/v1", "m", "k", False, "r", max_tokens=512,
+        temperature=0.65, top_p=0.95, reasoning_effort="low",
+        extra_body={"repetition_penalty": 1.05}, http_retries=2, retry_backoff_sec=0.0,
+    )
+    out = asyncio.run(transport([{"role": "user", "content": "hi"}], probe.FOUR_TOOLS))
+    assert attempts["n"] == 2 and out["_usage"] == {"prompt_tokens": 5}
+    assert seen_bodies[-1]["temperature"] == 0.65 and seen_bodies[-1]["top_p"] == 0.95
+    assert seen_bodies[-1]["reasoning_effort"] == "low" and seen_bodies[-1]["repetition_penalty"] == 1.05
+
+
 

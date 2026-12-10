@@ -251,3 +251,18 @@ def test_isolated_score_and_reset_batch_many_ignored_files_in_constant_execs(tmp
     assert reset_execs < 10
     assert (mods / "pkg_0.js").read_text() == "module.exports = 0;\n"
     assert (mods / "pkg_299.js").read_text() == "module.exports = 299;\n"
+
+
+def test_replay_supports_view_file_and_str_replace_deterministically(tmp_path: Path) -> None:
+    box = Box(tmp_path / "box")
+    task = task_at(tmp_path / "tasks", box, passes_when="x = 3")
+    events = [
+        {"kind": "view_file", "path": "a.py", "start_line": 1, "end_line": 5},
+        {"kind": "str_replace", "path": "a.py", "old_str": "x = 1", "new_str": "x = 3"},
+    ]
+    cert = protocol.replay(events, box, str(box.root / "app"), scorer_of(task))
+    cert = asyncio.run(cert) if asyncio.iscoroutine(cert) else cert
+    assert cert["first_pass"] == 2 and "1: x = 1" in cert["observations"][1]
+    assert [s["step_files"] for s in cert["states"]] == [["a.py"]]
+    assert [s["step_overwrites"] for s in cert["states"]] == [["a.py"]]
+    assert (box.root / "app" / "a.py").read_text() == "x = 3\n"

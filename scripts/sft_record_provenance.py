@@ -30,7 +30,7 @@ from pathlib import Path
 
 # Tool names that write a file whenever they are called, and multi-editor tools with the
 # commands that do (LegoFlow-Trace-Crafter rule_score.py: _PURE_EDIT_TOOL_NAMES and others).
-PURE_EDIT_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit", "patch"})
+PURE_EDIT_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit", "patch", "str_replace"})
 
 
 MULTI_EDITOR_TOOLS = frozenset({"file_editor", "str_replace_editor"})

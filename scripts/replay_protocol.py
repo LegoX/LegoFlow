@@ -50,11 +50,24 @@ tools = _load("replay_agent")                 # the task's tests, run where Harb
 
 def command_of(event: dict) -> str:
     """The shell command an event runs in the repository, or a ValueError saying why it cannot."""
-    if event.get("kind") == "shell" and str(event.get("command") or "").strip():
+    kind = event.get("kind")
+    if kind == "shell" and str(event.get("command") or "").strip():
         return str(event["command"]).strip()
+    if kind == "view_file" and str(event.get("path") or "").strip():
+        return probe.view_file_command(
+            str(event["path"]),
+            int(event["start_line"]) if event.get("start_line") is not None else 1,
+            int(event["end_line"]) if event.get("end_line") is not None else None,
+        )
+    if kind == "str_replace" and str(event.get("path") or "").strip():
+        return probe.str_replace_command(
+            str(event["path"]),
+            str(event.get("old_str") if "old_str" in event else (event.get("old") or "")),
+            str(event.get("new_str") if "new_str" in event else (event.get("new") or "")),
+        )
     if event.get("shown"):                             # an edit: the patch that says what changed
         return str(event["shown"])
-    if event.get("kind") == "write" and str(event.get("path") or "").strip():
+    if kind == "write" and str(event.get("path") or "").strip():
         folder = str(Path(str(event["path"])).parent)
         make = f"mkdir -p {shlex.quote(folder)} && " if folder not in (".", "") else ""
         target = shlex.quote(str(event["path"]))
@@ -260,7 +273,8 @@ def edit_command(path: str, before: str, after: str) -> str:
     return f"patch -p1 <<'{marker}'\n" + "".join(difference) + f"{marker}"
 
 
-async def replay(events: list[dict], environment, root: str, score, freshen=None, workdir: str | None = None) -> dict:
+async def replay(events: list[dict], environment, root: str, score, freshen=None, workdir: str | None = None,
+                 clip_mode: str = "head") -> dict:
     """Apply the events again, score each state that changed in isolation, name the first that passed (confirmed
     on a fresh base when `freshen` gives one: it returns a new container's environment and its repository's root),
     and stop with a barrier at an event that cannot run. The replay starts from the tree's base commit, and the
@@ -288,7 +302,8 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
         certificate["events"].append(event)
         shown = await environment.exec(command=f"cd {shlex.quote(workdir or root)} && {command}", user="root", timeout_sec=600)
         certificate["certified_up_to"] = index
-        certificate["observations"][index] = probe.bounded((shown.stdout or "") + (shown.stderr or ""))
+        effective_clip = "head_tail" if (clip_mode == "head_tail" or event.get("kind") in ("view_file", "str_replace")) else "head"
+        certificate["observations"][index] = probe.bounded((shown.stdout or "") + (shown.stderr or ""), mode=effective_clip)
         certificate["exit_codes"][index] = shown.return_code
         state = await probe.source_state(environment, root, certificate["base"], present)
         if not state["changed"]:
@@ -317,7 +332,7 @@ async def replay(events: list[dict], environment, root: str, score, freshen=None
     if certificate["first_pass"] is not None and freshen is not None:
         try:
             fresh, fresh_root = freshen()         # a fresh container of the image: its environment and its repository
-            again = await replay(events[:certificate["first_pass"]], fresh, fresh_root, score)
+            again = await replay(events[:certificate["first_pass"]], fresh, fresh_root, score, clip_mode=clip_mode)
             certificate["confirmation"] = next((row["reward"] for row in again["states"]
                                                 if row["index"] == certificate["first_pass"]), None)
         except Exception as failure:              # noqa: BLE001  (no fresh container: the confirmation is lost, not the certificate)
