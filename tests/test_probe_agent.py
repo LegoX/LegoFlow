@@ -680,4 +680,97 @@ def test_http_transport_sampling_and_transient_retry(monkeypatch) -> None:
     assert seen_bodies[-1]["reasoning_effort"] == "low" and seen_bodies[-1]["repetition_penalty"] == 1.05
 
 
+@pytest.mark.parametrize("disable_python", ["0", "1"])
+def test_view_file_and_str_replace_python_and_perl_parity(tmp_path: Path, disable_python: str) -> None:
+    """Verify view_file/str_replace commands behave identically under Python 3 and forced-Perl fallback."""
+    import os
+
+    spec = importlib.util.spec_from_file_location("replay_protocol", ROOT / "scripts" / "replay_protocol.py")
+    assert spec is not None and spec.loader is not None
+    replay_protocol = importlib.util.module_from_spec(spec)
+    sys.modules["replay_protocol"] = replay_protocol
+    spec.loader.exec_module(replay_protocol)
+
+    assert "current working directory" in probe.SYSTEM_FOUR_TOOL
+    assert "verified" in probe.SYSTEM_FOUR_TOOL
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_secret.py").write_text("SECRET = 1\n")
+    (repo / "src").mkdir()
+
+    src_file = repo / "src" / "app.txt"
+    src_file.write_bytes(b"line1\r\nline2 [a-z].* caf\xc3\xa9\r\ndup\n")
+    src_file.chmod(0o755)
+    (repo / "empty.txt").write_text("")
+    (repo / "blank_tail.txt").write_text("alpha\n\n")
+    (repo / "binary.bin").write_bytes(b"ELF\x00\x01\x02")
+    (repo / "bad_utf8.txt").write_bytes(b"hi\xffworld\n")
+    (repo / "long.txt").write_text("x" * 13000 + "\n")
+    (repo / "dup.txt").write_text("same\nsame\n")
+
+    env = {**os.environ, "LEGOFLOW_DISABLE_PYTHON": disable_python}
+
+    def sh(cmd: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["sh", "-c", cmd], check=False, cwd=str(repo), env=env, text=True, capture_output=True)
+
+    # Windowed reads, CRLF/blank-tail line counting, empty file, beyond EOF, and long line truncation.
+    r_win = sh(probe.view_file_command("src/app.txt", 2, 3, root=str(repo)))
+    assert r_win.returncode == 0
+    assert "2: line2 [a-z].* café\n3: dup\n[showing lines 2-3 of 3 in src/app.txt]" == r_win.stdout.strip()
+
+    assert sh(probe.view_file_command("empty.txt", root=str(repo))).stdout.strip() == "[empty file: empty.txt]"
+    assert "[showing lines 1-2 of 2 in blank_tail.txt]" in sh(probe.view_file_command("blank_tail.txt", root=str(repo))).stdout
+    r_eof = sh(probe.view_file_command("src/app.txt", 10, root=str(repo)))
+    assert r_eof.returncode == 0 and r_eof.stdout.strip() == "[start_line 10 beyond EOF (3 lines) in src/app.txt]"
+    r_long = sh(probe.view_file_command("long.txt", 1, 1, root=str(repo)))
+    assert r_long.returncode == 0 and len(r_long.stdout.splitlines()[0]) == 12000
+
+    # Security and binary/missing/UTF-8 error gates.
+    for blocked in (".git/HEAD", "../tests/test_secret.py"):
+        r_blk = sh(probe.view_file_command(blocked, root=str(repo)))
+        assert r_blk.returncode == 2 and f"error: path not permitted: {blocked}" in r_blk.stdout
+        r_sblk = sh(probe.str_replace_command(blocked, "a", "b", root=str(repo)))
+        assert r_sblk.returncode == 2 and f"error: path not permitted: {blocked}" in r_sblk.stdout
+
+    r_miss = sh(probe.view_file_command("nope.txt", root=str(repo)))
+    assert r_miss.returncode == 2 and "error: file not found: nope.txt" in r_miss.stdout
+    assert sh(probe.view_file_command("src", root=str(repo))).returncode == 2
+    r_bin = sh(probe.view_file_command("binary.bin", root=str(repo)))
+    assert r_bin.returncode == 2 and "error: cannot view binary file: binary.bin" in r_bin.stdout
+    r_bad_view = sh(probe.view_file_command("bad_utf8.txt", root=str(repo)))
+    assert r_bad_view.returncode == 0 and "1: hi" in r_bad_view.stdout and "world" in r_bad_view.stdout
+    r_bad_edit = sh(probe.str_replace_command("bad_utf8.txt", "hi", "bye", root=str(repo)))
+    assert r_bad_edit.returncode == 2 and "error: file is not valid UTF-8: bad_utf8.txt" in r_bad_edit.stdout
+
+    # str_replace validation and atomic edit with regex metacharacters, UTF-8, and mode preservation.
+    assert sh(probe.str_replace_command("dup.txt", "", "x", root=str(repo))).returncode == 1
+    assert "old_str not found" in sh(probe.str_replace_command("dup.txt", "absent", "x", root=str(repo))).stdout
+    r_dup = sh(probe.str_replace_command("dup.txt", "same", "one", root=str(repo)))
+    assert r_dup.returncode == 1 and "matched 2 times" in r_dup.stdout
+
+    r_ok = sh(probe.str_replace_command("src/app.txt", "line2 [a-z].* café", "line2 fixed café!", root=str(repo)))
+    assert r_ok.returncode == 0
+    assert "--- a/src/app.txt" in r_ok.stdout and "+++ b/src/app.txt" in r_ok.stdout
+    assert "-line2 [a-z].* café" in r_ok.stdout and "+line2 fixed café!" in r_ok.stdout
+    assert (src_file.stat().st_mode & 0o777) == 0o755
+    assert "line2 fixed café!" in src_file.read_text(encoding="utf-8")
+
+    r_noop = sh(probe.str_replace_command("dup.txt", "same\nsame", "same\nsame", root=str(repo)))
+    assert r_noop.returncode == 0 and r_noop.stdout.strip() == "updated dup.txt"
+
+    # Verify replay_protocol dispatches through the exact same command builders.
+    rp_view = replay_protocol.command_of(
+        {"kind": "view_file", "path": "dup.txt", "start_line": 1, "end_line": 1},
+    )
+    assert rp_view is not None and "1: same" in sh(rp_view).stdout
+    rp_edit = replay_protocol.command_of(
+        {"kind": "str_replace", "path": "dup.txt", "old_str": "same\nsame", "new_str": "one\ntwo"},
+    )
+    assert rp_edit is not None and sh(rp_edit).returncode == 0
+    assert (repo / "dup.txt").read_text() == "one\ntwo\n"
+
+
 

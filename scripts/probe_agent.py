@@ -100,8 +100,16 @@ FOUR_TOOLS = [
 ]
 SYSTEM = "You are fixing one issue in a repository. Use the shell tool to read files and to edit them. When the work is done, call finish."
 SYSTEM_FOUR_TOOL = (
-    "You are fixing one issue in a repository. Use view_file to read files, str_replace for targeted edits, "
-    "shell for search and tests, and finish when the work is done."
+    "You are fixing one issue in the repository at the current working directory. Use view_file to read files, "
+    "str_replace for targeted edits, shell for search and tests, and finish once your fix is verified."
+)
+PYTHON_CANDIDATES = (
+    "python3",
+    "python",
+    "/usr/bin/python3",
+    "/usr/local/bin/python3",
+    "/opt/conda/bin/python",
+    "/opt/venv/bin/python",
 )
 OUTPUT_CAP = 8000                                    # characters kept of one observation under `head` mode
 HEAD_TAIL_CAP = 12000                                # characters kept under `head_tail` mode (6000 head + 6000 tail)
@@ -125,14 +133,60 @@ def tools_for(tool_set: str) -> tuple[list[dict], str]:
     raise ValueError(f"unsupported probe_tool_set {tool_set!r}; want 'two_tool' or 'four_tool'")
 
 
+def _b64(value: str) -> str:
+    """Encode one string as ASCII base64 for shell argv transport."""
+    return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+
+
+_PERL_RESOLVE_FILE = (
+    "use Cwd qw(getcwd abs_path); use File::Basename qw(dirname); use MIME::Base64 qw(decode_base64); "
+    'binmode STDOUT, ":raw"; '
+    "sub _abspath { my ($p)=@_; my @o; for my $s (split m{/+}, $p) { next if $s eq '' || $s eq '.'; if ($s eq '..') { pop @o; next; } push @o, $s; } return '/' . join('/', @o); } "
+    "sub _realpath { my ($p)=@_; $p=_abspath($p); my @t; while ($p ne '/' && !-e $p && !-l $p) { my ($d,$b)=($p=~m{^(.*)/([^/]+)$}); unshift @t, $b; $p=($d eq '')?'/':$d; } my $r=eval{abs_path($p)}; $r=$p if !defined $r; $r=~s{/$}{} if $r ne '/'; return @t ? ($r eq '/' ? '' : $r).'/'.join('/',@t) : $r; } "
+    "my $cwd=getcwd(); "
+    "my $root=_realpath($root_arg ne '' ? $root_arg : $cwd); "
+    "my $parent=_realpath(dirname($root)); "
+    "my $cand=($raw=~m{^/}) ? $raw : \"$cwd/$raw\"; "
+    "my $real=_realpath($cand); my $abs_c=_abspath($cand); "
+    "my $in_repo=($real eq $root || $root eq '/' || index($real, \"$root/\")==0); "
+    "my @rel_parts=$in_repo ? split(m{/}, ($real eq $root ? '.' : ($root eq '/' ? substr($real,1) : substr($real,length($root)+1)))) : (); "
+    "my @sib=map { _realpath(($parent eq '/' ? '' : $parent).\"/$_\") } qw(tests solution logs tmp); "
+    "my $blk=(grep { $_ eq '.git' } @rel_parts) ? 1 : 0; "
+    "if (!$blk) { for my $x (qw(tests solution logs)) { if ($abs_c eq \"/$x\" || index($abs_c, \"/$x/\")==0) { $blk=1; last; } } } "
+    "if (!$blk && !$in_repo) { for my $sp (@sib) { if ($real eq $sp || index($real, \"$sp/\")==0) { $blk=1; last; } } } "
+    "if ($blk) { print \"error: path not permitted: $raw\\n\"; exit 2; } "
+    "if (-d $real || !-f $real) { print \"error: file not found: $raw\\n\"; exit 2; } "
+)
+
+
+def _python_or_perl(py_runner: str, py_args: list[str], pl_runner: str, pl_args: list[str]) -> str:
+    """Wrap Python runner with multi-path Python 3 lookup and core-Perl fallback."""
+    py_arg_str = " ".join(shlex.quote(a) for a in py_args)
+    pl_arg_str = " ".join(shlex.quote(a) for a in pl_args)
+    cands = " ".join(shlex.quote(c) for c in PYTHON_CANDIDATES)
+    return (
+        'PY=""; '
+        'if [ "${LEGOFLOW_DISABLE_PYTHON:-0}" != "1" ]; then '
+        f'for c in {cands}; do '
+        'if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys; sys.exit(0 if sys.version_info[0]>=3 else 1)" >/dev/null 2>&1; '
+        'then PY="$c"; break; fi; done; '
+        "fi; "
+        'if [ -n "$PY" ]; then '
+        f'exec "$PY" -c {shlex.quote(py_runner)} {py_arg_str}; '
+        "else "
+        f"exec perl -e {shlex.quote(pl_runner)} {pl_arg_str}; "
+        "fi"
+    )
+
+
 def view_file_command(path: str, start_line: int = 1, end_line: int | None = None, root: str = "") -> str:
     """Build a deterministic self-contained container command executing `view_file`."""
-    payload = base64.b64encode(json.dumps({
+    payload = _b64(json.dumps({
         "path": str(path),
         "start_line": int(start_line) if start_line is not None else 1,
         "end_line": int(end_line) if end_line is not None else None,
         "root": str(root or ""),
-    }).encode("utf-8")).decode("ascii")
+    }))
     runner = (
         "import base64,json,os,sys;"
         "p=json.loads(base64.b64decode(sys.argv[1]).decode());"
@@ -166,17 +220,44 @@ def view_file_command(path: str, start_line: int = 1, end_line: int | None = Non
         " hdr=f'[showing lines {s}-{shown_e} of {tot} in {raw}]' if s<=tot else f'[start_line {s} beyond EOF ({tot} lines) in {raw}]'\n"
         " print('\\n'.join(out+[hdr]) if out else hdr)"
     )
-    return f"command -v python3 >/dev/null 2>&1 && PY=python3 || PY=python; \"$PY\" -c {shlex.quote(runner)} {shlex.quote(payload)}"
+    pl_runner = (
+        "my $raw=$ARGV[0]; my $s_arg=$ARGV[1]; my $e_arg=$ARGV[2]; my $root_arg=$ARGV[3]; "
+        "use MIME::Base64 qw(decode_base64); $raw=decode_base64($raw); $root_arg=decode_base64($root_arg); "
+        + _PERL_RESOLVE_FILE
+        + "open my $fh,'<:raw',$real or do { print \"error: file not found: $raw\\n\"; exit 2; }; local $/; my $data=<$fh>; close $fh; $data='' if !defined $data; "
+        "if (index(substr($data,0,8192),\"\\x00\")>=0) { print \"error: cannot view binary file: $raw\\n\"; exit 2; } "
+        "my $has_enc=eval { require Encode; 1 }; my $text; "
+        "if ($has_enc) { $text=Encode::decode('UTF-8',$data,Encode::FB_DEFAULT()); } "
+        "else { my $c=$data; if (utf8::decode($c)) { $text=$c; } else { $text=''; my $i=0; my $n=length($data); while ($i<$n) { my $r=substr($data,$i); if ($r=~/\\A((?:[\\x00-\\x7F]|[\\xC2-\\xDF][\\x80-\\xBF]|\\xE0[\\xA0-\\xBF][\\x80-\\xBF]|[\\xE1-\\xEC\\xEE\\xEF][\\x80-\\xBF]{2}|\\xED[\\x80-\\x9F][\\x80-\\xBF]|\\xF0[\\x90-\\xBF][\\x80-\\xBF]{2}|[\\xF1-\\xF3][\\x80-\\xBF]{3}|\\xF4[\\x80-\\x8F][\\x80-\\xBF]{2})+)/s) { my $k=$1; $i+=length($k); utf8::decode($k); $text.=$k; } else { $text.=\"\\x{FFFD}\"; $i+=1; } } } } "
+        "my @lines; pos($text)=0; while (pos($text)<length($text)) { last unless $text=~/\\G([^\\r\\n]*)(?:\\r\\n|\\r|\\n|\\z)/g; push @lines, $1; } "
+        "my $tot=scalar(@lines); "
+        "my $s=int($s_arg || 1); $s=1 if $s<1; "
+        "my $e=($e_arg ne '') ? int($e_arg) : ($s+249); "
+        "my $max_e=($e>$s)?$e:$s; $max_e=$s+399 if $max_e>$s+399; $e=($tot<$max_e)?$tot:$max_e; "
+        "my @out; my ($ch,$shown_e)=(0,$s-1); "
+        "for my $i ($s..$e) { my $ln=\"$i: \".$lines[$i-1]; last if @out && $ch+length($ln)+1>12000; $ln=substr($ln,0,12000) if !@out && length($ln)>12000; push @out,$ln; $ch+=length($ln)+1; $shown_e=$i; } "
+        "my $raw_u=$raw; utf8::decode($raw_u); "
+        "my $msg; if ($tot==0) { $msg=\"[empty file: $raw_u]\"; } else { my $hdr=($s<=$tot)?\"[showing lines $s-$shown_e of $tot in $raw_u]\":\"[start_line $s beyond EOF ($tot lines) in $raw_u]\"; $msg=@out ? join(\"\\n\",@out,$hdr) : $hdr; } "
+        "if ($has_enc) { $msg=Encode::encode('UTF-8',$msg); } else { utf8::encode($msg); } "
+        "print \"$msg\\n\";"
+    )
+    pl_args = [
+        _b64(path),
+        str(int(start_line) if start_line is not None else 1),
+        "" if end_line is None else str(int(end_line)),
+        _b64(root or ""),
+    ]
+    return _python_or_perl(runner, [payload], pl_runner, pl_args)
 
 
 def str_replace_command(path: str, old_str: str, new_str: str, root: str = "") -> str:
     """Build a deterministic self-contained container command executing unique `str_replace`."""
-    payload = base64.b64encode(json.dumps({
+    payload = _b64(json.dumps({
         "path": str(path),
         "old_str": str(old_str),
         "new_str": str(new_str),
         "root": str(root or ""),
-    }).encode("utf-8")).decode("ascii")
+    }))
     runner = (
         "import base64,difflib,json,os,sys,tempfile;"
         "p=json.loads(base64.b64decode(sys.argv[1]).decode());"
@@ -208,7 +289,35 @@ def str_replace_command(path: str, old_str: str, new_str: str, root: str = "") -
         "diff=''.join(difflib.unified_diff(text.splitlines(True),upd.splitlines(True),fromfile='a/'+raw,tofile='b/'+raw,n=3))\n"
         "print(diff.rstrip() or f'updated {raw}')"
     )
-    return f"command -v python3 >/dev/null 2>&1 && PY=python3 || PY=python; \"$PY\" -c {shlex.quote(runner)} {shlex.quote(payload)}"
+    pl_runner = (
+        "use MIME::Base64 qw(decode_base64); "
+        "my $raw=decode_base64($ARGV[0]); my $old_b=decode_base64($ARGV[1]); my $new_b=decode_base64($ARGV[2]); my $root_arg=decode_base64($ARGV[3]); "
+        + _PERL_RESOLVE_FILE
+        + "if ($old_b eq '') { print \"error: old_str must be non-empty\\n\"; exit 1; } "
+        "open my $fh,'<:raw',$real or do { print \"error: file not found: $raw\\n\"; exit 2; }; local $/; my $raw_b=<$fh>; close $fh; $raw_b='' if !defined $raw_b; "
+        "if (index(substr($raw_b,0,8192),\"\\x00\")>=0) { print \"error: cannot edit binary file: $raw\\n\"; exit 2; } "
+        "my $has_enc=eval { require Encode; 1 }; my ($text,$old,$new); "
+        "if ($has_enc) { $text=eval { Encode::decode('UTF-8',$raw_b,Encode::FB_CROAK()|Encode::LEAVE_SRC()) }; if ($@) { print \"error: file is not valid UTF-8: $raw\\n\"; exit 2; } $old=eval { Encode::decode('UTF-8',$old_b,Encode::FB_CROAK()|Encode::LEAVE_SRC()) }; $new=eval { Encode::decode('UTF-8',$new_b,Encode::FB_CROAK()|Encode::LEAVE_SRC()) }; } "
+        "else { $text=$raw_b; if (!utf8::decode($text)) { print \"error: file is not valid UTF-8: $raw\\n\"; exit 2; } $old=$old_b; utf8::decode($old); $new=$new_b; utf8::decode($new); } "
+        "my ($cnt,$pos,$first_idx,$olen)=(0,0,-1,length($old)); "
+        "while ((my $idx=index($text,$old,$pos))>=0) { $first_idx=$idx if $cnt==0; $cnt++; $pos=$idx+$olen; } "
+        "if ($cnt==0) { print \"error: old_str not found in $raw\\n\"; exit 1; } "
+        "if ($cnt>1) { print \"error: old_str matched $cnt times in $raw; provide more context\\n\"; exit 1; } "
+        "my $upd=substr($text,0,$first_idx).$new.substr($text,$first_idx+$olen); "
+        "my $upd_b=$upd; if ($has_enc) { $upd_b=Encode::encode('UTF-8',$upd); } else { utf8::encode($upd_b); } "
+        "my @st=stat($real); my $mode=@st ? ($st[2]&07777) : 0644; my $dir=dirname($real); "
+        "my ($tmp,$orig_tmp); "
+        "END { unlink $tmp if defined $tmp && -e $tmp; unlink $orig_tmp if defined $orig_tmp && -e $orig_tmp; } "
+        "for (0..9) { my $c=\"$dir/.legoflow_edit_$$.\".int(rand(1000000000)); if (!-e $c && open(my $tfh,'>:raw',$c)) { binmode $tfh,':raw'; print $tfh $upd_b; close $tfh; $tmp=$c; last; } } "
+        "die \"error: failed to write temp file\\n\" if !defined $tmp; "
+        "if ($raw_b ne $upd_b) { for (0..9) { my $c=\"$dir/.legoflow_orig_$$.\".int(rand(1000000000)); if (!-e $c && open(my $ofh,'>:raw',$c)) { binmode $ofh,':raw'; print $ofh $raw_b; close $ofh; $orig_tmp=$c; last; } } } "
+        "chmod $mode, $tmp; rename $tmp, $real or die \"error: failed to replace file: $!\\n\"; $tmp=undef; "
+        "my $diff=''; "
+        "if (defined $orig_tmp) { if (open my $dfh,'-|','diff','-u','--label',\"a/$raw\",'--label',\"b/$raw\",$orig_tmp,$real) { local $/; $diff=<$dfh>; close $dfh; $diff='' if !defined $diff; } } "
+        "$diff=~s/\\s+\\z//; print(($diff ne '' ? $diff : \"updated $raw\").\"\\n\");"
+    )
+    pl_args = [_b64(path), _b64(old_str), _b64(new_str), _b64(root or "")]
+    return _python_or_perl(runner, [payload], pl_runner, pl_args)
 
 
 def is_source(name: str) -> bool:
