@@ -221,7 +221,7 @@ if [[ $FAIL -eq 0 ]]; then
   fi
   MODEL_API_INPUT_COST="$(cfg runtime_info.input.llm_api.input_cost_per_token)"
   MODEL_API_OUTPUT_COST="$(cfg runtime_info.input.llm_api.output_cost_per_token)"
-  RUN_COMMAND="$(cfg command_override)"
+  RUN_COMMAND="$(cfg runtime_info.input.command_override)"
 else
   HARBOR_URL=""
   HARBOR_BRANCH=""
@@ -354,8 +354,11 @@ for cmd in git uv; do
 done
 
 if [[ "$ENV_READY" == "1" ]]; then
-if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\")'" >/tmp/eval_python_version.$$ 2>/tmp/eval_python_error.$$; then
-  PY_VERSION="$(tr -d '\n' </tmp/eval_python_version.$$)"
+_EVAL_TMP="${TMPDIR:-/tmp}"
+_EVAL_TMP="${_EVAL_TMP%/}"
+mkdir -p "$_EVAL_TMP"
+if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\")'" >"$_EVAL_TMP/eval_python_version.$$" 2>"$_EVAL_TMP/eval_python_error.$$"; then
+  PY_VERSION="$(tr -d '\n' <"$_EVAL_TMP/eval_python_version.$$")"
   ok "python check command works: $PYTHON_CHECK_COMMAND ($PY_VERSION)"
   if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'" >/dev/null 2>&1; then
     ok "python version >= 3.12"
@@ -363,10 +366,10 @@ if run_in_harbor_env "$PYTHON_CHECK_COMMAND -c 'import sys; print(f\"{sys.versio
     fail "python version must be >= 3.12 (found ${PY_VERSION:-unknown})"
   fi
 else
-  ERR="$(tr '\n' ' ' </tmp/eval_python_error.$$ 2>/dev/null || true)"
+  ERR="$(tr '\n' ' ' <"$_EVAL_TMP/eval_python_error.$$" 2>/dev/null || true)"
   fail "python check command failed: $PYTHON_CHECK_COMMAND ${ERR:+($ERR)}"
 fi
-rm -f /tmp/eval_python_version.$$ /tmp/eval_python_error.$$
+rm -f "$_EVAL_TMP/eval_python_version.$$" "$_EVAL_TMP/eval_python_error.$$"
 
 for pkg in harbor litellm datasets; do
   MOD_NAME="${pkg//-/_}"
@@ -496,6 +499,42 @@ for key in \
     ok "$key = $value"
   fi
 done
+
+# RSI loop: harbor_job.repeats — k variance-gated repeats per start.sh run.
+# Validated here, acted on only by start.sh (which restarts the per-job LiteLLM
+# proxy per repeat and suffixes job dirs -r1..-rk). Missing leaf = single pass.
+# Strict type check: a quoted "3" in YAML would pass a value-based check but
+# break the integer arithmetic in start.sh, so require a real positive int.
+REPEATS_STATUS="$(python3 - "$CONFIG" <<'PY'
+import sys
+import yaml
+data = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+value = data
+for part in "runtime_info.input.harbor_job.repeats".split("."):
+    value = value.get(part) if isinstance(value, dict) else None
+if value is None:
+    print("missing")
+elif isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    print(f"bad:{value!r}")
+else:
+    print(f"int:{value}")
+PY
+)"
+case "$REPEATS_STATUS" in
+  int:*)
+    REPEATS_VALUE="${REPEATS_STATUS#int:}"
+    ok "harbor_job.repeats = $REPEATS_VALUE"
+    if [[ "$REPEATS_VALUE" -gt 1 ]]; then
+      info "start.sh will run $REPEATS_VALUE sequential repeats (job dirs suffixed -r1..-r$REPEATS_VALUE, fresh LiteLLM proxy per repeat, then a joined weakness report)"
+    fi
+    ;;
+  missing)
+    warn "harbor_job.repeats not set; treating as 1 (single pass)"
+    ;;
+  *)
+    fail "harbor_job.repeats must be a positive integer (got ${REPEATS_STATUS#bad:})"
+    ;;
+esac
 
 PROVIDER="$(cfg runtime_info.input.task_source.provider)"
 case "$PROVIDER" in
@@ -655,55 +694,64 @@ case "$RUN_JOB_DIR" in
     fail "job_dir should point under artifacts/jobs, got: $RUN_JOB_DIR"
     ;;
 esac
-value="$(cfg runtime_info.input.agent.runtime_image)"
-[[ -n "$value" ]] && ok "runtime_info.input.agent.runtime_image = $value" || fail "runtime_info.input.agent.runtime_image is required"
-
-# When runtime_host_path is set, start.sh switches to a bind-mount of that
-# host dir into the task container at container_runtime_root. If the dir is
-# empty/missing, mount silently succeeds but the agent falls back to a
-# `curl https://claude.ai/install.sh` (claude-code) or pip-install
-# (openhands-sdk) step inside every task container, which generally 403s on
-# isolated networks. Catch the empty-dir case here so it surfaces in
-# preflight instead of a wall of exception.txt.
-RUNTIME_HOST_PATH_RAW="$(cfg runtime_info.input.agent.runtime_host_path)"
 AGENT_NAME_RAW="$(cfg runtime_info.input.agent.name)"
-case "$AGENT_NAME_RAW" in
-  custom-claude-code)
-    RUNTIME_MARKER="bin/claude" ; RUNTIME_EXECUTABLE="bin/claude" ; RUNTIME_IMG_SUBPATH="claude-code" ;;
-  custom-openhands-sdk)
-    RUNTIME_MARKER="runtime-env.sh" ; RUNTIME_EXECUTABLE="bin/python" ; RUNTIME_IMG_SUBPATH="oh-sdk" ;;
-  custom-opencode)
-    RUNTIME_MARKER="bin/opencode" ; RUNTIME_EXECUTABLE="bin/opencode" ; RUNTIME_IMG_SUBPATH="opencode" ;;
-  *)
-    RUNTIME_MARKER="" ; RUNTIME_EXECUTABLE="" ; RUNTIME_IMG_SUBPATH="" ;;
-esac
-if [[ -n "$RUNTIME_HOST_PATH_RAW" ]]; then
-  RUNTIME_HOST_PATH_ABS="$(abspath "$RUNTIME_HOST_PATH_RAW")"
-  EXTRACT_HINT="(extract with: CID=\$(docker create $value) && docker cp \"\$CID:/opt/custom-agent-runtime/${RUNTIME_IMG_SUBPATH:-<subpath>}\" $(dirname "$RUNTIME_HOST_PATH_RAW")/ && docker rm \"\$CID\" && echo '$value' > $RUNTIME_HOST_PATH_RAW/.source-image)"
-  if [[ ! -d "$RUNTIME_HOST_PATH_ABS" ]]; then
-    fail "agent.runtime_host_path does not exist: $RUNTIME_HOST_PATH_RAW $EXTRACT_HINT"
-  elif [[ -z "$(ls -A "$RUNTIME_HOST_PATH_ABS" 2>/dev/null)" ]]; then
-    fail "agent.runtime_host_path is empty: $RUNTIME_HOST_PATH_RAW $EXTRACT_HINT"
-  elif [[ -n "$RUNTIME_MARKER" && ! -e "$RUNTIME_HOST_PATH_ABS/$RUNTIME_MARKER" ]]; then
-    fail "agent.runtime_host_path missing $RUNTIME_MARKER: $RUNTIME_HOST_PATH_RAW (re-extract from $value)"
-  elif [[ -n "$RUNTIME_EXECUTABLE" && ! -x "$RUNTIME_HOST_PATH_ABS/$RUNTIME_EXECUTABLE" ]]; then
-    fail "agent.runtime_host_path missing executable $RUNTIME_EXECUTABLE: $RUNTIME_HOST_PATH_RAW (re-extract from $value)"
-  elif [[ -z "$RUNTIME_MARKER" ]]; then
-    warn "agent.runtime_host_path populated but no marker defined for agent.name=$AGENT_NAME_RAW; cannot verify contents"
+if [[ "$AGENT_NAME_RAW" == "host-python" ]]; then
+  IMPORT_PATH_RAW="$(cfg runtime_info.input.agent.import_path)"
+  if [[ -n "$IMPORT_PATH_RAW" ]]; then
+    ok "runtime_info.input.agent.import_path = $IMPORT_PATH_RAW (host-python agent; runtime_image/mount skipped)"
   else
-    ok "agent.runtime_host_path is populated ($RUNTIME_MARKER present, $RUNTIME_EXECUTABLE executable)"
-    # Marker presence alone can't detect a stale extraction after a
-    # runtime_image bump — compare the recorded source image when available.
-    RUNTIME_STAMP_FILE="$RUNTIME_HOST_PATH_ABS/.source-image"
-    if [[ -f "$RUNTIME_STAMP_FILE" ]]; then
-      RUNTIME_STAMP="$(head -n1 "$RUNTIME_STAMP_FILE" | tr -d '[:space:]')"
-      if [[ "$RUNTIME_STAMP" == "$value" ]]; then
-        ok "runtime extraction source matches runtime_image ($value)"
-      else
-        fail "runtime extraction is stale: extracted from '$RUNTIME_STAMP' but config wants '$value' — re-extract $EXTRACT_HINT"
-      fi
+    fail "runtime_info.input.agent.import_path is required when agent.name=host-python"
+  fi
+else
+  value="$(cfg runtime_info.input.agent.runtime_image)"
+  [[ -n "$value" ]] && ok "runtime_info.input.agent.runtime_image = $value" || fail "runtime_info.input.agent.runtime_image is required"
+
+  # When runtime_host_path is set, start.sh switches to a bind-mount of that
+  # host dir into the task container at container_runtime_root. If the dir is
+  # empty/missing, mount silently succeeds but the agent falls back to a
+  # `curl https://claude.ai/install.sh` (claude-code) or pip-install
+  # (openhands-sdk) step inside every task container, which generally 403s on
+  # isolated networks. Catch the empty-dir case here so it surfaces in
+  # preflight instead of a wall of exception.txt.
+  RUNTIME_HOST_PATH_RAW="$(cfg runtime_info.input.agent.runtime_host_path)"
+  case "$AGENT_NAME_RAW" in
+    custom-claude-code)
+      RUNTIME_MARKER="bin/claude" ; RUNTIME_EXECUTABLE="bin/claude" ; RUNTIME_IMG_SUBPATH="claude-code" ;;
+    custom-openhands-sdk)
+      RUNTIME_MARKER="runtime-env.sh" ; RUNTIME_EXECUTABLE="bin/python" ; RUNTIME_IMG_SUBPATH="oh-sdk" ;;
+    custom-opencode)
+      RUNTIME_MARKER="bin/opencode" ; RUNTIME_EXECUTABLE="bin/opencode" ; RUNTIME_IMG_SUBPATH="opencode" ;;
+    *)
+      RUNTIME_MARKER="" ; RUNTIME_EXECUTABLE="" ; RUNTIME_IMG_SUBPATH="" ;;
+  esac
+  if [[ -n "$RUNTIME_HOST_PATH_RAW" ]]; then
+    RUNTIME_HOST_PATH_ABS="$(abspath "$RUNTIME_HOST_PATH_RAW")"
+    EXTRACT_HINT="(extract with: CID=\$(docker create $value) && docker cp \"\$CID:/opt/custom-agent-runtime/${RUNTIME_IMG_SUBPATH:-<subpath>}\" $(dirname "$RUNTIME_HOST_PATH_RAW")/ && docker rm \"\$CID\" && echo '$value' > $RUNTIME_HOST_PATH_RAW/.source-image)"
+    if [[ ! -d "$RUNTIME_HOST_PATH_ABS" ]]; then
+      fail "agent.runtime_host_path does not exist: $RUNTIME_HOST_PATH_RAW $EXTRACT_HINT"
+    elif [[ -z "$(ls -A "$RUNTIME_HOST_PATH_ABS" 2>/dev/null)" ]]; then
+      fail "agent.runtime_host_path is empty: $RUNTIME_HOST_PATH_RAW $EXTRACT_HINT"
+    elif [[ -n "$RUNTIME_MARKER" && ! -e "$RUNTIME_HOST_PATH_ABS/$RUNTIME_MARKER" ]]; then
+      fail "agent.runtime_host_path missing $RUNTIME_MARKER: $RUNTIME_HOST_PATH_RAW (re-extract from $value)"
+    elif [[ -n "$RUNTIME_EXECUTABLE" && ! -x "$RUNTIME_HOST_PATH_ABS/$RUNTIME_EXECUTABLE" ]]; then
+      fail "agent.runtime_host_path missing executable $RUNTIME_EXECUTABLE: $RUNTIME_HOST_PATH_RAW (re-extract from $value)"
+    elif [[ -z "$RUNTIME_MARKER" ]]; then
+      warn "agent.runtime_host_path populated but no marker defined for agent.name=$AGENT_NAME_RAW; cannot verify contents"
     else
-      warn "runtime extraction source unknown (no .source-image stamp in $RUNTIME_HOST_PATH_RAW); if it was extracted from $value, record it: echo '$value' > $RUNTIME_HOST_PATH_RAW/.source-image — otherwise re-extract $EXTRACT_HINT"
+      ok "agent.runtime_host_path is populated ($RUNTIME_MARKER present, $RUNTIME_EXECUTABLE executable)"
+      # Marker presence alone can't detect a stale extraction after a
+      # runtime_image bump — compare the recorded source image when available.
+      RUNTIME_STAMP_FILE="$RUNTIME_HOST_PATH_ABS/.source-image"
+      if [[ -f "$RUNTIME_STAMP_FILE" ]]; then
+        RUNTIME_STAMP="$(head -n1 "$RUNTIME_STAMP_FILE" | tr -d '[:space:]')"
+        if [[ "$RUNTIME_STAMP" == "$value" ]]; then
+          ok "runtime extraction source matches runtime_image ($value)"
+        else
+          fail "runtime extraction is stale: extracted from '$RUNTIME_STAMP' but config wants '$value' — re-extract $EXTRACT_HINT"
+        fi
+      else
+        warn "runtime extraction source unknown (no .source-image stamp in $RUNTIME_HOST_PATH_RAW); if it was extracted from $value, record it: echo '$value' > $RUNTIME_HOST_PATH_RAW/.source-image — otherwise re-extract $EXTRACT_HINT"
+      fi
     fi
   fi
 fi

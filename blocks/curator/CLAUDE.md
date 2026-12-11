@@ -269,6 +269,161 @@ python scripts/extract_verified_tasks.py
 
 Reads `verifiable_tasks.txt` from each language, copies verified task directories to `artifacts/merged_swe_tasks/`.
 
+Optionally, build a stratified sub-pool for tracer rollouts (coverage-first selection by difficulty bin × language, per-repo floor, √-proportional quotas; `selection.count` in config.yaml, `null` = whole pool):
+
+```bash
+python3 scripts/select_stratified_tasks.py            # writes artifacts/stratified_swe_tasks/
+python3 scripts/select_stratified_tasks.py --count 120 --dry-run   # preview the coverage report
+```
+
+Tracer consumes it by setting `task_source.pool: stratified` in its config; its `task_source.stratified_dataset_dir` defaults to this block's `artifacts/stratified_swe_tasks`. Deterministic — re-running over an unchanged pool reproduces the same manifest.
+
+## RSI Loop (targeting + decontamination, default off)
+
+Curator is the actuation point of the RSI loop — evaluator feedback becomes
+next-run curation knobs here. Two default-off input
+groups arrive through conditional, `required: false` dependency edges (their
+optionality is the cycle-breaker that keeps `/root:run` dispatch deadlock-free):
+
+- **`runtime_info.input.targeting`** (`enabled: false` by default;
+  `directives_path` → evaluator's `artifacts/weakness/weakness_report.json`;
+  `min_tag_n: 20`, `noise_gate_multiplier: 2.0`,
+  `supply_satisfaction_threshold: 40`): `python3 scripts/apply_targeting.py`
+  turns a weakness report into `artifacts/targeting/directives_round_NNN.yaml`
+  — bounded per-language quota deltas (`languages.<lang>.params.max_verified_tasks`),
+  `pr_collection.filters` tweaks, and a skip-file reference for the **next**
+  run. It refuses to run while any prior verdict in
+  `artifacts/targeting/hypothesis_ledger.yaml` is still open, refuses
+  weak-but-already-supplied tags and sub-noise deltas, ranks survivors by
+  learning progress, and pre-registers the hypothesis before anything is
+  actuated. Directives reach `config.yaml` only through the
+  `/curator:create-tasks` agent gate: the agent audits the directives, the
+  user confirms, then the numbers are applied to the next-run config/profile
+  as a reviewable diff — the terminal-curator semantic-audit pattern.
+  - **What counts as supplied.** By default a tag is "already supplied" when
+    the pool holds `supply_satisfaction_threshold` tasks carrying it. That
+    could never fire on a real pool: a tag needs `min_tag_n` evaluated tasks,
+    the evaluated set is a sample of the pool, so any measured tag has far
+    more pool tasks than the threshold. With `targeting.supply_basis: sft` (or
+    `--supply-basis sft`) only tasks a round actually trained on count — the
+    instance list in the trainer's round receipt (`targeting.receipt_path`).
+    Without a receipt nothing is trained yet and every tag has zero supply.
+  - **A first round.** No earlier report means no delta. With
+    `targeting.allow_absolute_weakness: true` (or
+    `--allow-absolute-weakness`) the gate acts on weakness alone (still
+    sample-gated, supply-gated and weak-gated), weakest first. Both choices
+    are recorded in the pre-registered hypothesis (`actuation_basis`,
+    `supply_basis`).
+- **Actuation is mechanical.** Directives carry `target_tags`;
+  `python3 scripts/select_stratified_tasks.py --plan directives_round_NNN.yaml
+  --exclude-ids <eval split> --exclude-level repo --count N --out
+  artifacts/targeting/pool_round_NNN` builds the training pool toward them:
+  strata of a targeted language get `(1 + selection.target_boost)` times their
+  share and tasks carrying a target tag are taken first. `--bands` orders
+  candidates by Tracer's outcome bands (`selection.frontier_path`); a task
+  Tracer banded `invalid` (passed once without a repair to learn from) is left
+  out of every pool and named in the report (`frontier_bands.invalid_excluded`).
+  Tasks of the frozen evaluation split are never selected — at `task` level, or at
+  `repo` level, which also leaves out every other task of their repositories
+  (training on the repository an evaluation task comes from inflates the score
+  through familiarity alone). A configured split that cannot be read is an
+  error, never a silent skip.
+- **The verdict** (`--close-round --new-report`) records each target tag's
+  sample size on both sides (`n_baseline`, `n_closing`): a tag delta over a
+  few trials, or over two different task sets, should be visible as such.
+- **`runtime_info.input.decontam`** (`enabled: false` until the evaluator's
+  identity index exists; `benchmark_index` →
+  `../evaluator/artifacts/bench_identity/<base>.identity.json`):
+  `python3 scripts/decontam_check.py --index <benchmark_index> --stage pr_ids`
+  filters `artifacts/collected_prs/{lang}_pr_ids.txt` **before** `create`
+  (skips the expensive Docker Oracle/NOP minutes) and `--stage pool` scrubs
+  `verifiable_tasks.txt` post-hoc. Matching is identity-based (repo+PR exact →
+  patch-path Jaccard → test-file overlap → normalized patch hash), fail-closed
+  on a missing index; every hit lands in `artifacts/decontam/quarantine.yaml`
+  with its match basis and similarity, never a silent boolean. The durable
+  skip file uses `owner__repo-<PR>` task-ID lines (double underscore, bare PR
+  number, e.g. `owner__repo-101`) — the exact form
+  `legoflow-curator --skip-pr-files` actually matches: `cli.py` parses a task
+  id as `owner__repo-<PR>`, so a literal `owner__repo-pr-101` line would parse
+  its repo as `repo-pr` and never suppress anything. `owner/repo:pr-N` and
+  `owner__repo-pr-N` lines are accepted on input and normalized. Pool-stage
+hits are also pruned from the derived `merged_swe_tasks/` /
+`stratified_swe_tasks/` exports tracer consumes — re-running
+`extract_verified_tasks.py` alone can never purge them (its manifest is
+presence-derived); re-run `select_stratified_tasks.py` if the stratified pool
+is in use. The skip file is passed automatically by every
+`scripts/create_<lang>.sh` whenever it exists with content.
+
+`artifacts/targeting/` and `artifacts/decontam/` are loop memory: a local
+run record that is never committed. `scripts/clean.sh` keeps them in both
+modes, so `--all` cannot wipe the hypothesis history. (Only
+`artifacts/attach/manifest.json` and the repair ledger
+`artifacts/attach/image_repairs.json` are tracked.) Both groups stay
+disabled in the committed config; enable them per run profile only.
+
+## Images that keep the reference fix
+
+`import_legoflow_swe.py` skips a task whose image leaves the reference fix
+within the agent's reach: the repository's `.git` as the clone made it (HEAD is
+the fixed commit, so `git diff` prints the fix reversed), the buggy tree
+committed on top of it, or a copy of `bug.patch` among the files.
+`image_layout` in `scripts/sft_record_provenance.py` at the repository root
+reads which from the Dockerfile. The first attach came before that check and
+let 69 such tasks in (66, 2 and 1).
+
+`scripts/repair_leaky_images.py` repairs them and leaves the pool alone until
+the repair is validated:
+
+1. `stage --pool <pool> --out <copies>` writes a repaired copy of every such
+   task, with `RUN rm -rf <repository>/.git` appended after the last step, the
+   line most images already have, and any leftover copy of `bug.patch` removed.
+   `--recipe re-init` commits the buggy tree instead, for a task whose tests
+   need a repository, and gives the new repository to whoever owns its
+   directory, as the clone was. The report `repairs.json` lists every task
+   looked at.
+2. Validate the copies with Harbor's `oracle` and `nop` agents (reward 1 and
+   reward 0, as in Step 3). Those two rewards show that the task is still
+   valid, not that the fix can no longer be read.
+3. List what each repaired image holds with the inventory agent,
+   `scripts/image_inventory_agent.py`:
+   `PYTHONPATH=scripts harbor run --path <copies> --agent-import-path image_inventory_agent:InventoryAgent --disable-verification --jobs-dir <dir>`.
+   Run in a container built from the image, it changes nothing: it lists every
+   git store with what is in it, the patch remnants, the touched files that
+   hold a line the reference change adds, the added files that are already
+   there, and the files outside the repository that hold two or more of its
+   lines. For every git store it says which of the task's fixed commits it
+   holds (the 40-hex ids its Dockerfile fetches) and whether one of its
+   remotes is the task's own repository. A dependency's repository (a cargo
+   or uv cache, a meson subproject, a vendored library) holds a history of
+   its own and is listed without being a finding. The listing is the trial's
+   `agent/inventory.txt`.
+4. `apply --stage <copies> --pool <pool> [--pool <merged pool>] --oracle-jobs
+   <dir> --nop-jobs <dir> --harbor <harbor> --inventory-jobs <dir> --ledger
+   <file>` copies a staged Dockerfile into each pool only for a task that got
+   both rewards; whose trials recorded, as Harbor's checksum of the task, the
+   very task directory about to be applied (`--harbor`); whose listing found
+   the repository Harbor makes at the start of a trial (it captures an agent's
+   patch against that one) and no store holding one of the task's fixed
+   commits, no store of the task's own repository besides it, and no patch
+   remnant (`--inventory-jobs`); and whose pool still holds the bytes
+   that were staged. Everything else is refused with its reason, and the ledger records
+   both, with what else the listing found. `--dry-run` shows the decisions and
+   writes nothing. Without `--harbor` only the Dockerfile's own hash is
+   compared with the report. Pass each platform's job directories to a run of
+   its own: an image that builds under `linux/amd64` only is validated there.
+   A job directory may hold several runs of one agent, which is what a stopped
+   and resumed pass leaves (`scripts/harbor_trials.py` reads them).
+
+A task whose repaired image fails a check stays as it was. A listing that
+finds no repository at all means Harbor could not make its baseline in the
+image: it adds the whole tree under a limit of 120 s, and a trial in such an
+image could not capture an agent's patch. The task is refused, and takes
+`--recipe re-init`, which makes the repository while the image is built. The Tracer's
+record admission still refuses a pass that took the fix from it. What an image
+compiled from the fixed source before `bug.patch` was applied, and any copy of
+the fixed tests or sources it keeps, is not removed by this tool; a listing
+shows the second, as a sign and not as a proof.
+
 ## Downstream Agent Interface
 
 Downstream agents consume verified SWE tasks for trajectory inference. The **authoritative consumer contract** is the manifest file:
@@ -281,6 +436,7 @@ Two interfaces are supported:
 
 1. **In-place** (recommended): consumer reads tasks directly from `artifacts/swe_tasks/{lang}-cc/<task_id>/`, gated by entries in `verifiable_tasks.txt`. tracer uses this path.
 2. **Merged**: run `python scripts/extract_verified_tasks.py` to materialize a flat `artifacts/merged_swe_tasks/` directory containing only verified tasks.
+3. **Stratified**: run `python3 scripts/select_stratified_tasks.py` to materialize `artifacts/stratified_swe_tasks/` — a deterministic, coverage-first sub-pool (one symlink per selected task + its own `verifiable_tasks.txt` + `selection_report.json`), selected by difficulty bin × language strata with a per-repo floor and √-proportional quotas. Tracer opts in via `task_source.pool: stratified`.
 
 Each task directory contains:
 - `instruction.md` — problem description (input to the solving agent)
@@ -300,6 +456,7 @@ artifacts/
   collected_prs/      # PR ID lists (input to legoflow-curator create)
   swe_tasks/          # Generated SWE tasks per language ({lang}-cc/)
   merged_swe_tasks/   # Optional flat verified-task export
+  stratified_swe_tasks/  # Optional stratified sub-pool (symlinks + own manifest + selection_report.json)
   logs/               # Per-language create logs
 ```
 
@@ -311,6 +468,11 @@ artifacts/
 | `artifacts/swe_tasks/{lang}-cc/verifiable_tasks.txt` | Authoritative manifest of validated task IDs per language. Consumers (e.g. tracer) must filter by this file. |
 | `artifacts/swe_tasks/{lang}-cc/.legoflow-curator-create-batch/` | Per-batch state JSON used by `legoflow-curator create` for resume/dedup. |
 | `scripts/extract_verified_tasks.py` | Optional: merges all verified tasks into a flat `artifacts/merged_swe_tasks/` directory. |
+| `scripts/select_stratified_tasks.py` | Optional: writes a deterministic stratified sub-pool `artifacts/stratified_swe_tasks/` (difficulty bin × language strata, per-repo floor, √ quotas; knob `runtime_info.input.selection.count`). |
+| `scripts/repair_leaky_images.py` | Repairs task images that keep the reference fix in reach: `stage` repaired copies, validate with Oracle/NOP, `apply` the ones that passed (see *Images that keep the reference fix*). |
+| `scripts/image_inventory_agent.py` | A Harbor agent that lists what a task image holds of the task's history and of the reference change; `read_listing` reads a listing back. |
+| `scripts/harbor_trials.py` | Reads Harbor's trial records strictly (reward, agent, exception, exit code, task checksum) and computes Harbor's checksum of a task. |
+| `artifacts/attach/image_repairs.json` | Ledger of every `apply` run: per task the rewards, the decision and the Dockerfile hashes before and after. |
 
 ## Coding Standards
 
@@ -321,13 +483,14 @@ artifacts/
 
 ## Per-Language Parameters
 
-`config.yaml -> runtime_info.input.languages.<lang>.params` holds three knobs per language:
+`config.yaml -> runtime_info.input.languages.<lang>.params` holds four knobs per language:
 
 | Field | Meaning |
 |---|---|
 | `timeout` | per-task overall timeout (seconds) |
 | `cc_timeout` | Claude Code SDK session timeout (seconds) |
 | `n_concurrent` | concurrent task workers |
+| `min_source_files` | yield/difficulty tradeoff passed as `--min-source-files` (default `2`; the knob targeting directives adjust) |
 
 `scripts/create_<lang>.sh` reads these via `scripts/read_params.py` before launching `legoflow-curator create`. Edit them in `config.yaml`; no auto-tuning is performed.
 The all-language launcher honors `enabled`; set it to `false` to drop a

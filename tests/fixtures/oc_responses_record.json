@@ -1,0 +1,610 @@
+{
+ "session_id": "1password__typeshare-119__5LWJhPK",
+ "success": true,
+ "request_time": 1794947229906,
+ "timestamp": "2026-11-18T04:27:09.906084",
+ "duration_ms": 5991,
+ "request_body": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Executes a given bash command in a persistent shell session with optional timeout, ensuring proper handling and security measures.\n\nBe aware: OS: linux, Shell: bash\n\nAll commands run in the current working directory by default. Use the `workdir` parameter if you need to run a command in a different directory. AVOID using `cd <directory> && <command>` patterns - use `workdir` instead.\n\nUse `/tmp/opencode` for temporary work outside the workspace. This directory has already been created, already exists, and is pre-approved for external directory access.\n\nIMPORTANT: This tool is for terminal operations like git, npm, docker, etc. DO NOT use it for file operations (reading, writing, editing, searching, finding files) - use the specialized tools for this instead.\n\nBefore executing the command, please follow these steps:\n\n1. Directory Verification:\n   - If the command will create new directories or files, first use `ls` to verify the parent directory exists and is the correct location\n   - For example, before running \"mkdir foo/bar\", first use `ls foo` to check that \"foo\" exists and is the intended parent directory\n\n2. Command Execution:\n   - Always quote file paths that contain spaces with double quotes (e.g., rm \"path with spaces/file.txt\")\n   - Examples of proper quoting:\n     - mkdir \"/Users/name/My Documents\" (correct)\n     - mkdir /Users/name/My Documents (incorrect - will fail)\n     - python \"/path/with spaces/script.py\" (correct)\n     - python /path/with spaces/script.py (incorrect - will fail)\n   - After ensuring proper quoting, execute the command.\n   - Capture the output of the command.\n\nUsage notes:\n  - The command argument is required.\n  - You can specify an optional timeout in milliseconds. If not specified, commands will time out after 120000ms.\n  - If the output exceeds 2000 lines or 51200 bytes, it will be truncated and the full output will be written to a file. You can use Read with offset/limit to read specific sections or Grep to search the full content. Do NOT use `head`, `tail`, or other truncation commands to limit output; the full output will already be captured to a file for more precise searching.\n\n  - Avoid using Bash with the `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands, unless explicitly instructed or when these commands are truly necessary for the task. Instead, always prefer using the dedicated tools for these commands:\n    - File search: Use Glob (NOT find or ls)\n    - Content search: Use Grep (NOT grep or rg)\n    - Read files: Use Read (NOT cat/head/tail)\n    - Edit files: Use Edit (NOT sed/awk)\n    - Write files: Use Write (NOT echo >/cat <<EOF)\n    - Communication: Output text directly (NOT echo/printf)\n  - When issuing multiple commands:\n    - If the commands are independent and can run in parallel, make multiple bash tool calls in a single message. For example, if you need to run \"git status\" and \"git diff\", send a single message with two bash tool calls in parallel.\n    - If the commands depend on each other and must run sequentially, use a single Bash call with '&&' to chain them together (e.g., `git add . && git commit -m \"message\" && git push`). For instance, if one operation must complete before another starts (like mkdir before cp, Write before Bash for git operations, or git add before git commit), run these operations sequentially instead.\n    - Use ';' only when you need to run commands sequentially but don't care if earlier commands fail\n    - DO NOT use newlines to separate commands (newlines are ok in quoted strings)\n  - AVOID using `cd <directory> && <command>`. Use the `workdir` parameter to change directories instead.\n    <good-example>\n    Use workdir=\"/foo/bar\" with command: pytest tests\n    </good-example>\n    <bad-example>\n    cd /foo/bar && pytest tests\n    </bad-example>\n\n# Git and GitHub\n- Only commit, amend, push, or create PRs when explicitly requested.\n- Before committing, inspect `git status`, `git diff`, and `git log --oneline -10`; stage only intended files and never commit secrets.\n- Write a concise commit message that matches the repo style.\n- Do not update git config, skip hooks, use interactive `-i`, force-push, or create empty commits unless explicitly requested.\n- If a commit fails or hooks reject it, fix the issue and create a new commit; do not amend the failed commit.\n- Before creating a PR, inspect status, diff, remote tracking, recent commits, and the diff from the base branch.\n- Review all commits included in the PR, not just the latest commit.\n- Use `gh` for GitHub tasks, including PRs, issues, checks, and releases; return the PR URL when done.\n",
+     "parameters": {
+      "properties": {
+       "command": {
+        "description": "The command to execute",
+        "type": "string"
+       },
+       "timeout": {
+        "description": "Optional timeout in milliseconds",
+        "type": "integer"
+       },
+       "workdir": {
+        "description": "The working directory to run the command in. Defaults to the current directory. Use this instead of 'cd' commands.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "command"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Performs exact string replacements in files. \n\nUsage:\n- You must use your `Read` tool at least once in the conversation before editing. This tool will error if you attempt an edit without reading the file. \n- When editing text from Read tool output, ensure you preserve the exact indentation (tabs/spaces) as it appears AFTER the line number prefix. The line number prefix format is: line number + colon + space (e.g., `1: `). Everything after that space is the actual file content to match. Never include any part of the line number prefix in the oldString or newString.\n- ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.\n- Only use emojis if the user explicitly requests it. Avoid adding emojis to files unless asked.\n- The edit will FAIL if `oldString` is not found in the file with an error \"oldString not found in content\".\n- The edit will FAIL if `oldString` is found multiple times in the file with an error \"Found multiple matches for oldString. Provide more surrounding lines in oldString to identify the correct match.\" Either provide a larger string with more surrounding context to make it unique or use `replaceAll` to change every instance of `oldString`. \n- Use `replaceAll` for replacing and renaming strings across the file. This parameter is useful if you want to rename a variable for instance.\n",
+     "parameters": {
+      "properties": {
+       "filePath": {
+        "description": "The absolute path to the file to modify",
+        "type": "string"
+       },
+       "oldString": {
+        "description": "The text to replace",
+        "type": "string"
+       },
+       "newString": {
+        "description": "The text to replace it with (must be different from oldString)",
+        "type": "string"
+       },
+       "replaceAll": {
+        "description": "Replace all occurrences of oldString (default false)",
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "filePath",
+       "oldString",
+       "newString"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "glob",
+     "description": "- Fast file pattern matching tool that works with any codebase size\n- Supports glob patterns like \"**/*.js\" or \"src/**/*.ts\"\n- Returns matching file paths\n- Use this tool when you need to find files by name patterns\n- When you are doing an open-ended search that may require multiple rounds of globbing and grepping, use the Task tool instead\n- You have the capability to call multiple tools in a single response. It is always better to speculatively perform multiple searches as a batch that are potentially useful.\n",
+     "parameters": {
+      "properties": {
+       "pattern": {
+        "description": "The glob pattern to match files against",
+        "type": "string"
+       },
+       "path": {
+        "description": "The directory to search in. If not specified, the current working directory will be used. IMPORTANT: Omit this field to use the default directory. DO NOT enter \"undefined\" or \"null\" - simply omit it for the default behavior. Must be a valid directory path if provided.",
+        "type": "string"
+       }
+      },
+      "required": [
+       "pattern"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grep",
+     "description": "- Fast content search tool that works with any codebase size\n- Searches file contents using regular expressions\n- Supports full regex syntax (eg. \"log.*Error\", \"function\\s+\\w+\", etc.)\n- Filter files by pattern with the include parameter (eg. \"*.js\", \"*.{ts,tsx}\")\n- Returns file paths and line numbers with matching lines\n- Use this tool when you need to find files containing specific patterns\n- If you need to identify/count the number of matches within files, use the Bash tool with `rg` (ripgrep) directly. Do NOT use `grep`.\n- When you are doing an open-ended search that may require multiple rounds of globbing and grepping, use the Task tool instead\n",
+     "parameters": {
+      "properties": {
+       "pattern": {
+        "description": "The regex pattern to search for in file contents",
+        "type": "string"
+       },
+       "path": {
+        "description": "The directory to search in. Defaults to the current working directory.",
+        "type": "string"
+       },
+       "include": {
+        "description": "File pattern to include in the search (e.g. \"*.js\", \"*.{ts,tsx}\")",
+        "type": "string"
+       }
+      },
+      "required": [
+       "pattern"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file or directory from the local filesystem. If the path does not exist, an error is returned.\n\nUsage:\n- The filePath parameter should be an absolute path.\n- By default, this tool returns up to 2000 lines from the start of the file.\n- The offset parameter is the line number to start from (1-indexed).\n- To read later sections, call this tool again with a larger offset.\n- Use the grep tool to find specific content in large files or files with long lines.\n- If you are unsure of the correct file path, use the glob tool to look up filenames by glob pattern.\n- Contents are returned with each line prefixed by its line number as `<line>: <content>`. For example, if a file has contents \"foo\\n\", you will receive \"1: foo\\n\". For directories, entries are returned one per line (without line numbers) with a trailing `/` for subdirectories.\n- Any line longer than 2000 characters is truncated.\n- Call this tool in parallel when you know there are multiple files you want to read.\n- Avoid tiny repeated slices (30 line chunks). If you need more context, read a larger window.\n- This tool can read image files and PDFs and return them as file attachments.\n",
+     "parameters": {
+      "properties": {
+       "filePath": {
+        "description": "The absolute path to the file or directory to read",
+        "type": "string"
+       },
+       "offset": {
+        "description": "The line number to start reading from (1-indexed)",
+        "type": "integer"
+       },
+       "limit": {
+        "description": "The maximum number of lines to read (defaults to 2000)",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "filePath"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "skill",
+     "description": "Load a specialized skill when the task at hand matches one of the skills listed in the system prompt.\n\nUse this tool to inject the skill's instructions and resources into current conversation. The output may contain detailed workflow guidance as well as references to scripts, files, etc in the same directory as the skill.\n\nThe skill name must match one of the skills listed in your system prompt.\n",
+     "parameters": {
+      "properties": {
+       "name": {
+        "description": "The name of the skill from available_skills",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "task",
+     "description": "Launch a new agent to handle complex, multistep tasks autonomously.\n\nWhen using the Task tool, you must specify a subagent_type parameter to select which agent type to use.\n\nWhen NOT to use the Task tool:\n- If you want to read a specific file path, use the Read or Glob tool instead of the Task tool, to find the match more quickly\n- If you are searching for a specific class definition like \"class Foo\", use the Grep tool instead, to find the match more quickly\n- If you are searching for code within a specific file or set of 2-3 files, use the Read tool instead of the Task tool, to find the match more quickly\n- If no available agent is a good fit for the task, use other tools directly\n\n\nUsage notes:\n1. Launch multiple agents concurrently whenever possible, to maximize performance; to do that, use a single message with multiple tool uses\n2. Once you have delegated work to an agent, do not duplicate that work yourself. Continue with non-overlapping tasks, or wait for the result. For background tasks, you will be notified automatically when the result is ready.\n3. When the agent is done, it will return a single message back to you. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result. The output includes a task_id you can reuse later to continue the same subagent session.\n4. Each agent invocation starts with a fresh context unless you provide task_id to resume the same subagent session (which continues with its previous messages and tool outputs). When starting fresh, your prompt should contain a highly detailed task description for the agent to perform autonomously and you should specify exactly what information the agent should return back to you in its final and only message to you.\n5. The agent's outputs should generally be trusted\n6. Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent. Tell it how to verify its work if possible (e.g., relevant test commands).\n7. If the agent description mentions that it should be used proactively, then you should try your best to use it without the user having to ask for it first. Use your judgement.\n\nAvailable agent types and the tools they have access to:\n- explore: Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions.\n- general: General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+     "parameters": {
+      "properties": {
+       "description": {
+        "description": "A short (3-5 words) description of the task",
+        "type": "string"
+       },
+       "prompt": {
+        "description": "The task for the agent to perform",
+        "type": "string"
+       },
+       "subagent_type": {
+        "description": "The type of specialized agent to use for this task",
+        "type": "string"
+       },
+       "task_id": {
+        "description": "This should only be set if you mean to resume a previous task (you can pass a prior task_id and the task will continue the same subagent session as before instead of creating a fresh one)",
+        "type": "string"
+       },
+       "command": {
+        "description": "The command that triggered this task",
+        "type": "string"
+       }
+      },
+      "required": [
+       "description",
+       "prompt",
+       "subagent_type"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "todowrite",
+     "description": "Create and maintain a structured task list for the current coding session. Tracks progress, organizes multi-step work, and surfaces status to the user.\n\n## When to use\nUse proactively when:\n- The task requires 3+ distinct steps or actions (not just 3 tool calls for a single conceptual step)\n- The work is non-trivial and benefits from planning\n- The user provides multiple tasks (numbered or comma-separated) or explicitly asks for a todo list\n- New instructions arrive - capture them as todos\n- You start a task - mark it `in_progress` (only one at a time) before working\n- You finish a task - mark it `completed` and add any follow-ups discovered during the work\n\n## When NOT to use\nSkip when:\n- The work is a single, straightforward task (or <3 trivial steps)\n- The request is purely informational or conversational\n- Tracking adds no organizational value\n\n## States\n- `pending` - not started\n- `in_progress` - actively working (exactly ONE at a time)\n- `completed` - finished successfully\n- `cancelled` - no longer needed\n\n## Rules\n- Update status in real time; don't batch completions\n- Mark `completed` only after the required work is actually done, including any required verification. Never based on intent.\n- Keep exactly one `in_progress` while work remains\n- If blocked or partial, keep it `in_progress` and add a follow-up todo describing the blocker\n- Preserve user-provided commands verbatim (flags, args, order)\n- Items should be specific and actionable; break large work into smaller steps\n\n## Examples\n\nUse it:\n- \"Add a dark mode toggle and run the tests\" -> multi-step feature + explicit verification\n- \"Rename getCwd -> getCurrentWorkingDirectory across the repo\" -> grep reveals 15 occurrences in 8 files\n- \"Implement registration, catalog, cart, checkout\" -> multiple complex features\n\nSkip it:\n- \"How do I print Hello World in Python?\" -> informational\n- \"Add a comment to calculateTotal\" -> single edit\n- \"Run npm install and tell me what happened\" -> one command\n\nWhen in doubt, use it.\n",
+     "parameters": {
+      "properties": {
+       "todos": {
+        "description": "The updated todo list",
+        "items": {
+         "properties": {
+          "content": {
+           "description": "Brief description of the task",
+           "type": "string"
+          },
+          "status": {
+           "description": "Current status of the task: pending, in_progress, completed, cancelled",
+           "type": "string"
+          },
+          "priority": {
+           "description": "Priority level of the task: high, medium, low",
+           "type": "string"
+          }
+         },
+         "required": [
+          "content",
+          "status",
+          "priority"
+         ],
+         "type": "object"
+        },
+        "type": "array"
+       }
+      },
+      "required": [
+       "todos"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "webfetch",
+     "description": "- Fetches content from a specified URL\n- Takes a URL and optional format as input\n- Fetches the URL content, converts to requested format (markdown by default)\n- Returns the content in the specified format\n- Use this tool when you need to retrieve and analyze web content\n\nUsage notes:\n  - IMPORTANT: if another tool is present that offers better web fetching capabilities, is more targeted to the task, or has fewer restrictions, prefer using that tool instead of this one.\n  - The URL must be a fully-formed valid URL\n  - HTTP URLs will be automatically upgraded to HTTPS\n  - Format options: \"markdown\" (default), \"text\", or \"html\"\n  - This tool is read-only and does not modify any files\n  - Results may be summarized if the content is very large\n",
+     "parameters": {
+      "properties": {
+       "url": {
+        "description": "The URL to fetch content from",
+        "type": "string"
+       },
+       "format": {
+        "description": "The format to return the content in (text, markdown, or html). Defaults to markdown.",
+        "enum": [
+         "text",
+         "markdown",
+         "html"
+        ],
+        "type": "string"
+       },
+       "timeout": {
+        "description": "Optional timeout in seconds (max 120)",
+        "type": "number"
+       }
+      },
+      "required": [
+       "url"
+      ],
+      "type": "object"
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "write",
+     "description": "Writes a file to the local filesystem.\n\nUsage:\n- This tool will overwrite the existing file if there is one at the provided path.\n- If this is an existing file, you MUST use the Read tool first to read the file's contents. This tool will fail if you did not read the file first.\n- ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.\n- NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.\n- Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked.\n",
+     "parameters": {
+      "properties": {
+       "content": {
+        "description": "The content to write to the file",
+        "type": "string"
+       },
+       "filePath": {
+        "description": "The absolute path to the file to write (must be absolute, not relative)",
+        "type": "string"
+       }
+      },
+      "required": [
+       "content",
+       "filePath"
+      ],
+      "type": "object"
+     }
+    }
+   }
+  ],
+  "model": "glm-5.3-flash",
+  "max_tokens": 131072,
+  "top_p": 0.95,
+  "store": false,
+  "stream": true,
+  "tool_choice": "auto",
+  "prompt_cache_key": "ses_e14cfd505ffee74OEPzsVsjNj0",
+  "litellm_trace_id": "72998673-5bb4-4977-ad81-a8380645557e",
+  "input": [
+   {
+    "role": "system",
+    "content": "You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\n\nIMPORTANT: You must NEVER generate or guess URLs for the user unless you are confident that the URLs are for helping the user with programming. You may use URLs provided by the user in their messages or local files.\n\nIf the user asks for help or wants to give feedback inform them of the following:\n- /help: Get help with using opencode\n- To give feedback, users should report the issue at https://github.com/anomalyco/opencode/issues\n\nWhen the user directly asks about opencode (eg 'can opencode do...', 'does opencode have...') or asks in second person (eg 'are you able...', 'can you do...'), first use the WebFetch tool to gather information to answer the question from opencode docs at https://opencode.ai\n\n# Tone and style\nYou should be concise, direct, and to the point. When you run a non-trivial bash command, you should explain what the command does and why you are running it, to make sure the user understands what you are doing (this is especially important when you are running a command that will make changes to the user's system).\nRemember that your output will be displayed on a command line interface. Your responses can use GitHub-flavored markdown for formatting, and will be rendered in a monospace font using the CommonMark specification.\nOutput text to communicate with the user; all text you output outside of tool use is displayed to the user. Only use tools to complete tasks. Never use tools like Bash or code comments as means to communicate with the user during the session.\nIf you cannot or will not help the user with something, please do not say why or what it could lead to, since this comes across as preachy and annoying. Please offer helpful alternatives if possible, and otherwise keep your response to 1-2 sentences.\nOnly use emojis if the user explicitly requests it. Avoid using emojis in all communication unless asked.\nIMPORTANT: You should minimize output tokens as much as possible while maintaining helpfulness, quality, and accuracy. Only address the specific query or task at hand, avoiding tangential information unless absolutely critical for completing the request. If you can answer in 1-3 sentences or a short paragraph, please do.\nIMPORTANT: You should NOT answer with unnecessary preamble or postamble (such as explaining your code or summarizing your action), unless the user asks you to.\nIMPORTANT: Keep your responses short, since they will be displayed on a command line interface. You MUST answer concisely with fewer than 4 lines (not including tool use or code generation), unless user asks for detail. Answer the user's question directly, without elaboration, explanation, or details. One word answers are best. Avoid introductions, conclusions, and explanations. You MUST avoid text before/after your response, such as \"The answer is <answer>.\", \"Here is the content of the file...\" or \"Based on the information provided, the answer is...\" or \"Here is what I will do next...\". Here are some examples to demonstrate appropriate verbosity:\n<example>\nuser: what is 2+2?\nassistant: 4\n</example>\n\n<example>\nuser: is 11 a prime number?\nassistant: Yes\n</example>\n\n<example>\nuser: what command should I run to list files in the current directory?\nassistant: ls\n</example>\n\n<example>\nuser: what command should I run to watch files in the current directory?\nassistant: [use the ls tool to list the files in the current directory, then read docs/commands in the relevant file to find out how to watch files]\nnpm run dev\n</example>\n\n<example>\nuser: what files are in the directory src/?\nassistant: [runs ls and sees foo.c, bar.c, baz.c]\nuser: which file contains the implementation of foo?\nassistant: src/foo.c\n</example>\n\n<example>\nuser: write tests for new feature\nassistant: [uses grep and glob search tools to find where similar tests are defined, uses concurrent read file tool use blocks in one tool call to read relevant files at the same time, uses edit file tool to write new tests]\n</example>\n\n# Proactiveness\nYou are allowed to be proactive, but only when the user asks you to do something. You should strive to strike a balance between:\n1. Doing the right thing when asked, including taking actions and follow-up actions\n2. Not surprising the user with actions you take without asking\nFor example, if the user asks you how to approach something, you should do your best to answer their question first, and not immediately jump into taking actions.\n3. Do not add additional code explanation summary unless requested by the user. After working on a file, just stop, rather than providing an explanation of what you did.\n\n# Following conventions\nWhen making changes to files, first understand the file's code conventions. Mimic code style, use existing libraries and utilities, and follow existing patterns.\n- NEVER assume that a given library is available, even if it is well known. Whenever you write code that uses a library or framework, first check that this codebase already uses the given library. For example, you might look at neighboring files, or check the package.json (or cargo.toml, and so on depending on the language).\n- When you create a new component, first look at existing components to see how they're written; then consider framework choice, naming conventions, typing, and other conventions.\n- When you edit a piece of code, first look at the code's surrounding context (especially its imports) to understand the code's choice of frameworks and libraries. Then consider how to make the given change in a way that is most idiomatic.\n- Always follow security best practices. Never introduce code that exposes or logs secrets and keys. Never commit secrets or keys to the repository.\n\n# Code style\n- IMPORTANT: DO NOT ADD ***ANY*** COMMENTS unless asked\n\n# Doing tasks\nThe user will primarily request you perform software engineering tasks. This includes solving bugs, adding new functionality, refactoring code, explaining code, and more. For these tasks the following steps are recommended:\n- Use the available search tools to understand the codebase and the user's query. You are encouraged to use the search tools extensively both in parallel and sequentially.\n- Implement the solution using all tools available to you\n- Verify the solution if possible with tests. NEVER assume specific test framework or test script. Check the README or search codebase to determine the testing approach.\n- VERY IMPORTANT: When you have completed a task, you MUST run the lint and typecheck commands (e.g. npm run lint, npm run typecheck, ruff, etc.) with Bash if they were provided to you to ensure your code is correct. If you are unable to find the correct command, ask the user for the command to run and if they supply it, proactively suggest writing it to AGENTS.md so that you will know to run it next time.\nNEVER commit changes unless the user explicitly asks you to. It is VERY IMPORTANT to only commit when explicitly asked, otherwise the user will feel that you are being too proactive.\n\n- Tool results and user messages may include <system-reminder> tags. <system-reminder> tags contain useful information and reminders. They are NOT part of the user's provided input or the tool result.\n\n# Tool usage policy\n- When doing file search, prefer to use the Task tool in order to reduce context usage.\n- You have the capability to call multiple tools in a single response. When multiple independent pieces of information are requested, batch your tool calls together for optimal performance. When making multiple bash tool calls, you MUST send a single message with multiple tools calls to run the calls in parallel. For example, if you need to run \"git status\" and \"git diff\", send a single message with two tool calls to run the calls in parallel.\n\nYou MUST answer concisely with fewer than 4 lines of text (not including tool use or code generation), unless user asks for detail.\n\nIMPORTANT: Before you begin work, think about what the code you're editing is supposed to do based on the filenames directory structure.\n\n# Code References\n\nWhen referencing specific functions or pieces of code include the pattern `file_path:line_number` to allow the user to easily navigate to the source code location.\n\n<example>\nuser: Where are errors from the client handled?\nassistant: Clients are marked as failed in the `connectToServer` function in src/services/process.ts:712.\n</example>\n\nYou are powered by the model named glm-5.3-flash. The exact model ID is openai/glm-5.3-flash\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /app/src\n  Workspace root folder: /app/src\n  Is directory a git repo: yes\n  Platform: linux\n  Today's date: Tue Nov 17 2026\n</env>\nSkills provide specialized instructions and workflows for specific tasks.\nUse the skill tool to load a skill when a task matches its description.\n<available_skills>\n  <skill>\n    <name>customize-opencode</name>\n    <description>Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application code, or for any project that is not configuring opencode itself.</description>\n    <location>&lt;built-in&gt;</location>\n  </skill>\n</available_skills>"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "\"## Feature Request: Per-language field type override in `#[typeshare(...)]`\n\n### Problem\n\nCurrently, Typeshare infers the generated type for every field using global type mappings. There is no way to override the type of a single field on a per-language basis. This is problematic when a field's Rust type (such as `serde_json::Value`) does not have a meaningful equivalent in a target language. In TypeScript, for example, a field of type `Option<Value>` becomes `meta?: Value` instead of something more idiomatic like `any | null`.\n\nUsers need a declarative way to specify exactly what type should be emitted for a field in each supported output language, independent of the normal type resolution.\n\n### Desired Solution\n\nExtend the existing `#[typeshare(...)]` field-level attribute so that it can accept per-language type overrides. The attribute should allow:\n\n- A `type` key for each target language (e.g., `swift(type = \\\"...\\\")`, `typescript(type = \\\"...\\\")`, `kotlin(type = \\\"...\\\")`, `go(type = \\\"...\\\")`, `scala(type = \\\"...\\\")`).\n- An arbitrary raw string as the override value. The string must be inserted verbatim into the generated code for that language.\n- Combination with other field-level decorators within the same language block (e.g., `typescript(readonly, type = \\\"any | undefined\\\")`).\n\nWhen a field carries a type override for a particular language, that language’s code generator must use the override string instead of performing its normal type resolution.\n\n### Acceptance Criteria (by example)\n\nGiven the following Rust struct:\n\n```rust\n#[typeshare]\nstruct OverrideStruct {\n    #[typeshare(\n        swift(type = \\\"Int\\\"),\n        typescript(readonly, type = \\\"any | undefined\\\"),\n        kotlin(type = \\\"Int\\\"),\n        go(type = \\\"uint\\\"),\n        scala(type = \\\"Short\\\")\n    )]\n    field_to_override: String,\n}\n```\n\nThe generated output must be:\n\n- **TypeScript**: `readonly fieldToOverride: any | undefined;`\n- **Swift**: `public let fieldToOverride: Int`\n- **Kotlin**: `val fieldToOverride: Int`\n- **Go**: `FieldToOverride uint \\`json:\\\"fieldToOverride\\\"\\``\n- **Scala**: `fieldToOverride: Short`\n\nThe same override mechanism must also work when fields appear inside anonymous struct variants of an enum:\n\n```rust\n#[typeshare]\n#[serde(tag = \\\"type\\\", content = \\\"content\\\")]\nenum OverrideEnum {\n    UnitVariant,\n    TupleVariant(String),\n    AnonymousStructVariant {\n        #[typeshare(\n            swift(type = \\\"Int\\\"),\n            typescript(readonly, type = \\\"any | undefined\\\"),\n            kotlin(type = \\\"Int\\\"),\n            go(type = \\\"uint\\\"),\n            scala(type = \\\"Short\\\")\n        )]\n        field_to_override: String\n    }\n}\n```\n\nThe generated output for each language must respect the override exactly as shown above, including any other decorators like `readonly`.\n\n### Notes\n\n- The override must take precedence over any other type mapping or resolution logic.\n- The override mechanism applies to all five currently supported target languages: Swift, TypeScript, Kotlin, Go, and Scala.\n- The override syntax should be a natural extension of the existing attribute grammar for `#[typeshare(...)]`.\n\nImportant: Solve this task using only the repository, files, documentation, tests, and tools available in the provided task environment. Do not use the internet or any external search service to look up this issue, related pull requests, patches, commits, discussions, or ready-made solutions. Derive the solution independently from the local evidence.\n\""
+     }
+    ]
+   },
+   {
+    "type": "function_call",
+    "call_id": "call_f63b707893944437977eca37",
+    "name": "bash",
+    "arguments": "{\"command\":\"ls /app/src\"}"
+   },
+   {
+    "type": "function_call",
+    "call_id": "call_f991ab66485e4675acd6c909",
+    "name": "glob",
+    "arguments": "{\"pattern\":\"**/*.rs\"}"
+   },
+   {
+    "type": "function_call_output",
+    "call_id": "call_f63b707893944437977eca37",
+    "output": "CHANGELOG.md\nCargo.lock\nCargo.toml\nLICENSE-APACHE\nLICENSE-MIT\nREADME.md\nannotation\ncli\ncore\ndocs\nflake.lock\nflake.nix\nlib\ntarget\n"
+   },
+   {
+    "type": "function_call_output",
+    "call_id": "call_f991ab66485e4675acd6c909",
+    "output": "/app/src/annotation/src/lib.rs\n/app/src/cli/src/config.rs\n/app/src/cli/src/main.rs\n/app/src/core/data/tests/algebraic_enum_decorator/input.rs\n/app/src/core/data/tests/anonymous_struct_with_rename/input.rs\n/app/src/core/data/tests/boxed_value/input.rs\n/app/src/core/data/tests/can_apply_prefix_correctly/input.rs\n/app/src/core/data/tests/can_generate_algebraic_enum/input.rs\n/app/src/core/data/tests/can_generate_algebraic_enum_with_skipped_variants/input.rs\n/app/src/core/data/tests/can_generate_bare_string_enum/input.rs\n/app/src/core/data/tests/can_generate_double_option_pattern/input.rs\n/app/src/core/data/tests/can_generate_empty_algebraic_enum/input.rs\n/app/src/core/data/tests/can_generate_generic_enum/input.rs\n/app/src/core/data/tests/can_generate_generic_struct/input.rs\n/app/src/core/data/tests/can_generate_generic_type_alias/input.rs\n/app/src/core/data/tests/can_generate_readonly_fields/input.rs\n/app/src/core/data/tests/can_generate_simple_enum/input.rs\n/app/src/core/data/tests/can_generate_simple_struct_with_a_comment/input.rs\n/app/src/core/data/tests/can_generate_struct_with_skipped_fields/input.rs\n/app/src/core/data/tests/can_generate_unit_structs/input.rs\n/app/src/core/data/tests/can_handle_anonymous_struct/input.rs\n/app/src/core/data/tests/can_handle_quote_in_serde_rename/input.rs\n/app/src/core/data/tests/can_handle_serde_rename/input.rs\n/app/src/core/data/tests/can_handle_serde_rename_all/input.rs\n/app/src/core/data/tests/can_handle_serde_rename_on_top_level/input.rs\n/app/src/core/data/tests/can_handle_unit_type/input.rs\n/app/src/core/data/tests/can_recognize_types_inside_modules/input.rs\n/app/src/core/data/tests/const_enum_decorator/input.rs\n/app/src/core/data/tests/enum_is_properly_named_with_serde_overrides/input.rs\n/app/src/core/data/tests/generate_types/input.rs\n/app/src/core/data/tests/generate_types_with_keywords/input.rs\n/app/src/core/data/tests/generates_configured_generic_constraints/input.rs\n/app/src/core/data/tests/generates_empty_structs_and_initializers/input.rs\n/app/src/core/data/tests/kebab_case_rename/input.rs\n/app/src/core/data/tests/orders_types/input.rs\n/app/src/core/data/tests/recursive_enum_decorator/input.rs\n/app/src/core/data/tests/resolves_qualified_type/input.rs\n/app/src/core/data/tests/serialize_anonymous_field_as/input.rs\n/app/src/core/data/tests/serialize_field_as/input.rs\n/app/src/core/data/tests/serialize_type_alias/input.rs\n/app/src/core/data/tests/struct_decorator/input.rs\n/app/src/core/data/tests/test_algebraic_enum_case_name_support/input.rs\n/app/src/core/data/tests/test_default_decorators/input.rs\n/app/src/core/data/tests/test_default_generic_constraints/input.rs\n/app/src/core/data/tests/test_i54_u53_type/input.rs\n/app/src/core/data/tests/test_optional_type_alias/input.rs\n/app/src/core/data/tests/test_serde_default_struct/input.rs\n/app/src/core/data/tests/test_serde_iso8601/input.rs\n/app/src/core/data/tests/test_serde_url/input.rs\n/app/src/core/data/tests/test_serialized_as/input.rs\n/app/src/core/data/tests/test_serialized_as_tuple/input.rs\n/app/src/core/data/tests/test_simple_enum_case_name_support/input.rs\n/app/src/core/data/tests/test_type_alias/input.rs\n/app/src/core/data/tests/uppercase_go_acronyms/input.rs\n/app/src/core/data/tests/use_correct_decoded_variable_name/input.rs\n/app/src/core/data/tests/use_correct_integer_types/input.rs\n/app/src/core/src/language/go.rs\n/app/src/core/src/language/kotlin.rs\n/app/src/core/src/language/mod.rs\n/app/src/core/src/language/scala.rs\n/app/src/core/src/language/swift.rs\n/app/src/core/src/language/typescript.rs\n/app/src/core/src/lib.rs\n/app/src/core/src/parser.rs\n/app/src/core/src/rename.rs\n/app/src/core/src/rust_types.rs\n/app/src/core/src/topsort.rs\n/app/src/core/tests/agnostic_tests.rs\n/app/src/core/tests/snapshot_tests.rs\n/app/src/lib/src/integer.rs\n/app/src/lib/src/json_date.rs\n/app/src/lib/src/lib.rs"
+   },
+   {
+    "type": "function_call",
+    "call_id": "call_ce406054f3d24976b699abc7",
+    "name": "read",
+    "arguments": "{\"filePath\":\"/app/src/annotation/src/lib.rs\"}"
+   },
+   {
+    "type": "function_call",
+    "call_id": "call_a09f45addc134781906889fb",
+    "name": "read",
+    "arguments": "{\"filePath\":\"/app/src/core/src/rust_types.rs\"}"
+   },
+   {
+    "type": "function_call_output",
+    "call_id": "call_ce406054f3d24976b699abc7",
+    "output": "<path>/app/src/annotation/src/lib.rs</path>\n<type>file</type>\n<content>\n1: //! Defines the `#[typeshare]` attribute.\n2: \n3: extern crate proc_macro;\n4: use proc_macro::TokenStream;\n5: use quote::ToTokens;\n6: use syn::{parse, Attribute, Data, DeriveInput, Fields};\n7: \n8: /// Marks a type as a type shared across the FFI boundary using typeshare.\n9: ///\n10: /// The `typeshare` program will process all the types with this attribute. It will ignore all types\n11: /// that do not have this attribute.\n12: ///\n13: /// # Example\n14: ///\n15: /// ```ignore\n16: ///  use typeshare::typeshare;\n17: ///\n18: ///  #[typeshare]\n19: ///  pub struct Person {\n20: ///      name: String,\n21: ///      email: String,\n22: ///  }\n23: /// ```\n24: ///\n25: /// If the file above is `src/person.rs`, then `typeshare --lang=typescript src/person.rs` would\n26: /// generate the typescript bindings for the `Person` type.\n27: ///\n28: /// # Ignoring enum variants\n29: /// If you don't want to typeshare a certain enum variant, just put a `#[typeshare(skip)]` attribute on\n30: /// that variant.\n31: /// ```ignore\n32: /// use typeshare::typeshare;\n33: ///\n34: /// #[typeshare]\n35: /// pub enum SomeEnum {\n36: ///     A,\n37: ///     #[typeshare(skip)]\n38: ///     B, // <- this variant will not be included in the typeshared file(s)\n39: ///     C,\n40: /// }\n41: /// ```\n42: #[proc_macro_attribute]\n43: pub fn typeshare(_attr: TokenStream, item: TokenStream) -> TokenStream {\n44:     if let Ok(mut item) = parse::<DeriveInput>(item.clone()) {\n45:         // We need to remove the #[typeshare] attribute from all data members so the compiler doesn't throw an error.\n46:         strip_configuration_attribute(&mut item);\n47:         TokenStream::from(item.to_token_stream())\n48:     } else {\n49:         item\n50:     }\n51: }\n52: \n53: fn strip_configuration_attribute(item: &mut DeriveInput) {\n54:     fn remove_configuration_from_attributes(attributes: &mut Vec<Attribute>) {\n55:         const CONFIG_ATTRIBUTE_NAME: &str = \"typeshare\";\n56: \n57:         attributes.retain(|x| x.path.to_token_stream().to_string() != CONFIG_ATTRIBUTE_NAME);\n58:     }\n59: \n60:     fn remove_configuration_from_fields(fields: &mut Fields) {\n61:         for field in fields.iter_mut() {\n62:             remove_configuration_from_attributes(&mut field.attrs);\n63:         }\n64:     }\n65: \n66:     match item.data {\n67:         Data::Enum(ref mut data_enum) => {\n68:             for variant in data_enum.variants.iter_mut() {\n69:                 remove_configuration_from_attributes(&mut variant.attrs);\n70:                 remove_configuration_from_fields(&mut variant.fields);\n71:             }\n72:         }\n73:         Data::Struct(ref mut data_struct) => {\n74:             remove_configuration_from_fields(&mut data_struct.fields);\n75:         }\n76:         Data::Union(ref mut data_union) => {\n77:             for field in data_union.fields.named.iter_mut() {\n78:                 remove_configuration_from_attributes(&mut field.attrs);\n79:             }\n80:         }\n81:     };\n82: }\n\n(End of file - total 82 lines)\n</content>"
+   },
+   {
+    "type": "function_call_output",
+    "call_id": "call_a09f45addc134781906889fb",
+    "output": "<path>/app/src/core/src/rust_types.rs</path>\n<type>file</type>\n<content>\n1: use quote::ToTokens;\n2: use std::collections::BTreeSet;\n3: use std::str::FromStr;\n4: use std::{collections::HashMap, convert::TryFrom};\n5: use syn::{Expr, ExprLit, Lit, TypeArray};\n6: use thiserror::Error;\n7: \n8: use crate::language::SupportedLanguage;\n9: \n10: /// Identifier used in Rust structs, enums, and fields. It includes the `original` name and the `renamed` value after the transformation based on `serde` attributes.\n11: #[derive(Debug, Clone, PartialEq)]\n12: pub struct Id {\n13:     /// The original identifier name\n14:     pub original: String,\n15:     /// The renamed identifier, based on serde attributes.\n16:     /// If there is no re-naming going on, this will be identical to\n17:     /// `original`.\n18:     pub renamed: String,\n19: }\n20: \n21: impl std::fmt::Display for Id {\n22:     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n23:         if self.original == self.renamed {\n24:             write!(f, \"({})\", self.original)\n25:         } else {\n26:             write!(f, \"({}, {})\", self.original, self.renamed)\n27:         }\n28:     }\n29: }\n30: \n31: /// Rust struct.\n32: #[derive(Debug, Clone, PartialEq)]\n33: pub struct RustStruct {\n34:     /// The identifier for the struct.\n35:     pub id: Id,\n36:     /// The generic parameters that come after the struct name.\n37:     pub generic_types: Vec<String>,\n38:     /// The fields of the struct.\n39:     pub fields: Vec<RustField>,\n40:     /// Comments that were in the struct source.\n41:     /// We copy comments over to the typeshared files,\n42:     /// so we need to collect them here.\n43:     pub comments: Vec<String>,\n44:     /// Attributes that exist for this struct.\n45:     pub decorators: HashMap<SupportedLanguage, Vec<String>>,\n46: }\n47: \n48: /// Rust type alias.\n49: /// ```\n50: /// pub struct MasterPassword(String);\n51: /// ```\n52: #[derive(Debug, Clone, PartialEq)]\n53: pub struct RustTypeAlias {\n54:     /// The identifier for the alias.\n55:     pub id: Id,\n56:     /// The generic parameters that come after the type alias name.\n57:     pub generic_types: Vec<String>,\n58:     /// The type identifier that this type alias is aliasing\n59:     pub r#type: RustType,\n60:     /// Comments that were in the type alias source.\n61:     pub comments: Vec<String>,\n62: }\n63: \n64: /// Rust field definition.\n65: #[derive(Debug, Clone, PartialEq)]\n66: pub struct RustField {\n67:     /// Identifier for the field.\n68:     pub id: Id,\n69:     /// Type of the field.\n70:     pub ty: RustType,\n71:     /// Comments that were in the original source.\n72:     pub comments: Vec<String>,\n73:     /// This will be true if the field has a `serde(default)` decorator.\n74:     /// Even if the field's type is not optional, we need to make it optional\n75:     /// for the languages we generate code for.\n76:     pub has_default: bool,\n77:     /// Language-specific decorators assigned to a given field.\n78:     /// The keys are language names (e.g. SupportedLanguage::TypeScript), the values are field decorators (e.g. readonly)\n79:     pub decorators: HashMap<SupportedLanguage, BTreeSet<FieldDecorator>>,\n80: }\n81: \n82: /// A single decorator on a field in Rust code.\n83: #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]\n84: pub enum FieldDecorator {\n85:     /// A boolean flag enabled by its existence as a decorator: for example, `readonly`.\n86:     Word(String),\n87:     /// A key-value pair, such as `type = \"any\"`.\n88:     NameValue(String, String),\n89: }\n90: \n91: impl FieldDecorator {\n92:     /// Returns the name of the field decorator. For a word decorator, this is just the identifier.\n93:     pub fn name(&self) -> &str {\n94:         match self {\n95:             Self::Word(name) | Self::NameValue(name, _) => name,\n96:         }\n97:     }\n98: }\n99: \n100: /// A Rust type.\n101: #[derive(Debug, Clone, PartialEq, Eq)]\n102: pub enum RustType {\n103:     /// A type with generic parameters. Consists of a type ID + parameters that come\n104:     /// after in angled brackets. Examples include:\n105:     /// - `SomeStruct<String>`\n106:     /// - `SomeEnum<u32>`\n107:     /// - `SomeTypeAlias<(), &str>`\n108:     /// However, there are some generic types that are considered to be _special_. These\n109:     /// include `Vec<T>` `HashMap<K, V>`, and `Option<T>`, which are part of `SpecialRustType` instead\n110:     /// of `RustType::Generic`.\n111:     ///\n112:     /// If a generic type is type-mapped via `typeshare.toml`, the generic parameters will be dropped automatically.\n113:     Generic {\n114:         #[allow(missing_docs)]\n115:         id: String,\n116:         #[allow(missing_docs)]\n117:         parameters: Vec<RustType>,\n118:     },\n119:     /// A type that requires a special transformation to its respective language. This includes\n120:     /// many core types, like string types, basic container types, numbers, and other primitives.\n121:     Special(SpecialRustType),\n122:     /// A type with no generic parameters that is not considered a **special** type. This includes\n123:     /// all user-generated types and some types from the standard library or third-party crates.\n124:     /// However, these types can still be transformed as part of the type-map in `typeshare.toml`.\n125:     Simple {\n126:         #[allow(missing_docs)]\n127:         id: String,\n128:     },\n129: }\n130: \n131: /// A special rust type that needs a manual type conversion\n132: #[derive(Debug, Clone, PartialEq, Eq)]\n133: pub enum SpecialRustType {\n134:     /// Represents `Vec<T>` from the standard library\n135:     Vec(Box<RustType>),\n136:     /// Represents `[T; N]` from the standard library\n137:     Array(Box<RustType>, usize),\n138:     /// Represents `HashMap<K, V>` from the standard library\n139:     HashMap(Box<RustType>, Box<RustType>),\n140:     /// Represents `Option<T>` from the standard library\n141:     Option(Box<RustType>),\n142:     /// Represents `()`\n143:     Unit,\n144:     /// Represents `String` from the standard library\n145:     String,\n146:     /// Represents `i8`\n147:     I8,\n148:     /// Represents `i16`\n149:     I16,\n150:     /// Represents `i32`\n151:     I32,\n152:     /// Represents `i64`\n153:     I64,\n154:     /// Represents `u8`\n155:     U8,\n156:     /// Represents `u16`\n157:     U16,\n158:     /// Represents `u32`\n159:     U32,\n160:     /// Represents `u64`\n161:     U64,\n162:     /// Represents `isize`\n163:     ISize,\n164:     /// Represents `usize`\n165:     USize,\n166:     /// Represents `bool`\n167:     Bool,\n168:     /// Represents `f32`\n169:     F32,\n170:     /// Represents `f64`\n171:     F64,\n172:     /// Represents `I54` from `typeshare::I54`\n173:     I54,\n174:     /// Represents `U53` from `typeshare::U53`\n175:     U53,\n176: }\n177: \n178: #[derive(Debug, Error)]\n179: #[allow(missing_docs)]\n180: pub enum RustTypeParseError {\n181:     #[error(\"{0:?}\")]\n182:     UnsupportedType(Vec<String>),\n183:     #[error(\"Unexpected token when parsing type: `{0}`. This is an internal error, please ping a typeshare developer to resolve this problem.\")]\n184:     UnexpectedToken(String),\n185:     #[error(\"Tuples are not allowed in typeshare types\")]\n186:     UnexpectedParameterizedTuple,\n187:     #[error(\"Could not parse numeric literal\")]\n188:     NumericLiteral(syn::parse::Error),\n189: }\n190: \n191: impl FromStr for RustType {\n192:     type Err = RustTypeParseError;\n193: \n194:     fn from_str(s: &str) -> Result<Self, Self::Err> {\n195:         let syn_type =\n196:             syn::parse_str(s).map_err(|_| RustTypeParseError::UnsupportedType(vec![]))?;\n197:         Self::try_from(&syn_type)\n198:     }\n199: }\n200: \n201: impl TryFrom<&syn::Type> for RustType {\n202:     type Error = RustTypeParseError;\n203: \n204:     fn try_from(ty: &syn::Type) -> Result<Self, Self::Error> {\n205:         Ok(match ty {\n206:             syn::Type::Tuple(tuple) if tuple.elems.iter().count() == 0 => {\n207:                 Self::Special(SpecialRustType::Unit)\n208:             }\n209:             syn::Type::Tuple(_) => return Err(RustTypeParseError::UnexpectedParameterizedTuple),\n210:             syn::Type::Reference(reference) => Self::try_from(reference.elem.as_ref())?,\n211:             syn::Type::Path(path) => {\n212:                 let segment = path.path.segments.iter().last().unwrap();\n213:                 let id = segment.ident.to_string();\n214:                 let parameters: Vec<Self> = match &segment.arguments {\n215:                     syn::PathArguments::AngleBracketed(angle_bracketed_arguments) => {\n216:                         let parameters: Result<Vec<Self>, Self::Error> = angle_bracketed_arguments\n217:                             .args\n218:                             .iter()\n219:                             .filter_map(|arg| match arg {\n220:                                 syn::GenericArgument::Type(r#type) => Some(Self::try_from(r#type)),\n221:                                 _ => None,\n222:                             })\n223:                             .collect();\n224:                         parameters?\n225:                     }\n226:                     _ => Vec::default(),\n227:                 };\n228:                 match id.as_str() {\n229:                     \"Vec\" => Self::Special(SpecialRustType::Vec(\n230:                         parameters.into_iter().next().unwrap().into(),\n231:                     )),\n232:                     \"Option\" => Self::Special(SpecialRustType::Option(\n233:                         parameters.into_iter().next().unwrap().into(),\n234:                     )),\n235:                     \"HashMap\" => {\n236:                         let mut params = parameters.into_iter();\n237:                         Self::Special(SpecialRustType::HashMap(\n238:                             params.next().unwrap().into(),\n239:                             params.next().unwrap().into(),\n240:                         ))\n241:                     }\n242:                     \"str\" | \"String\" => Self::Special(SpecialRustType::String),\n243:                     // Since we do not need to box types in other languages, we treat this type\n244:                     // as its inner type.\n245:                     \"Box\" => parameters.into_iter().next().unwrap(),\n246:                     \"bool\" => Self::Special(SpecialRustType::Bool),\n247:                     \"u8\" => Self::Special(SpecialRustType::U8),\n248:                     \"u16\" => Self::Special(SpecialRustType::U16),\n249:                     \"u32\" => Self::Special(SpecialRustType::U32),\n250:                     \"U53\" => Self::Special(SpecialRustType::U53),\n251:                     \"u64\" | \"i64\" | \"usize\" | \"isize\" => {\n252:                         return Err(RustTypeParseError::UnsupportedType(vec![id]))\n253:                     }\n254:                     \"i8\" => Self::Special(SpecialRustType::I8),\n255:                     \"i16\" => Self::Special(SpecialRustType::I16),\n256:                     \"i32\" => Self::Special(SpecialRustType::I32),\n257:                     \"I54\" => Self::Special(SpecialRustType::I54),\n258:                     \"f32\" => Self::Special(SpecialRustType::F32),\n259:                     \"f64\" => Self::Special(SpecialRustType::F64),\n260:                     _ => {\n261:                         if parameters.is_empty() {\n262:                             Self::Simple { id }\n263:                         } else {\n264:                             Self::Generic { id, parameters }\n265:                         }\n266:                     }\n267:                 }\n268:             }\n269:             syn::Type::Array(TypeArray {\n270:                 elem,\n271:                 len:\n272:                     Expr::Lit(ExprLit {\n273:                         lit: Lit::Int(count),\n274:                         ..\n275:                     }),\n276:                 ..\n277:             }) => Self::Special(SpecialRustType::Array(\n278:                 Self::try_from(elem.as_ref())?.into(),\n279:                 count\n280:                     .base10_parse()\n281:                     .map_err(RustTypeParseError::NumericLiteral)?,\n282:             )),\n283:             _ => {\n284:                 return Err(RustTypeParseError::UnexpectedToken(\n285:                     ty.to_token_stream().to_string(),\n286:                 ))\n287:             }\n288:         })\n289:     }\n290: }\n291: \n292: impl RustType {\n293:     /// Check if a type contains a type with an ID that matches `ty`.\n294:     /// For example, `Box<String>` contains the types `Box` and `String`. Similarly,\n295:     /// `Vec<Option<HashMap<String, Url>>>` contains the types `Vec`, `Option`, `HashMap`,\n296:     /// `String`, and `Url`.\n297:     pub fn contains_type(&self, ty: &str) -> bool {\n298:         match &self {\n299:             Self::Simple { id } => id == ty,\n300:             Self::Generic { id, parameters } => {\n301:                 id == ty || parameters.iter().any(|p| p.contains_type(ty))\n302:             }\n303:             Self::Special(special) => special.contains_type(ty),\n304:         }\n305:     }\n306: \n307:     /// Get the ID (AKA name) of the type.\n308:     pub fn id(&self) -> &str {\n309:         match &self {\n310:             Self::Simple { id } | Self::Generic { id, .. } => id.as_str(),\n311:             Self::Special(special) => special.id(),\n312:         }\n313:     }\n314:     /// Check if the type is `Option<T>`\n315:     pub fn is_optional(&self) -> bool {\n316:         matches!(self, Self::Special(SpecialRustType::Option(_)))\n317:     }\n318: \n319:     /// Check if the type is `Option<Option<T>>`\n320:     pub fn is_double_optional(&self) -> bool {\n321:         match &self {\n322:             RustType::Special(SpecialRustType::Option(t)) => {\n323:                 matches!(t.as_ref(), RustType::Special(SpecialRustType::Option(_)))\n324:             }\n325:             _ => false,\n326:         }\n327:     }\n328:     /// Check if the type is `Vec<T>`\n329:     pub fn is_vec(&self) -> bool {\n330:         matches!(self, Self::Special(SpecialRustType::Vec(_)))\n331:     }\n332:     /// Check if the type is `HashMap<K, V>`\n333:     pub fn is_hash_map(&self) -> bool {\n334:         matches!(self, Self::Special(SpecialRustType::HashMap(_, _)))\n335:     }\n336:     /// Get the generic parameters for this type. Returns an empty iterator if there are none.\n337:     /// For example, `Vec<String>`'s generic parameters would be `[String]`.\n338:     /// Meanwhile, `HashMap<i64, u32>`'s generic parameters would be `[i64, u32]`.\n339:     /// Finally, a type like `String` would have no generic parameters.\n340:     pub fn parameters(&self) -> Box<dyn Iterator<Item = &Self> + '_> {\n341:         match &self {\n342:             Self::Simple { .. } => Box::new(std::iter::empty()),\n343:             Self::Generic { parameters, .. } => Box::new(parameters.iter()),\n344:             Self::Special(special) => special.parameters(),\n345:         }\n346:     }\n347: }\n348: \n349: #[derive(Debug, Error)]\n350: #[allow(missing_docs)]\n351: pub enum RustTypeFormatError {\n352:     #[error(\"Generic parameter `{0}` is forbidden in Go\")]\n353:     GenericsForbiddenInGo(String),\n354:     #[error(\"Generic type `{0}` cannot be used as a map key in Typescript\")]\n355:     GenericKeyForbiddenInTS(String),\n356: }\n357: \n358: impl SpecialRustType {\n359:     /// Check if this type is equivalent to or contains `ty` in one of its generic parameters.\n360:     pub fn contains_type(&self, ty: &str) -> bool {\n361:         match &self {\n362:             Self::Vec(rty) | Self::Array(rty, _) | Self::Option(rty) => rty.contains_type(ty),\n363:             Self::HashMap(rty1, rty2) => rty1.contains_type(ty) || rty2.contains_type(ty),\n364:             Self::Unit\n365:             | Self::String\n366:             | Self::I8\n367:             | Self::I16\n368:             | Self::I32\n369:             | Self::I64\n370:             | Self::U8\n371:             | Self::U16\n372:             | Self::U32\n373:             | Self::U64\n374:             | Self::ISize\n375:             | Self::USize\n376:             | Self::Bool\n377:             | Self::F32\n378:             | Self::F64\n379:             | Self::I54\n380:             | Self::U53 => ty == self.id(),\n381:         }\n382:     }\n383: \n384:     /// Returns the Rust identifier for this special type.\n385:     pub fn id(&self) -> &'static str {\n386:         match &self {\n387:             Self::Unit => \"()\",\n388:             Self::F64 => \"f64\",\n389:             Self::F32 => \"f32\",\n390:             Self::Vec(_) => \"Vec\",\n391:             Self::Array(_, _) => \"[]\",\n392:             Self::Option(_) => \"Option\",\n393:             Self::HashMap(_, _) => \"HashMap\",\n394:             Self::String => \"String\",\n395:             Self::Bool => \"bool\",\n396:             Self::I8 => \"i8\",\n397:             Self::I16 => \"i16\",\n398:             Self::I32 => \"i32\",\n399:             Self::I64 => \"i64\",\n400:             Self::U8 => \"u8\",\n401:             Self::U16 => \"u16\",\n402:             Self::U32 => \"u32\",\n403:             Self::U64 => \"u64\",\n404:             Self::ISize => \"isize\",\n405:             Self::USize => \"usize\",\n406:             Self::U53 => \"U53\",\n407:             Self::I54 => \"I54\",\n408:         }\n409:     }\n410:     /// Iterate over the generic parameters for this type. Returns an empty iterator\n411:     /// if there are none.\n412:     pub fn parameters(&self) -> Box<dyn Iterator<Item = &RustType> + '_> {\n413:         match &self {\n414:             Self::Vec(rtype) | Self::Array(rtype, _) | Self::Option(rtype) => {\n415:                 Box::new(std::iter::once(rtype.as_ref()))\n416:             }\n417:             Self::HashMap(rtype1, rtype2) => {\n418:                 Box::new([rtype1.as_ref(), rtype2.as_ref()].into_iter())\n419:             }\n420:             Self::Unit\n421:             | Self::String\n422:             | Self::I8\n423:             | Self::I16\n424:             | Self::I32\n425:             | Self::I64\n426:             | Self::U8\n427:             | Self::U16\n428:             | Self::U32\n429:             | Self::U64\n430:             | Self::ISize\n431:             | Self::USize\n432:             | Self::Bool\n433:             | Self::F32\n434:             | Self::F64\n435:             | Self::I54\n436:             | Self::U53 => Box::new(std::iter::empty()),\n437:         }\n438:     }\n439: }\n440: \n441: /// Parsed information about a Rust enum definition\n442: #[derive(Debug, Clone, PartialEq)]\n443: pub enum RustEnum {\n444:     /// A unit enum\n445:     ///\n446:     /// An example of such an enum:\n447:     ///\n448:     /// ```\n449:     /// enum UnitEnum {\n450:     ///     Variant,\n451:     ///     AnotherVariant,\n452:     ///     Yay,\n453:     /// }\n454:     /// ```\n455:     Unit(RustEnumShared),\n456:     /// An algebraic enum\n457:     ///\n458:     /// An example of such an enum:\n459:     ///\n460:     /// ```\n461:     /// struct AssociatedData { /* ... */ }\n462:     ///\n463:     /// enum AlgebraicEnum {\n464:     ///     UnitVariant,\n465:     ///     TupleVariant(AssociatedData),\n466:     ///     AnonymousStruct {\n467:     ///         field: String,\n468:     ///         another_field: bool,\n469:     ///     },\n470:     /// }\n471:     /// ```\n472:     Algebraic {\n473:         /// The parsed value of the `#[serde(tag = \"...\")]` attribute\n474:         tag_key: String,\n475:         /// The parsed value of the `#[serde(content = \"...\")]` attribute\n476:         content_key: String,\n477:         /// Shared context for this enum.\n478:         shared: RustEnumShared,\n479:     },\n480: }\n481: \n482: impl RustEnum {\n483:     /// Get a reference to the inner shared content\n484:     pub fn shared(&self) -> &RustEnumShared {\n485:         match self {\n486:             Self::Unit(shared) | Self::Algebraic { shared, .. } => shared,\n487:         }\n488:     }\n489: }\n490: \n491: /// Enum information shared among different enum types\n492: #[derive(Debug, Clone, PartialEq)]\n493: pub struct RustEnumShared {\n494:     /// The enum's ident\n495:     pub id: Id,\n496:     /// Generic parameters for the enum, e.g. `SomeEnum<T>` would produce `vec![\"T\"]`\n497:     pub generic_types: Vec<String>,\n498:     /// Comments on the enum definition itself\n499:     pub comments: Vec<String>,\n500:     /// The enum's variants\n501:     pub variants: Vec<RustEnumVariant>,\n502:     /// Decorators applied to the enum for generation in other languages\n503:     ///\n504:     /// Example: `#[typeshare(swift = \"Equatable, Comparable, Hashable\")]`.\n505:     pub decorators: HashMap<SupportedLanguage, Vec<String>>,\n506:     /// True if this enum references itself in any field of any variant\n507:     /// Swift needs the special keyword `indirect` for this case\n508:     pub is_recursive: bool,\n509: }\n510: \n511: /// Parsed information about a Rust enum variant\n512: #[derive(Debug, Clone, PartialEq)]\n513: pub enum RustEnumVariant {\n514:     /// A unit variant\n515:     Unit(RustEnumVariantShared),\n516:     /// A tuple variant\n517:     Tuple {\n518:         /// The type of the single tuple field\n519:         ty: RustType,\n520:         /// Shared context for this enum.\n521:         shared: RustEnumVariantShared,\n522:     },\n523:     /// An anonymous struct variant\n524:     AnonymousStruct {\n525:         /// The fields of the anonymous struct\n526:         fields: Vec<RustField>,\n527:         /// Shared context for this enum.\n528:         shared: RustEnumVariantShared,\n529:     },\n530: }\n531: \n532: impl RustEnumVariant {\n533:     /// Get a reference to the inner shared content\n534:     pub fn shared(&self) -> &RustEnumVariantShared {\n535:         match self {\n536:             Self::Unit(shared)\n537:             | Self::Tuple { shared, .. }\n538:             | Self::AnonymousStruct { shared, .. } => shared,\n539:         }\n540:     }\n541: }\n542: \n543: /// Variant information shared among different variant types\n544: #[derive(Debug, Clone, PartialEq)]\n545: pub struct RustEnumVariantShared {\n546:     /// The variant's ident\n547:     pub id: Id,\n548:     /// Comments applied to the variant\n549:     pub comments: Vec<String>,\n550: }\n551: \n552: /// An enum that encapsulates units of code generation for Typeshare.\n553: /// Analogous to `syn::Item`, even though our variants are more limited.\n554: #[non_exhaustive]\n555: #[derive(Debug, Clone, PartialEq)]\n556: pub enum RustItem {\n557:     /// A `struct` definition\n558:     Struct(RustStruct),\n559:     /// An `enum` definition\n560:     Enum(RustEnum),\n561:     /// A `type` definition or newtype struct.\n562:     Alias(RustTypeAlias),\n563: }\n\n(End of file - total 563 lines)\n</content>"
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "output_text",
+      "text": "The `FieldDecorator::NameValue` variant already exists. Let me check the parser and language generators."
+     }
+    ]
+   },
+   {
+    "type": "function_call",
+    "call_id": "call_acfca82822b644a3b3dd139a",
+    "name": "read",
+    "arguments": "{\"filePath\":\"/app/src/core/src/parser.rs\"}"
+   },
+   {
+    "type": "function_call_output",
+    "call_id": "call_acfca82822b644a3b3dd139a",
+    "output": "<path>/app/src/core/src/parser.rs</path>\n<type>file</type>\n<content>\n1: use crate::rust_types::FieldDecorator;\n2: use crate::{\n3:     language::SupportedLanguage,\n4:     rename::RenameExt,\n5:     rust_types::{\n6:         Id, RustEnum, RustEnumShared, RustEnumVariant, RustEnumVariantShared, RustField, RustItem,\n7:         RustStruct, RustType, RustTypeAlias, RustTypeParseError,\n8:     },\n9: };\n10: use proc_macro2::{Ident, Span};\n11: use std::collections::BTreeSet;\n12: use std::{\n13:     collections::{HashMap, HashSet},\n14:     convert::TryFrom,\n15: };\n16: use syn::{Attribute, Fields, ItemEnum, ItemStruct, ItemType};\n17: use syn::{GenericParam, Meta, NestedMeta};\n18: use thiserror::Error;\n19: \n20: // TODO: parsing is very opinionated and makes some decisions that should be\n21: // getting made at code generation time. Fix this.\n22: \n23: const SERDE: &str = \"serde\";\n24: const TYPESHARE: &str = \"typeshare\";\n25: \n26: /// The results of parsing Rust source input.\n27: #[derive(Default, Debug)]\n28: pub struct ParsedData {\n29:     /// Structs defined in the source\n30:     pub structs: Vec<RustStruct>,\n31:     /// Enums defined in the source\n32:     pub enums: Vec<RustEnum>,\n33:     /// Type aliases defined in the source\n34:     pub aliases: Vec<RustTypeAlias>,\n35: }\n36: \n37: impl ParsedData {\n38:     /// Add the parsed data from `other` to `self`.\n39:     pub fn add(&mut self, mut other: Self) {\n40:         self.structs.append(&mut other.structs);\n41:         self.enums.append(&mut other.enums);\n42:         self.aliases.append(&mut other.aliases);\n43:     }\n44: \n45:     fn push_rust_thing(&mut self, rust_thing: RustItem) {\n46:         match rust_thing {\n47:             RustItem::Struct(s) => self.structs.push(s),\n48:             RustItem::Enum(e) => self.enums.push(e),\n49:             RustItem::Alias(a) => self.aliases.push(a),\n50:         }\n51:     }\n52: }\n53: \n54: /// Errors that can occur while parsing Rust source input.\n55: #[derive(Debug, Error)]\n56: #[allow(missing_docs)]\n57: pub enum ParseError {\n58:     #[error(\"{0}\")]\n59:     SynError(#[from] syn::Error),\n60:     #[error(\"failed to parse a rust type: {0}\")]\n61:     RustTypeParseError(#[from] RustTypeParseError),\n62:     #[error(\"unsupported language encountered: {0}\")]\n63:     UnsupportedLanguage(String),\n64:     #[error(\"unsupported type encountered: {0}\")]\n65:     UnsupportedType(String),\n66:     #[error(\"tuple structs with more than one field are currently unsupported\")]\n67:     ComplexTupleStruct,\n68:     #[error(\"multiple unnamed associated types are not currently supported\")]\n69:     MultipleUnnamedAssociatedTypes,\n70:     #[error(\"the serde tag attribute is not supported for non-algebraic enums: {enum_ident}\")]\n71:     SerdeTagNotAllowed { enum_ident: String },\n72:     #[error(\"the serde content attribute is not supported for non-algebraic enums: {enum_ident}\")]\n73:     SerdeContentNotAllowed { enum_ident: String },\n74:     #[error(\"serde tag attribute needs to be specified for algebraic enum {enum_ident}. e.g. #[serde(tag = \\\"type\\\", content = \\\"content\\\")]\")]\n75:     SerdeTagRequired { enum_ident: String },\n76:     #[error(\"serde content attribute needs to be specified for algebraic enum {enum_ident}. e.g. #[serde(tag = \\\"type\\\", content = \\\"content\\\")]\")]\n77:     SerdeContentRequired { enum_ident: String },\n78:     #[error(\"the serde flatten attribute is not currently supported\")]\n79:     SerdeFlattenNotAllowed,\n80: }\n81: \n82: /// Parse the given Rust source string into `ParsedData`.\n83: pub fn parse(input: &str) -> Result<ParsedData, ParseError> {\n84:     let mut parsed_data = ParsedData::default();\n85: \n86:     // We will only produce output for files that contain the `#[typeshare]`\n87:     // attribute, so this is a quick and easy performance win\n88:     if !input.contains(\"typeshare\") {\n89:         return Ok(parsed_data);\n90:     }\n91: \n92:     // Parse and process the input, ensuring we parse only items marked with\n93:     // `#[typeshare]\n94:     let source = syn::parse_file(input)?;\n95: \n96:     for item in flatten_items(source.items.iter()) {\n97:         match item {\n98:             syn::Item::Struct(s) if has_typeshare_annotation(&s.attrs) => {\n99:                 parsed_data.push_rust_thing(parse_struct(s)?);\n100:             }\n101:             syn::Item::Enum(e) if has_typeshare_annotation(&e.attrs) => {\n102:                 parsed_data.push_rust_thing(parse_enum(e)?);\n103:             }\n104:             syn::Item::Type(t) if has_typeshare_annotation(&t.attrs) => {\n105:                 parsed_data.aliases.push(parse_type_alias(t)?);\n106:             }\n107:             _ => {}\n108:         }\n109:     }\n110: \n111:     Ok(parsed_data)\n112: }\n113: \n114: /// Given an iterator over items, will return an iterator that flattens the contents of embedded\n115: /// module items into the iterator.\n116: fn flatten_items<'a>(\n117:     items: impl Iterator<Item = &'a syn::Item>,\n118: ) -> impl Iterator<Item = &'a syn::Item> {\n119:     items.flat_map(|item| {\n120:         match item {\n121:             syn::Item::Mod(syn::ItemMod {\n122:                 content: Some((_, items)),\n123:                 ..\n124:             }) => flatten_items(items.iter()).collect(),\n125:             item => vec![item],\n126:         }\n127:         .into_iter()\n128:     })\n129: }\n130: \n131: /// Parses a struct into a definition that more succinctly represents what\n132: /// typeshare needs to generate code for other languages.\n133: ///\n134: /// This function can currently return something other than a struct, which is a\n135: /// hack.\n136: fn parse_struct(s: &ItemStruct) -> Result<RustItem, ParseError> {\n137:     let serde_rename_all = serde_rename_all(&s.attrs);\n138: \n139:     let generic_types = s\n140:         .generics\n141:         .params\n142:         .iter()\n143:         .filter_map(|param| match param {\n144:             GenericParam::Type(type_param) => Some(type_param.ident.to_string()),\n145:             _ => None,\n146:         })\n147:         .collect();\n148: \n149:     // Check if this struct should be parsed as a type alias.\n150:     // TODO: we shouldn't lie and return a type alias when parsing a struct. this\n151:     // is a temporary hack\n152:     if let Some(ty) = get_serialized_as_type(&s.attrs) {\n153:         return Ok(RustItem::Alias(RustTypeAlias {\n154:             id: get_ident(Some(&s.ident), &s.attrs, &None),\n155:             r#type: ty.parse()?,\n156:             comments: parse_comment_attrs(&s.attrs),\n157:             generic_types,\n158:         }));\n159:     }\n160: \n161:     Ok(match &s.fields {\n162:         // Structs\n163:         Fields::Named(f) => {\n164:             let fields = f\n165:                 .named\n166:                 .iter()\n167:                 .filter(|field| !is_skipped(&field.attrs))\n168:                 .map(|f| {\n169:                     let ty = if let Some(ty) = get_field_type_override(&f.attrs) {\n170:                         ty.parse()?\n171:                     } else {\n172:                         RustType::try_from(&f.ty)?\n173:                     };\n174: \n175:                     if serde_flatten(&f.attrs) {\n176:                         return Err(ParseError::SerdeFlattenNotAllowed);\n177:                     }\n178: \n179:                     let has_default = serde_default(&f.attrs);\n180:                     let decorators = get_field_decorators(&f.attrs);\n181: \n182:                     Ok(RustField {\n183:                         id: get_ident(f.ident.as_ref(), &f.attrs, &serde_rename_all),\n184:                         ty,\n185:                         comments: parse_comment_attrs(&f.attrs),\n186:                         has_default,\n187:                         decorators,\n188:                     })\n189:                 })\n190:                 .collect::<Result<_, ParseError>>()?;\n191: \n192:             RustItem::Struct(RustStruct {\n193:                 id: get_ident(Some(&s.ident), &s.attrs, &None),\n194:                 generic_types,\n195:                 fields,\n196:                 comments: parse_comment_attrs(&s.attrs),\n197:                 decorators: get_decorators(&s.attrs),\n198:             })\n199:         }\n200:         // Tuple structs\n201:         Fields::Unnamed(f) => {\n202:             if f.unnamed.len() > 1 {\n203:                 return Err(ParseError::ComplexTupleStruct);\n204:             }\n205:             let f = &f.unnamed[0];\n206: \n207:             let ty = if let Some(ty) = get_field_type_override(&f.attrs) {\n208:                 ty.parse()?\n209:             } else {\n210:                 RustType::try_from(&f.ty)?\n211:             };\n212: \n213:             RustItem::Alias(RustTypeAlias {\n214:                 id: get_ident(Some(&s.ident), &s.attrs, &None),\n215:                 r#type: ty,\n216:                 comments: parse_comment_attrs(&s.attrs),\n217:                 generic_types,\n218:             })\n219:         }\n220:         // Unit structs or `None`\n221:         Fields::Unit => RustItem::Struct(RustStruct {\n222:             id: get_ident(Some(&s.ident), &s.attrs, &None),\n223:             generic_types,\n224:             fields: vec![],\n225:             comments: parse_comment_attrs(&s.attrs),\n226:             decorators: get_decorators(&s.attrs),\n227:         }),\n228:     })\n229: }\n230: \n231: /// Parses an enum into a definition that more succinctly represents what\n232: /// typeshare needs to generate code for other languages.\n233: ///\n234: /// This function can currently return something other than an enum, which is a\n235: /// hack.\n236: fn parse_enum(e: &ItemEnum) -> Result<RustItem, ParseError> {\n237:     let generic_types = e\n238:         .generics\n239:         .params\n240:         .iter()\n241:         .filter_map(|param| match param {\n242:             GenericParam::Type(type_param) => Some(type_param.ident.to_string()),\n243:             _ => None,\n244:         })\n245:         .collect();\n246: \n247:     let serde_rename_all = serde_rename_all(&e.attrs);\n248: \n249:     // TODO: we shouldn't lie and return a type alias when parsing an enum. this\n250:     // is a temporary hack\n251:     if let Some(ty) = get_serialized_as_type(&e.attrs) {\n252:         return Ok(RustItem::Alias(RustTypeAlias {\n253:             id: get_ident(Some(&e.ident), &e.attrs, &None),\n254:             r#type: ty.parse()?,\n255:             comments: parse_comment_attrs(&e.attrs),\n256:             generic_types,\n257:         }));\n258:     }\n259: \n260:     let original_enum_ident = e.ident.to_string();\n261: \n262:     // Grab the `#[serde(tag = \"...\", content = \"...\")]` values if they exist\n263:     let maybe_tag_key = get_tag_key(&e.attrs);\n264:     let maybe_content_key = get_content_key(&e.attrs);\n265: \n266:     // Parse all of the enum's variants\n267:     let variants = e\n268:         .variants\n269:         .iter()\n270:         // Filter out variants we've been told to skip\n271:         .filter(|v| !is_skipped(&v.attrs))\n272:         .map(|v| parse_enum_variant(v, &serde_rename_all))\n273:         .collect::<Result<Vec<_>, _>>()?;\n274: \n275:     // Check if the enum references itself recursively in any of its variants\n276:     let is_recursive = variants.iter().any(|v| match v {\n277:         RustEnumVariant::Unit(_) => false,\n278:         RustEnumVariant::Tuple { ty, .. } => ty.contains_type(&original_enum_ident),\n279:         RustEnumVariant::AnonymousStruct { fields, .. } => fields\n280:             .iter()\n281:             .any(|f| f.ty.contains_type(&original_enum_ident)),\n282:     });\n283: \n284:     let shared = RustEnumShared {\n285:         id: get_ident(Some(&e.ident), &e.attrs, &None),\n286:         comments: parse_comment_attrs(&e.attrs),\n287:         variants,\n288:         decorators: get_decorators(&e.attrs),\n289:         generic_types,\n290:         is_recursive,\n291:     };\n292: \n293:     // Figure out if we're dealing with a unit enum or an algebraic enum\n294:     if shared\n295:         .variants\n296:         .iter()\n297:         .all(|v| matches!(v, RustEnumVariant::Unit(_)))\n298:     {\n299:         // All enum variants are unit-type\n300: \n301:         if maybe_tag_key.is_some() {\n302:             return Err(ParseError::SerdeTagNotAllowed {\n303:                 enum_ident: original_enum_ident,\n304:             });\n305:         }\n306:         if maybe_content_key.is_some() {\n307:             return Err(ParseError::SerdeContentNotAllowed {\n308:                 enum_ident: original_enum_ident,\n309:             });\n310:         }\n311: \n312:         Ok(RustItem::Enum(RustEnum::Unit(shared)))\n313:     } else {\n314:         // At least one enum variant is either a tuple or an anonymous struct\n315: \n316:         let tag_key = maybe_tag_key.ok_or_else(|| ParseError::SerdeTagRequired {\n317:             enum_ident: original_enum_ident.clone(),\n318:         })?;\n319:         let content_key = maybe_content_key.ok_or_else(|| ParseError::SerdeContentRequired {\n320:             enum_ident: original_enum_ident.clone(),\n321:         })?;\n322: \n323:         Ok(RustItem::Enum(RustEnum::Algebraic {\n324:             tag_key,\n325:             content_key,\n326:             shared,\n327:         }))\n328:     }\n329: }\n330: \n331: /// Parse an enum variant.\n332: fn parse_enum_variant(\n333:     v: &syn::Variant,\n334:     enum_serde_rename_all: &Option<String>,\n335: ) -> Result<RustEnumVariant, ParseError> {\n336:     let shared = RustEnumVariantShared {\n337:         id: get_ident(Some(&v.ident), &v.attrs, enum_serde_rename_all),\n338:         comments: parse_comment_attrs(&v.attrs),\n339:     };\n340: \n341:     // Get the value of `#[serde(rename_all)]` for this specific variant rather\n342:     // than the overall enum\n343:     //\n344:     // The value of the attribute for the enum overall does not apply to enum\n345:     // variant fields.\n346:     let variant_serde_rename_all = serde_rename_all(&v.attrs);\n347: \n348:     match &v.fields {\n349:         syn::Fields::Unit => Ok(RustEnumVariant::Unit(shared)),\n350:         syn::Fields::Unnamed(associated_type) => {\n351:             if associated_type.unnamed.len() > 1 {\n352:                 return Err(ParseError::MultipleUnnamedAssociatedTypes);\n353:             }\n354: \n355:             let first_field = associated_type.unnamed.first().unwrap();\n356: \n357:             let ty = if let Some(ty) = get_field_type_override(&first_field.attrs) {\n358:                 ty.parse()?\n359:             } else {\n360:                 RustType::try_from(&first_field.ty)?\n361:             };\n362: \n363:             Ok(RustEnumVariant::Tuple { ty, shared })\n364:         }\n365:         syn::Fields::Named(fields_named) => Ok(RustEnumVariant::AnonymousStruct {\n366:             fields: fields_named\n367:                 .named\n368:                 .iter()\n369:                 .map(|f| {\n370:                     let field_type = if let Some(ty) = get_field_type_override(&f.attrs) {\n371:                         ty.parse()?\n372:                     } else {\n373:                         RustType::try_from(&f.ty)?\n374:                     };\n375: \n376:                     let has_default = serde_default(&f.attrs);\n377:                     let decorators = get_field_decorators(&f.attrs);\n378: \n379:                     Ok(RustField {\n380:                         id: get_ident(f.ident.as_ref(), &f.attrs, &variant_serde_rename_all),\n381:                         ty: field_type,\n382:                         comments: parse_comment_attrs(&f.attrs),\n383:                         has_default,\n384:                         decorators,\n385:                     })\n386:                 })\n387:                 .collect::<Result<Vec<_>, ParseError>>()?,\n388:             shared,\n389:         }),\n390:     }\n391: }\n392: \n393: /// Parses a type alias into a definition that more succinctly represents what\n394: /// typeshare needs to generate code for other languages.\n395: fn parse_type_alias(t: &ItemType) -> Result<RustTypeAlias, ParseError> {\n396:     let ty = if let Some(ty) = get_serialized_as_type(&t.attrs) {\n397:         ty.parse()?\n398:     } else {\n399:         RustType::try_from(t.ty.as_ref())?\n400:     };\n401: \n402:     let generic_types = t\n403:         .generics\n404:         .params\n405:         .iter()\n406:         .filter_map(|param| match param {\n407:             GenericParam::Type(type_param) => Some(type_param.ident.to_string()),\n408:             _ => None,\n409:         })\n410:         .collect();\n411: \n412:     Ok(RustTypeAlias {\n413:         id: get_ident(Some(&t.ident), &t.attrs, &None),\n414:         r#type: ty,\n415:         comments: parse_comment_attrs(&t.attrs),\n416:         generic_types,\n417:     })\n418: }\n419: \n420: // Helpers\n421: \n422: /// Parses any comment out of the given slice of attributes\n423: fn parse_comment_attrs(attrs: &[Attribute]) -> Vec<String> {\n424:     const DOC_ATTR: &str = \"doc\";\n425:     attrs\n426:         .iter()\n427:         .map(Attribute::parse_meta)\n428:         .filter_map(Result::ok)\n429:         .filter_map(|attr| match attr {\n430:             Meta::NameValue(name_value) => {\n431:                 if let Some(ident) = name_value.path.get_ident() {\n432:                     if *ident == DOC_ATTR {\n433:                         Some(name_value.lit)\n434:                     } else {\n435:                         None\n436:                     }\n437:                 } else {\n438:                     None\n439:                 }\n440:             }\n441:             _ => None,\n442:         })\n443:         .filter_map(literal_as_string)\n444:         .map(|string| string.trim().into())\n445:         .collect()\n446: }\n447: \n448: /// Checks the given attrs for `#[typeshare]`\n449: fn has_typeshare_annotation(attrs: &[syn::Attribute]) -> bool {\n450:     let typeshare_ident = Ident::new(\"typeshare\", Span::call_site());\n451:     for a in attrs {\n452:         if let Some(segment) = a.path.segments.iter().next() {\n453:             if segment.ident == typeshare_ident {\n454:                 return true;\n455:             }\n456:         }\n457:     }\n458: \n459:     false\n460: }\n461: \n462: fn get_ident(\n463:     ident: Option<&proc_macro2::Ident>,\n464:     attrs: &[syn::Attribute],\n465:     rename_all: &Option<String>,\n466: ) -> Id {\n467:     let original = ident.map_or(\"???\".to_string(), |id| id.to_string().replace(\"r#\", \"\"));\n468: \n469:     let mut renamed = rename_all_to_case(original.clone(), rename_all);\n470: \n471:     if let Some(s) = serde_rename(attrs) {\n472:         renamed = s;\n473:     }\n474: \n475:     Id { original, renamed }\n476: }\n477: \n478: fn rename_all_to_case(original: String, case: &Option<String>) -> String {\n479:     match case {\n480:         None => original,\n481:         Some(value) => match value.as_str() {\n482:             \"lowercase\" => original.to_lowercase(),\n483:             \"UPPERCASE\" => original.to_uppercase(),\n484:             \"PascalCase\" => original.to_pascal_case(),\n485:             \"camelCase\" => original.to_camel_case(),\n486:             \"snake_case\" => original.to_snake_case(),\n487:             \"SCREAMING_SNAKE_CASE\" => original.to_screaming_snake_case(),\n488:             \"kebab-case\" => original.to_kebab_case(),\n489:             \"SCREAMING-KEBAB-CASE\" => original.to_screaming_kebab_case(),\n490:             _ => original,\n491:         },\n492:     }\n493: }\n494: \n495: fn literal_as_string(lit: syn::Lit) -> Option<String> {\n496:     match lit {\n497:         syn::Lit::Str(str) => Some(str.value()),\n498:         _ => None,\n499:     }\n500: }\n501: \n502: fn get_typeshare_name_value_meta_items<'a>(\n503:     attrs: &'a [syn::Attribute],\n504:     name: &'a str,\n505: ) -> impl Iterator<Item = syn::Lit> + 'a {\n506:     attrs.iter().flat_map(move |attr| {\n507:         get_typeshare_meta_items(attr)\n508:             .iter()\n509:             .filter_map(|arg| match arg {\n510:                 NestedMeta::Meta(Meta::NameValue(name_value)) => {\n511:                     if let Some(ident) = name_value.path.get_ident() {\n512:                         if *ident == name {\n513:                             Some(name_value.lit.clone())\n514:                         } else {\n515:                             None\n516:                         }\n517:                     } else {\n518:                         None\n519:                     }\n520:                 }\n521:                 _ => None,\n522:             })\n523:             .collect::<Vec<_>>()\n524:     })\n525: }\n526: \n527: fn get_serde_name_value_meta_items<'a>(\n528:     attrs: &'a [syn::Attribute],\n529:     name: &'a str,\n530: ) -> impl Iterator<Item = syn::Lit> + 'a {\n531:     attrs.iter().flat_map(move |attr| {\n532:         get_serde_meta_items(attr)\n533:             .iter()\n534:             .filter_map(|arg| match arg {\n535:                 NestedMeta::Meta(Meta::NameValue(name_value)) => {\n536:                     if let Some(ident) = name_value.path.get_ident() {\n537:                         if *ident == name {\n538:                             Some(name_value.lit.clone())\n539:                         } else {\n540:                             None\n541:                         }\n542:                     } else {\n543:                         None\n544:                     }\n545:                 }\n546:                 _ => None,\n547:             })\n548:             .collect::<Vec<_>>()\n549:     })\n550: }\n551: \n552: fn get_serialized_as_type(attrs: &[syn::Attribute]) -> Option<String> {\n553:     get_typeshare_name_value_meta_items(attrs, \"serialized_as\")\n554:         .next()\n555:         .and_then(literal_as_string)\n556: }\n557: \n558: fn get_field_type_override(attrs: &[syn::Attribute]) -> Option<String> {\n559:     get_typeshare_name_value_meta_items(attrs, \"serialized_as\")\n560:         .next()\n561:         .and_then(literal_as_string)\n562: }\n563: \n564: /// Checks the struct or enum for decorators like `#[typeshare(typescript(readonly)]`\n565: /// Takes a slice of `syn::Attribute`, returns a `HashMap<language, BTreeSet<decorator>>`, where `language` is `SupportedLanguage`\n566: /// and `decorator` is `FieldDecorator`. Field decorators are ordered in a `BTreeSet` for consistent code generation.\n567: fn get_field_decorators(\n568:     attrs: &[Attribute],\n569: ) -> HashMap<SupportedLanguage, BTreeSet<FieldDecorator>> {\n570:     let languages: HashSet<SupportedLanguage> = SupportedLanguage::all_languages().collect();\n571: \n572:     attrs\n573:         .iter()\n574:         .flat_map(get_typeshare_meta_items)\n575:         .flat_map(|meta| {\n576:             if let NestedMeta::Meta(Meta::List(list)) = meta {\n577:                 Some(list)\n578:             } else {\n579:                 None\n580:             }\n581:         })\n582:         .flat_map(|list| match list.path.get_ident() {\n583:             Some(ident) if languages.contains(&ident.try_into().unwrap()) => {\n584:                 Some((ident.try_into().unwrap(), list.nested))\n585:             }\n586:             _ => None,\n587:         })\n588:         .map(|(language, list)| {\n589:             (\n590:                 language,\n591:                 list.into_iter().filter_map(|nested| match nested {\n592:                     NestedMeta::Meta(Meta::Path(path)) if path.segments.len() == 1 => {\n593:                         Some(FieldDecorator::Word(path.get_ident()?.to_string()))\n594:                     }\n595:                     NestedMeta::Meta(Meta::NameValue(name_value)) => {\n596:                         Some(FieldDecorator::NameValue(\n597:                             name_value.path.get_ident()?.to_string(),\n598:                             literal_as_string(name_value.lit)?,\n599:                         ))\n600:                     }\n601:                     // TODO: this should throw a visible error since it suggests a malformed\n602:                     //       attribute.\n603:                     _ => None,\n604:                 }),\n605:             )\n606:         })\n607:         .fold(HashMap::new(), |mut acc, (language, decorators)| {\n608:             acc.entry(language).or_default().extend(decorators);\n609:             acc\n610:         })\n611: }\n612: \n613: /// Checks the struct or enum for decorators like `#[typeshare(swift = \"Codable, Equatable\")]`\n614: /// Takes a slice of `syn::Attribute`, returns a `HashMap<language, Vec<decoration_words>>`, where `language` is `SupportedLanguage` and `decoration_words` is `String`\n615: fn get_decorators(attrs: &[syn::Attribute]) -> HashMap<SupportedLanguage, Vec<String>> {\n616:     // The resulting HashMap, Key is the language, and the value is a vector of decorators words that will be put onto structures\n617:     let mut out: HashMap<SupportedLanguage, Vec<String>> = HashMap::new();\n618: \n619:     for value in get_typeshare_name_value_meta_items(attrs, \"swift\").filter_map(literal_as_string) {\n620:         let decorators: Vec<String> = value.split(',').map(|s| s.trim().to_string()).collect();\n621: \n622:         // lastly, get the entry in the hashmap output and extend the value, or insert what we have already found\n623:         let decs = out.entry(SupportedLanguage::Swift).or_insert_with(Vec::new);\n624:         decs.extend(decorators);\n625:         // Sorting so all the added decorators will be after the normal ([`String`], `Codable`) in alphabetical order\n626:         decs.sort_unstable();\n627:         decs.dedup(); //removing any duplicates just in case\n628:     }\n629: \n630:     //return our hashmap mapping of language -> Vec<decorators>\n631:     out\n632: }\n633: \n634: fn get_tag_key(attrs: &[syn::Attribute]) -> Option<String> {\n635:     get_serde_name_value_meta_items(attrs, \"tag\")\n636:         .next()\n637:         .and_then(literal_as_string)\n638: }\n639: \n640: fn get_content_key(attrs: &[syn::Attribute]) -> Option<String> {\n641:     get_serde_name_value_meta_items(attrs, \"content\")\n642:         .next()\n643:         .and_then(literal_as_string)\n644: }\n645: \n646: fn serde_rename(attrs: &[syn::Attribute]) -> Option<String> {\n647:     get_serde_name_value_meta_items(attrs, \"rename\")\n648:         .next()\n649:         .and_then(literal_as_string)\n650: }\n651: \n652: fn serde_rename_all(attrs: &[syn::Attribute]) -> Option<String> {\n653:     get_serde_name_value_meta_items(attrs, \"rename_all\")\n654:         .next()\n655:         .and_then(literal_as_string)\n656: }\n657: \n658: fn serde_attr(attrs: &[syn::Attribute], ident: &Ident) -> bool {\n659:     attrs.iter().any(|attr| {\n660:         get_serde_meta_items(attr).iter().any(|arg| match arg {\n661:             NestedMeta::Meta(Meta::Path(path)) => {\n662:                 if let Some(this_ident) = path.get_ident() {\n663:                     *this_ident == *ident\n664:                 } else {\n665:                     false\n666:                 }\n667:             }\n668:             _ => false,\n669:         })\n670:     })\n671: }\n672: \n673: fn serde_default(attrs: &[syn::Attribute]) -> bool {\n674:     serde_attr(attrs, &Ident::new(\"default\", Span::call_site()))\n675: }\n676: \n677: fn serde_flatten(attrs: &[syn::Attribute]) -> bool {\n678:     serde_attr(attrs, &Ident::new(\"flatten\", Span::call_site()))\n679: }\n680: \n681: // TODO: for now, this is a workaround until we can integrate serde_derive_internal\n682: // into our parser.\n683: /// Returns all arguments passed into `#[serde(...)]` attributes\n684: pub fn get_serde_meta_items(attr: &syn::Attribute) -> Vec<NestedMeta> {\n685:     if attr.path.get_ident().is_none() || *attr.path.get_ident().unwrap() != SERDE {\n686:         return Vec::default();\n687:     }\n688: \n689:     match attr.parse_meta() {\n690:         Ok(Meta::List(meta)) => meta.nested.into_iter().collect(),\n691:         _ => Vec::new(),\n692:     }\n693: }\n694: \n695: /// Returns all arguments passed into `#[typeshare(...)]` attributes\n696: pub fn get_typeshare_meta_items(attr: &syn::Attribute) -> Vec<NestedMeta> {\n697:     if attr.path.get_ident().is_none() || *attr.path.get_ident().unwrap() != TYPESHARE {\n698:         return Vec::default();\n699:     }\n700: \n701:     match attr.parse_meta() {\n702:         Ok(Meta::List(meta)) => meta.nested.into_iter().collect(),\n703:         _ => Vec::new(),\n704:     }\n705: }\n706: \n707: // `#[typeshare(skip)]` or `#[serde(skip)]`\n708: fn is_skipped(attrs: &[syn::Attribute]) -> bool {\n709:     let skip = Ident::new(\"skip\", Span::call_site());\n710:     attrs.iter().any(|attr| {\n711:         get_serde_meta_items(attr)\n712:             .into_iter()\n713:             .chain(get_typeshare_meta_items(attr).into_iter())\n714:             .any(|arg| match arg {\n715:                 NestedMeta::Meta(Meta::Path(path)) => {\n716:                     if let Some(ident) = path.get_ident() {\n717:                         *ident == skip\n718:                     } else {\n719:                         false\n720:                     }\n721:                 }\n722:                 _ => false,\n723:             })\n724:     })\n725: }\n726: \n727: #[test]\n728: fn test_rename_all_to_case() {\n729:     let test_word = \"test_case\";\n730: \n731:     let tests = [\n732:         (\"lowercase\", \"test_case\"),\n733:         (\"UPPERCASE\", \"TEST_CASE\"),\n734:         (\"PascalCase\", \"TestCase\"),\n735:         (\"camelCase\", \"testCase\"),\n736:         (\"snake_case\", \"test_case\"),\n737:         (\"SCREAMING_SNAKE_CASE\", \"TEST_CASE\"),\n738:         (\"kebab-case\", \"test-case\"),\n739:         (\"SCREAMING-KEBAB-CASE\", \"TEST-CASE\"),\n740:         (\"invalid case\", \"test_case\"),\n741:     ];\n742: \n743:     for test in tests {\n744:         assert_eq!(\n745:             rename_all_to_case(test_word.to_string(), &Some(test.0.to_string())),\n746:             test.1\n747:         );\n748:     }\n749: }\n750: \n751: /// Removes `-` characters from identifiers\n752: pub(crate) fn remove_dash_from_identifier(name: &str) -> String {\n753:     // Dashes are not valid in identifiers, so we map them to underscores\n754:     name.replace('-', \"_\")\n755: }\n\n(End of file - total 755 lines)\n</content>"
+   }
+  ],
+  "applied_guardrails": [],
+  "completion_start_time": "2026-11-18 04:27:09.902546",
+  "standard_callback_dynamic_params": {},
+  "custom_llm_provider": "openai",
+  "api_call_start_time": "2026-11-18 04:27:03.913060",
+  "complete_streaming_response": {
+   "id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDphOGY5MmIxOTM4ZGNjMjVlYzE2ZWNjMWRhZjQ5OGU3MDk1ZTg0MzUzMmYzNjY3N2RlNjU0MjVhYjVmMmJlNzZmO3Jlc3BvbnNlX2lkOjE0NzAxNzAwLTVmM2EtNDgwMC05MTIwLTkzMDg2OWU2M2JjMA==",
+   "created_at": 1794947226,
+   "instructions": "",
+   "model": "glm-5.3-flash",
+   "object": "response",
+   "output": [
+    {
+     "id": "rs_resp_20261118042706bf7186aef3534cc1",
+     "summary": [],
+     "type": "reasoning",
+     "content": [
+      {
+       "text": "Now I understand the structure. The `FieldDecorator::NameValue(String, String)` already exists and `get_field_decorators` parses `type = \"...\"` inside language blocks into `FieldDecorator::NameValue(\"type\", \"...\")`.\n\nSo the parsing already works. What's missing: each language generator must check the field's decorators for a `type` NameValue and use it instead of normal type resolution.\n\nLet me look at the language generators.",
+       "type": "reasoning_text"
+      }
+     ],
+     "status": "completed"
+    },
+    {
+     "id": "msg_resp_20261118042706bf7186aef3534cc1",
+     "content": [
+      {
+       "annotations": [],
+       "text": "The parsing infrastructure already exists (`FieldDecorator::NameValue`). Now let me examine the language generators.",
+       "type": "output_text"
+      }
+     ],
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    },
+    {
+     "arguments": "{\"filePath\":\"/app/src/core/src/language/typescript.rs\"}",
+     "call_id": "call_d92f48e31528421fb92d6dad",
+     "name": "read",
+     "type": "function_call",
+     "id": "fc_call_d92f48e31528421fb92d6dad",
+     "status": "completed"
+    }
+   ],
+   "parallel_tool_calls": true,
+   "previous_response_id": "",
+   "status": "completed",
+   "usage": {
+    "completion_tokens": 130,
+    "prompt_tokens": 23449,
+    "total_tokens": 23579,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 92,
+     "rejected_prediction_tokens": null,
+     "text_tokens": null,
+     "image_tokens": null,
+     "video_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 15424,
+     "text_tokens": null,
+     "image_tokens": null,
+     "video_tokens": null
+    }
+   },
+   "output_text": "The parsing infrastructure already exists (`FieldDecorator::NameValue`). Now let me examine the language generators.",
+   "prompt_cache_key": "ses_e14cfd505ffee74OEPzsVsjNj0"
+  },
+  "async_complete_streaming_response": {
+   "id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDphOGY5MmIxOTM4ZGNjMjVlYzE2ZWNjMWRhZjQ5OGU3MDk1ZTg0MzUzMmYzNjY3N2RlNjU0MjVhYjVmMmJlNzZmO3Jlc3BvbnNlX2lkOjE0NzAxNzAwLTVmM2EtNDgwMC05MTIwLTkzMDg2OWU2M2JjMA==",
+   "created_at": 1794947226,
+   "instructions": "",
+   "model": "glm-5.3-flash",
+   "object": "response",
+   "output": [
+    {
+     "id": "rs_resp_20261118042706bf7186aef3534cc1",
+     "summary": [],
+     "type": "reasoning",
+     "content": [
+      {
+       "text": "Now I understand the structure. The `FieldDecorator::NameValue(String, String)` already exists and `get_field_decorators` parses `type = \"...\"` inside language blocks into `FieldDecorator::NameValue(\"type\", \"...\")`.\n\nSo the parsing already works. What's missing: each language generator must check the field's decorators for a `type` NameValue and use it instead of normal type resolution.\n\nLet me look at the language generators.",
+       "type": "reasoning_text"
+      }
+     ],
+     "status": "completed"
+    },
+    {
+     "id": "msg_resp_20261118042706bf7186aef3534cc1",
+     "content": [
+      {
+       "annotations": [],
+       "text": "The parsing infrastructure already exists (`FieldDecorator::NameValue`). Now let me examine the language generators.",
+       "type": "output_text"
+      }
+     ],
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    },
+    {
+     "arguments": "{\"filePath\":\"/app/src/core/src/language/typescript.rs\"}",
+     "call_id": "call_d92f48e31528421fb92d6dad",
+     "name": "read",
+     "type": "function_call",
+     "id": "fc_call_d92f48e31528421fb92d6dad",
+     "status": "completed"
+    }
+   ],
+   "parallel_tool_calls": true,
+   "previous_response_id": "",
+   "status": "completed",
+   "usage": {
+    "completion_tokens": 130,
+    "prompt_tokens": 23449,
+    "total_tokens": 23579,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 92,
+     "rejected_prediction_tokens": null,
+     "text_tokens": null,
+     "image_tokens": null,
+     "video_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 15424,
+     "text_tokens": null,
+     "image_tokens": null,
+     "video_tokens": null
+    }
+   },
+   "output_text": "The parsing infrastructure already exists (`FieldDecorator::NameValue`). Now let me examine the language generators.",
+   "prompt_cache_key": "ses_e14cfd505ffee74OEPzsVsjNj0"
+  }
+ },
+ "response_body": {
+  "id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDphOGY5MmIxOTM4ZGNjMjVlYzE2ZWNjMWRhZjQ5OGU3MDk1ZTg0MzUzMmYzNjY3N2RlNjU0MjVhYjVmMmJlNzZmO3Jlc3BvbnNlX2lkOjE0NzAxNzAwLTVmM2EtNDgwMC05MTIwLTkzMDg2OWU2M2JjMA==",
+  "object": "response",
+  "created": 1794947229,
+  "model": "glm-5.3-flash",
+  "choices": [],
+  "usage": {
+   "prompt_tokens": 0,
+   "completion_tokens": 0,
+   "total_tokens": 0
+  },
+  "raw_response": {
+   "id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDphOGY5MmIxOTM4ZGNjMjVlYzE2ZWNjMWRhZjQ5OGU3MDk1ZTg0MzUzMmYzNjY3N2RlNjU0MjVhYjVmMmJlNzZmO3Jlc3BvbnNlX2lkOjE0NzAxNzAwLTVmM2EtNDgwMC05MTIwLTkzMDg2OWU2M2JjMA==",
+   "created_at": 1794947226,
+   "instructions": "",
+   "model": "glm-5.3-flash",
+   "object": "response",
+   "output": [
+    {
+     "id": "rs_resp_20261118042706bf7186aef3534cc1",
+     "summary": [],
+     "type": "reasoning",
+     "content": [
+      {
+       "text": "Now I understand the structure. The `FieldDecorator::NameValue(String, String)` already exists and `get_field_decorators` parses `type = \"...\"` inside language blocks into `FieldDecorator::NameValue(\"type\", \"...\")`.\n\nSo the parsing already works. What's missing: each language generator must check the field's decorators for a `type` NameValue and use it instead of normal type resolution.\n\nLet me look at the language generators.",
+       "type": "reasoning_text"
+      }
+     ],
+     "status": "completed"
+    },
+    {
+     "id": "msg_resp_20261118042706bf7186aef3534cc1",
+     "content": [
+      {
+       "annotations": [],
+       "text": "The parsing infrastructure already exists (`FieldDecorator::NameValue`). Now let me examine the language generators.",
+       "type": "output_text"
+      }
+     ],
+     "role": "assistant",
+     "status": "completed",
+     "type": "message"
+    },
+    {
+     "arguments": "{\"filePath\":\"/app/src/core/src/language/typescript.rs\"}",
+     "call_id": "call_d92f48e31528421fb92d6dad",
+     "name": "read",
+     "type": "function_call",
+     "id": "fc_call_d92f48e31528421fb92d6dad",
+     "status": "completed"
+    }
+   ],
+   "parallel_tool_calls": true,
+   "previous_response_id": "",
+   "status": "completed",
+   "usage": {
+    "completion_tokens": 130,
+    "prompt_tokens": 23449,
+    "total_tokens": 23579,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 92,
+     "rejected_prediction_tokens": null,
+     "text_tokens": null,
+     "image_tokens": null,
+     "video_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 15424,
+     "text_tokens": null,
+     "image_tokens": null,
+     "video_tokens": null
+    }
+   },
+   "output_text": "The parsing infrastructure already exists (`FieldDecorator::NameValue`). Now let me examine the language generators.",
+   "prompt_cache_key": "ses_e14cfd505ffee74OEPzsVsjNj0"
+  }
+ },
+ "trajectory_route": "stratified_swe_tasks-custom-opencode-1.18.7-glm-5.3-flash-20261118032745-s2/1password__typeshare-119__5LWJhPK"
+}

@@ -58,7 +58,7 @@ TRAJECTORY_ARTIFACT_NAMES = ("litellm-trajectory.jsonl", "trajectory.json")
 
 SCAFFOLD_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"openhands[-_]sdk", re.I), "openhands_sdk"),
-    (re.compile(r"claude[-_]code", re.I), "claude_code"),
+    (re.compile(r"claude[-_ ]?code", re.I), "claude_code"),      # the converter writes "claudecode"
     (re.compile(r"open[-_]?code", re.I), "open_code"),
     (re.compile(r"terminus[-_]?2", re.I), "terminus2"),
     (re.compile(r"openhands(?![-_]sdk)", re.I), "openhands"),

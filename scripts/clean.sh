@@ -10,8 +10,9 @@
 #               checkpoints, ...). Safe to run between runs.
 #
 #   --all       Wipe each block's artifacts/ completely, EXCEPT files tracked
-#               by git. This destroys environments and every collected or
-#               generated dataset. Requires repeated explicit confirmation.
+#               by git and each block's RSI loop memory. This destroys
+#               environments and every collected or generated dataset. Requires
+#               repeated explicit confirmation.
 #
 # Files tracked by git are never removed in either mode — artifacts/ holds a
 # few tracked inputs (e.g. artifacts/.gitkeep) and clean.sh must not dirty the
@@ -125,6 +126,8 @@ if [[ "$MODE" == "all" && "$DRY_RUN" == "0" && "$ASSUME_YES" == "0" ]]; then
     echo "    - trainer's converted datasets and model checkpoints"
     echo "    - evaluator's job results and prepared gold datasets"
     echo "    - every run archive and artifacts/index.yaml"
+    echo "  RSI loop memory (ledgers, weakness history, audit slices, eval split,"
+    echo "  response matrices) is kept: it is a local run record, never committed."
     echo ""
     echo "  Re-running the pipeline from scratch after this takes days"
     echo "  and re-spends GitHub API quota and LLM tokens."

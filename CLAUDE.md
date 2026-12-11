@@ -113,6 +113,42 @@ Required external values per block:
 - `tracer.output.raw_trajectories_dir`: raw agent trajectories under `blocks/tracer/artifacts/jobs/<job>/<task>/agent/litellm-trajectory.jsonl`
 - `tracer.output.sft_data_dir`: LLaMA-Factory LF-format SFT JSON converted from those trajectories at `blocks/tracer/artifacts/sft_data/<job>/lf.json` (produced by `blocks/tracer/scripts/convert_trajectories.sh`, which runs the `legoflow_trace_crafter` converters under their own uv env at `blocks/tracer/artifacts/env/legoflow-trace-crafter-uv`)
 
+**The loop's other outputs** (all conditional, mirrored both ends, inactive by
+default): `evaluator.output.eval_split` (the frozen evaluation split, never
+trained on), `tracer.output.frontier_bands` (what the rollouts showed about each
+task) and `trainer.output.round_receipt` (checkpoint identity and the task ids
+trained on) all feed the curator; `scripts/rsi_round.sh <stage>` runs a round
+as ordered stages. See
+`RSI_RUNBOOK.md`.
+
+A solved rollout is not yet training data. Before the merge, the `sft` stage
+judges every converted record against the Trainer's own preprocessing
+(`RSI_RECORD_ADMISSION=off|shadow|apply`, default `shadow`): a record longer than
+the Trainer's cutoff loses the repair at its end, and a solved rollout can be a
+no-op, or its fix read from the task image's git history or fetched from the
+upstream repository. The first round's seven records were all unusable as they
+stood.
+
+The training signal is measured by `scripts/training_signal.py`: whole
+repositories are held out of a round's records, each held-out record is scored
+where the Trainer's encoder supervises it, and a run trained on a candidate mix
+is compared with one trained on a control mix, per task then per repository
+(`U = L_control − L_candidate`). Given the same model twice, as in an identity
+round, it returns exactly 0; the first other value needs a trained checkpoint.
+`scripts/prepare_quality_contrast.py` builds what the two runs train on: from a
+round's original records and the records its admission let through, two arms over
+the same trials (the record as the Trainer keeps it, and the record the admission
+let through), each with the same number of supervised positions per trial and with
+whole repositories held out as a frozen development set; `contrast.json` carries
+the hash of every file, and the scorer refuses a run whose receipt names another
+mix.
+Until then two analysis tools stand beside it: `scripts/task_yield.py` estimates,
+per language, scaffold and platform, how often a task gives a usable record
+(backing off to wider cells when fewer than five repositories support one), and
+`scripts/action_transfer_proxy.py` scores two data mixes by how well each predicts
+a held-out trajectory's order of actions, each repository held out once and with
+a control that ignores that order.
+
 **Producer→consumer contract**: tracer consumes tasks from the selected
 local producer's `verifiable_tasks.txt`. SWE selects
 `curator.output.merged_tasks_dir`; terminal curation selects
@@ -168,7 +204,8 @@ scripts/dryrun.sh   # validate config, inputs, and required paths (no side effec
 scripts/start.sh    # legacy SWE Python launcher -> tracer; terminal implicit chain is refused
 scripts/clean.sh    # remove a run's temporary output in every block (keeps envs,
                     # run records, and anything expensive to regenerate)
-scripts/clean.sh --all   # wipe every block's artifacts/ except git-tracked files
+scripts/clean.sh --all   # wipe every block's artifacts/ except git-tracked files and
+                         # RSI loop memory (a local run record, never committed)
                          # (destroys envs, datasets, checkpoints; confirms twice)
 ```
 

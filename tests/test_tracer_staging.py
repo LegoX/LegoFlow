@@ -246,6 +246,7 @@ def test_start_passes_the_invocation_version_to_harbor_after_public_pointer_move
     root_scripts = block.parents[1] / "scripts"
     root_scripts.mkdir()
     shutil.copy2(TRACER_SCRIPTS.parents[2] / "scripts/redact_archive_config.py", root_scripts)
+    shutil.copy2(TRACER_SCRIPTS.parents[2] / "scripts/legoflow_proxy_guard.py", root_scripts)
     defaults = yaml.safe_load((TRACER_SCRIPTS.parent / "config.yaml").read_text())
     current = yaml.safe_load(config_path.read_text())
     defaults["meta_info"] = current["meta_info"]
@@ -281,6 +282,8 @@ def test_start_passes_the_invocation_version_to_harbor_after_public_pointer_move
 
     assert result.returncode == 0, result.stdout + result.stderr
     command = next(line for line in result.stdout.splitlines() if line.startswith("uv run harbor run --path "))
+    # the command continues on the following lines (its mounts heredoc)
+    assert " --ae CLAUDE_CODE_ATTRIBUTION_HEADER=0 " in result.stdout     # keeps the gateway's prompt cache intact
     import shlex
     fixed = Path(shlex.split(command.split(" --mounts-json ", 1)[0])[5])
     assert fixed != next_batch

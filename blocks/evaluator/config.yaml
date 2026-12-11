@@ -9,7 +9,21 @@ meta_info:
       task_source.registry_path:
         from: terminal-curator.output.eval_registry
         when: {task_source.dataset_name: terminal-curator}
-    to: {}
+      local_model_serving.from_trainer_checkpoint:
+        from: trainer.output.checkpoint_path
+        required: false    # WARN until train.sh writes the value back; never blocks an eval run
+    to:
+      # RSI loop feedback edges to curator — inactive while curator keeps
+      # targeting/decontam disabled (conditions live on curator's own input).
+      weakness_report:
+        to: curator.input.targeting.directives_path
+        when: {curator.input.targeting.enabled: true}
+      benchmark_identity_index:
+        to: curator.input.decontam.benchmark_index
+        when: {curator.input.decontam.enabled: true}
+      eval_split:
+        to: curator.input.selection.eval_split_path
+        when: {curator.input.selection.exclude_eval_split: true}
 
   resources:
     ip: local
@@ -51,11 +65,20 @@ runtime_info:
     local_model_serving:                       # read by scripts/serve_local_model.sh; ignored for remote APIs
       model_path: artifacts/models/Qwen3.5-35B-A3B
       model_name: Qwen3.5-35B-A3B              # must match basename of llm_api.model
+      from_trainer_checkpoint: ""              # RSI loop: trainer.output.checkpoint_path writeback; serve_local_model.sh
+                                               # prefers it when non-empty (model_path stays the live external knob)
 
     litellm_proxy:
       config_template: scripts/serve_llm/litellm_config.example.yaml
       port: 4101
       master_key: legoflow-local-proxy-key     # local proxy credential; not an upstream secret
+      request_timeout: 1800                # seconds of silence from one upstream call before it is cut and retried;
+                                          # null = LiteLLM's 6,000 s. A stream that keeps flowing is never cut
+      guard:
+        enabled: true                           # never hand the agent a response whose upstream stream was cut; the
+                                                # callback re-issues it (scripts/legoflow_proxy_guard.py at the repo root)
+        repair_thinking: true                   # move the model's reasoning into a `thinking` block; Claude Code throws on
+                                                # it inside a text block and sends the whole request again without streaming
 
     task_source:
       provider: harbor_registry                # benchmark catalog: CLAUDE.md "Benchmark Selection"
@@ -72,6 +95,22 @@ runtime_info:
       n_tasks: null                            # null = full benchmark; int = smoke cap
       max_retries: 2
       timeout_multiplier: 1
+      agent_timeout_multiplier: null          # null = follow timeout_multiplier; a number stretches only the agent's
+                                              # execution timeout (e.g. 50 = 30,000 s on a slow gateway), not build/verifier waits
+      max_concurrent: null                    # optional operator cap on n_concurrent (host container limit)
+      platform: null                          # image platform for every environment of the job, e.g. linux/amd64 on an
+                                            # arm64 host for tasks whose images only build for amd64 (then use an
+                                            # amd64 agent runtime image, not a host path)
+      stall_timeout_minutes: 45              # an agent with no LLM call and no command running this long has stalled
+                                            # (scripts/harbor_stall_watchdog.sh ends it so Harbor retries the trial); 0 = off
+                                            # keep it above litellm_proxy.request_timeout: the proxy cuts a silent call first and the agent
+                                            # retries it; the watchdog only ends an agent that is still silent after that
+      repair_passes: 0                        # >0 = after the run, re-run tasks whose every trial died of infrastructure
+                                            # (scripts/harbor_repair.sh; each pass is a job named <job>-rpr<N>)
+      repair_platform: null                 # e.g. linux/amd64: the repair pass runs under this image platform and re-runs
+                                            # only the tasks whose environment never came up (images that only build for amd64)
+      repeats: 1                               # RSI loop: k variance-gated repeats of the same (checkpoint, dataset);
+                                               # 1 = pre-loop single pass
 
     job_analysis:
       enabled: true                            # post-eval analysis via scripts/analyze_job.sh
@@ -88,6 +127,11 @@ runtime_info:
       runtime_host_path: artifacts/runtime/openhands-sdk
       max_turns: 200
       temperature: 1.0
+      env: {}                                 # extra agent environment, passed as Harbor --ae (scaffold-specific knobs;
+                                              # for Claude Code e.g. CLAUDE_CODE_MAX_RETRIES, API_TIMEOUT_MS, CLAUDE_CODE_EFFORT_LEVEL)
+      kwargs: {}                              # extra agent keyword arguments, passed as Harbor --ak after the agent's own
+                                              # flags (for an agent brought in by agent.import_path; e.g. fork_map for
+                                              # the fork agent, scripts/fork_agent.py at the repository root)
 
     env_extra:
       HARBOR_EXCLUDE_TASKS: ""                 # space-separated task IDs to skip (prior timeouts/OOMs)
@@ -100,3 +144,12 @@ runtime_info:
       job_layout: "artifacts/jobs/<job>/<task>/{agent,verifier}/"
       trajectory_format: "artifacts/jobs/<job>/<task>/agent/litellm-trajectory.jsonl"
       results_summary_format: "artifacts/jobs/<job>/result.json"
+    weakness_report:
+      description: RSI loop weakness report (legoflow.weakness.v1; noise floor, per-tag pass rates, directives_blocked) built by scripts/build_weakness_report.py from the k repeat jobs — consumed conditionally by curator's targeting
+      path: artifacts/weakness
+    benchmark_identity_index:
+      description: Identity decontamination index (per-benchmark task identity keyed on owner__repo-pr-N; built by scripts/build_identity_index.py) — consumed conditionally by curator's decontam
+      path: artifacts/bench_identity
+    eval_split:
+      description: Frozen evaluation split (eval_task_ids.txt + eval_split.meta.json; scripts/freeze_eval_split.py) — the tasks the loop scores on and the curator's pool selector never trains on
+      path: artifacts/eval_split

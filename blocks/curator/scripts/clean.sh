@@ -6,10 +6,10 @@
 #               most importantly the collected PR ids (days of collection under
 #               GitHub API rate limits) and the verified SWE tasks.
 #
-#   --all       Wipe artifacts/ completely except git-tracked files. Asks for
-#               confirmation twice.
+#   --all       Wipe artifacts/ completely except git-tracked files and the RSI
+#               loop memory. Asks for confirmation twice.
 #
-# Git-tracked files are never removed in either mode.
+# Git-tracked files and RSI loop memory are never removed in either mode.
 set -euo pipefail
 
 BLOCK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,8 +25,16 @@ ARTIFACTS_DIR="$BLOCK_DIR/artifacts"
 #   claude-config    — CLAUDE_CONFIG_DIR prepared by setup
 #   state            — legoflow-curator's per-language --state-dir; it is what lets a run
 #                      resume instead of re-processing every PR from scratch
+#   attach — provenance manifest of an imported dataset (the manifest itself is tracked).
+# RSI loop memory (targeting: hypothesis ledger, directives and each pool's
+#   selection report; decontam: quarantine and durable skip file) is a local
+#   run record that is never committed, so it is kept in BOTH modes: nothing
+#   else stands between `clean.sh --all` and losing the loop's history.
+KEEP_LOOP_MEMORY=(targeting decontam)
+# Kept in default mode only.
 KEEP_DEFAULT=(env envs index.yaml archives
-              collected_prs swe_tasks merged_swe_tasks claude-config state)
+              collected_prs swe_tasks merged_swe_tasks claude-config state
+              attach "${KEEP_LOOP_MEMORY[@]}")
 
 MODE=default
 DRY_RUN=0
@@ -49,7 +57,7 @@ Usage: $(basename "$0") [--dry-run] [--all [--yes]]
 
   (no flags)  Remove temporary run output under $ARTIFACTS_DIR.
               Keeps: ${KEEP_DEFAULT[*]}
-  --all       Wipe artifacts/ except git-tracked files (confirms twice).
+  --all       Wipe artifacts/ except git-tracked files and RSI loop memory (confirms twice).
   --dry-run   Print what would be removed and exit.
 EOF
             exit 0
@@ -77,8 +85,9 @@ is_tracked() {
 if [[ "$MODE" == "all" && "$DRY_RUN" == "0" && "$ASSUME_YES" == "0" ]]; then
     echo "############################################################"
     echo "  CLEAN ALL — $BLOCK_NAME: wipes $ARTIFACTS_DIR entirely,"
-    echo "  keeping only git-tracked files. This deletes the venv, the"
-    echo "  collected PR ids (~1.4 GB, days of GitHub API collection),"
+    echo "  keeping only git-tracked files and the RSI loop memory (targeting"
+    echo "  ledger and directives, decontam quarantine). This deletes the venv,"
+    echo "  the collected PR ids (~1.4 GB, days of GitHub API collection),"
     echo "  every generated and verified SWE task, and all run archives."
     echo ""
     echo "  Make sure no legoflow-curator create/collect job is running."
@@ -97,7 +106,10 @@ shopt -s nullglob dotglob
 for entry in "$ARTIFACTS_DIR"/*; do
     name="$(basename "$entry")"
     skip=0
-    if [[ "$MODE" == "default" ]]; then
+    for k in "${KEEP_LOOP_MEMORY[@]}"; do
+        [[ "$name" == "$k" ]] && { skip=1; break; }
+    done
+    if [[ "$skip" == "0" && "$MODE" == "default" ]]; then
         for k in "${KEEP_DEFAULT[@]}"; do
             [[ "$name" == "$k" ]] && { skip=1; break; }
         done

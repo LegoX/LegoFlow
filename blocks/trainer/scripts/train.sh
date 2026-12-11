@@ -57,6 +57,19 @@ SFT_UV="$(abspath "$SFT_UV_RAW")"
 SFT_PYTHON_VERSION="$(meta_cfg "environment.python_version" "3.12")"
 LF_PYTHON="$SFT_UV/bin/python"
 
+# Fake-train mode (no GPU here): the "fine-tuned" model IS the base model,
+# unchanged. It needs no SFT environment unless the run converts Harbor
+# trajectories itself (source.type harbor_job) — use local_lf / hf_lf then.
+FAKE_TRAIN="$("$CONFIG_PYTHON" "$BLOCK_DIR/scripts/config_value.py" "$CONFIG" runtime_input training.fake_train --default false)"
+case "$FAKE_TRAIN" in
+    true|false) ;;
+    *) echo "ERROR: training.fake_train must be true or false (got '$FAKE_TRAIN')" >&2; exit 1 ;;
+esac
+if [[ "$FAKE_TRAIN" == "true" && ! -x "$LF_PYTHON" ]]; then
+    echo "NOTE: fake_train=true and no SFT uv env at $SFT_UV — using $CONFIG_PYTHON; Harbor-job conversion is unavailable (use source.type local_lf or hf_lf)"
+    LF_PYTHON="$(command -v "$CONFIG_PYTHON")"
+fi
+
 if [[ ! -x "$LF_PYTHON" ]]; then
     echo "ERROR: SFT uv Python not found at $LF_PYTHON"
     echo "  Create it with:"
@@ -453,7 +466,8 @@ else
     REPORT_TO="wandb"
 fi
 
-"$LF_PYTHON" - "$CONFIG" "$TRAIN_YAML_PATH" "$BLOCK_DIR" "$DEEPSPEED" "$DATASET_NAME" "$ABS_OUTPUT_DIR" "$RUN_NAME" "$REPORT_TO" <<'PYEOF'
+"$LF_PYTHON" - "$CONFIG" "$TRAIN_YAML_PATH" "$BLOCK_DIR" "$DEEPSPEED" "$DATASET_NAME" "$ABS_OUTPUT_DIR" "$RUN_NAME" "$REPORT_TO" "$REGISTER_VALUE" <<'PYEOF'
+import json
 import os
 import sys
 import tempfile
@@ -461,7 +475,7 @@ from pathlib import Path
 
 import yaml
 
-config_path, train_yaml_path, block_dir, deepspeed, dataset_name, output_dir, run_name, report_to = sys.argv[1:9]
+config_path, train_yaml_path, block_dir, deepspeed, dataset_name, output_dir, run_name, report_to, register_value = sys.argv[1:10]
 
 with open(config_path, encoding="utf-8") as fh:
     cfg = yaml.safe_load(fh)["runtime_info"]["input"]
@@ -538,6 +552,14 @@ with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="u
     yaml.safe_dump(data, tmp, allow_unicode=True, sort_keys=False)
     tmp_path = tmp.name
 os.replace(tmp_path, path)
+
+# The identity manifest of a fake-train run describes the data mix from here.
+lf_file = None
+if register_value and (Path(register_value).is_absolute() or (Path(block_dir) / "artifacts" / "data" / "lf_data" / register_value).is_file()):
+    candidate = Path(register_value)
+    lf_file = str(candidate if candidate.is_absolute() else Path(block_dir) / "artifacts" / "data" / "lf_data" / candidate)
+sidecar = Path(str(path) + ".mix.json")
+sidecar.write_text(json.dumps({"lf_file": lf_file}, indent=2) + "\n")
 PYEOF
 
 echo "    Written: $TRAIN_YAML_PATH"
@@ -584,6 +606,59 @@ echo "=== Launching training ==="
 echo "    YAML:    $TRAIN_YAML_PATH"
 echo "    Log:     $TRAIN_LOG"
 echo "    GPUs:    $N_GPUS"
+if [[ "$FAKE_TRAIN" == "true" ]]; then
+    # No weights change. The run still does every data step above and leaves
+    # the files STEP 3 and the dashboards read, each stamped fake_train=true.
+    echo "=== fake_train=true: no GPU training — writing the identity checkpoint ==="
+    MIX_SIDECAR="$(dirname "$TRAIN_YAML_PATH")/$(basename "$TRAIN_YAML_PATH").mix.json"
+    "$LF_PYTHON" - "$ABS_OUTPUT_DIR" "$MODEL_PATH" "$TRAIN_YAML_PATH" "$MIX_SIDECAR" "$N_GPUS" <<'PY'
+import hashlib, json, os, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+
+out_dir, base_model, train_yaml, mix_sidecar, n_gpus = sys.argv[1:6]
+checkpoint = Path(out_dir) / "checkpoint-identity"
+checkpoint.mkdir(parents=True, exist_ok=True)
+plan = yaml.safe_load(Path(train_yaml).read_text())
+lf_file = None
+if Path(mix_sidecar).is_file():
+    lf_file = json.loads(Path(mix_sidecar).read_text()).get("lf_file")
+records = None
+if lf_file and Path(lf_file).is_file():
+    with open(lf_file, encoding="utf-8") as fh:
+        records = json.load(fh)
+stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+manifest = {
+    "schema": "legoflow.identity_checkpoint.v1",
+    "fake_train": True,
+    "mode": "identity",
+    "statement": "No training ran. This checkpoint is the base model, unchanged: every "
+                 "weight of the fine-tuned model equals the base model's.",
+    "base_model": base_model,
+    "round": (int(os.environ["LEGOFLOW_RSI_ROUND"]) if os.environ.get("LEGOFLOW_RSI_ROUND", "").strip() else None),
+    "lf_file": lf_file,
+    "mix_manifest_sha256": hashlib.sha256(Path(lf_file).read_bytes()).hexdigest() if lf_file and Path(lf_file).is_file() else None,
+    "n_instances": len(records) if isinstance(records, list) else None,
+    "instances": sorted({str(r["_instance_id"]) for r in records if isinstance(r, dict) and r.get("_instance_id")}) if isinstance(records, list) else None,
+    "would_have_trained_with": {"yaml": train_yaml, "gpus": n_gpus,
+                                **{k: plan.get(k) for k in ("stage", "finetuning_type", "template", "cutoff_len", "learning_rate", "num_train_epochs", "max_samples")}},
+    "generated_at": stamp,
+}
+(checkpoint / "legoflow_identity_checkpoint.json").write_text(json.dumps(manifest, indent=2))
+(Path(out_dir) / "train_results.json").write_text(json.dumps({
+    "fake_train": True, "train_loss": None, "train_runtime": 0.0, "train_samples_per_second": None}, indent=2))
+(Path(out_dir) / "trainer_state.json").write_text(json.dumps({"fake_train": True, "global_step": 0, "epoch": 0.0, "max_steps": 0}, indent=2))
+(Path(out_dir) / "training_log.txt").write_text(
+    "fake_train=true: no training ran; the model is the base model, unchanged.\n"
+    f"See {checkpoint / 'legoflow_identity_checkpoint.json'}\n")
+print(f"    identity checkpoint: {checkpoint}")
+print(f"    base model:          {base_model}")
+print(f"    SFT records in mix:  {manifest['n_instances']}")
+PY
+    echo "=== fake_train: done (no GPU used) ==="
+else
 nvidia-smi
 
 # Live progress is served by the dashboard webui (dashboard/start_dashboard.sh),
@@ -607,6 +682,7 @@ if [[ "$_TRAIN_RC" -ne 0 ]]; then
             || head -c 2000 "$_ef"
     done
 fi
+fi
 
 # ---------------------------------------------------------------------------
 # STEP 3: Update config.yaml runtime_info.output
@@ -615,11 +691,22 @@ echo ""
 echo "============================================================"
 echo "STEP 3: Update config.yaml runtime_info.output"
 echo "============================================================"
-"$LF_PYTHON" - "$BLOCK_DIR" "$ABS_OUTPUT_DIR" "$TRAIN_LOG" "$CONFIG" <<'PYEOF'
+# Exact LF file this run trained on, for the round receipt; empty when the
+# dataset was loaded from the Hub at train time (REGISTER_MODE=hf_hub).
+LF_FILE_FOR_RECEIPT=""
+if [[ "$REGISTER_MODE" == "file" ]]; then
+    if [[ "$SOURCE_TYPE" == "harbor_job" ]]; then
+        LF_FILE_FOR_RECEIPT="$LF_OUTPUT"
+    else
+        LF_FILE_FOR_RECEIPT="$(abspath "$REGISTER_VALUE")"
+    fi
+fi
+"$LF_PYTHON" - "$BLOCK_DIR" "$ABS_OUTPUT_DIR" "$TRAIN_LOG" "$CONFIG" "$LF_FILE_FOR_RECEIPT" <<'PYEOF'
 import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -629,6 +716,7 @@ import yaml
 # config_path comes from $CONFIG (honors the SFT_CONFIG override) so a smoke /
 # alt run writes runtime_info.output into ITS config, never the canonical one.
 block_dir, output_dir, train_log, config_path_arg = sys.argv[1:5]
+lf_file_arg = sys.argv[5] if len(sys.argv) > 5 else ""
 config_path = Path(config_path_arg)
 # The fcntl sidecar is scratch state, so it belongs under artifacts/, not next
 # to the config in the block root. Name it after the config so an alternate
@@ -755,6 +843,46 @@ print(f"    log: {artifacts.get('training_log')}")
 print(f"    final_loss: {metrics_value.get('final_loss')}")
 print(f"    total_steps: {metrics_value.get('total_steps')}")
 print(f"    train_runtime: {metrics_value.get('train_runtime')}")
+
+# Round receipt (RSI loop graft): stamp the plant identity — checkpoint
+# manifest hash, LF mix hash, instance/token counts, final loss — next to the
+# run output for cross-round attribution. Strictly advisory: any failure only
+# warns and must never turn a finished training run into a failed one.
+try:
+    receipt_path = out / "round_receipt.json"
+    receipt_cmd = [
+        sys.executable,
+        str(Path(block_dir) / "scripts" / "round_receipt.py"),
+        "--checkpoint-path", checkpoint,
+        "--out", str(receipt_path),
+    ]
+    rsi_round = os.environ.get("LEGOFLOW_RSI_ROUND", "").strip()
+    if rsi_round:
+        receipt_cmd += ["--round", rsi_round]
+    if lf_file_arg:
+        receipt_cmd += ["--lf-file", lf_file_arg]
+    proc = subprocess.run(receipt_cmd, capture_output=True, text=True)
+    for line in proc.stdout.splitlines():
+        print(f"    {line}")
+    if proc.returncode == 0:
+        print(f"=== Round receipt written: {receipt_path} ===")
+        receipt_entry = outputs.setdefault("round_receipt", {})
+        if not isinstance(receipt_entry, dict):
+            receipt_entry = {}
+            outputs["round_receipt"] = receipt_entry
+        receipt_entry.setdefault("description", "Path to this run's round receipt (legoflow.round_receipt.v1): checkpoint identity, data mix, trained task ids")
+        receipt_entry["value"] = str(receipt_path)
+        with open(config_path, encoding="utf-8") as f:
+            current = yaml.safe_load(f) or {}
+        current_outputs = (current.get("runtime_info") or {}).get("output") or {}
+        current_outputs.update(outputs)
+        write_runtime_output_preserving_comments(config_path, current_outputs)
+    else:
+        print(f"WARNING: round receipt failed (rc={proc.returncode}); training result is unaffected")
+        for line in proc.stderr.splitlines():
+            print(f"    {line}")
+except Exception as exc:  # advisory only — never fail training on a receipt
+    print(f"WARNING: round receipt not generated ({exc}); training result is unaffected")
 PYEOF
 
 echo "=== Training done. Log: $TRAIN_LOG ==="

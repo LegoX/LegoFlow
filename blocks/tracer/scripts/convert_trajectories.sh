@@ -17,6 +17,7 @@ Usage:
   bash scripts/convert_trajectories.sh --job <name> --out-dir artifacts/sft_data --max-instances 100
   bash scripts/convert_trajectories.sh --job latest --skip-unchanged
   bash scripts/convert_trajectories.sh --job latest --reasoning-check-mode adaptive --reasoning-content-ratio-threshold 0.2
+  bash scripts/convert_trajectories.sh --job latest --min-tool-calls 1 --min-assistant-turns 2
 
 Converts a Harbor job's trajectory logs into:
   <out_dir>/<job>/im.jsonl   (intermediate OpenAI-style messages)
@@ -24,7 +25,10 @@ Converts a Harbor job's trajectory logs into:
 
 Defaults are read from runtime_info.input.sft_conversion in config.yaml.
 Reasoning-content filtering defaults to adaptive mode with threshold 0.2
-for converters that support it.
+for converters that support it. OpenCode jobs are converted through a
+normalised view of their Responses-API logs (scripts/normalize_oc_responses.py);
+a quality gate (scripts/sft_quality_gate.py) then drops records with too few
+tool calls or assistant turns.
 --job latest resolves to the most recently modified directory under artifacts/jobs.
 --skip-unchanged exits early (no reconversion) when the job's resolved
   (reward=1.0) instance set and conversion inputs are unchanged since the last
@@ -40,6 +44,8 @@ EXCLUDE_REPOS_OVERRIDE=""
 EXCLUDE_REPOS_OVERRIDE_SET=0
 REASONING_CHECK_MODE_OVERRIDE=""
 REASONING_THRESHOLD_OVERRIDE=""
+MIN_TOOL_CALLS_OVERRIDE=""
+MIN_ASSISTANT_TURNS_OVERRIDE=""
 SKIP_UNCHANGED=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -81,6 +87,16 @@ while [[ $# -gt 0 ]]; do
     --reasoning-content-ratio-threshold)
       [[ $# -ge 2 ]] || { echo "ERROR: --reasoning-content-ratio-threshold requires a value" >&2; exit 2; }
       REASONING_THRESHOLD_OVERRIDE="$2"
+      shift 2
+      ;;
+    --min-tool-calls)
+      [[ $# -ge 2 ]] || { echo "ERROR: --min-tool-calls requires a value" >&2; exit 2; }
+      MIN_TOOL_CALLS_OVERRIDE="$2"
+      shift 2
+      ;;
+    --min-assistant-turns)
+      [[ $# -ge 2 ]] || { echo "ERROR: --min-assistant-turns requires a value" >&2; exit 2; }
+      MIN_ASSISTANT_TURNS_OVERRIDE="$2"
       shift 2
       ;;
     -h|--help)
@@ -192,6 +208,8 @@ MAX_INSTANCES_CFG="$(cfg runtime_info.input.sft_conversion.max_instances)"
 EXCLUDE_REPOS_CFG="$(cfg runtime_info.input.sft_conversion.exclude_repos_file)"
 REASONING_CHECK_MODE_CFG="$(cfg runtime_info.input.sft_conversion.reasoning_check_mode)"
 REASONING_THRESHOLD_CFG="$(cfg runtime_info.input.sft_conversion.reasoning_content_ratio_threshold)"
+MIN_TOOL_CALLS_CFG="$(cfg runtime_info.input.sft_conversion.min_tool_calls)"
+MIN_ASSISTANT_TURNS_CFG="$(cfg runtime_info.input.sft_conversion.min_assistant_turns)"
 
 [[ -n "$SWE_DP_PATH_RAW" ]] || { echo "ERROR: meta_info.repositories.legoflow_trace_crafter.path is empty" >&2; exit 1; }
 [[ -n "$SWE_DP_UV_RAW" ]] || { echo "ERROR: meta_info.environment.legoflow_trace_crafter_uv is empty" >&2; exit 1; }
@@ -287,8 +305,19 @@ PY
   exit 1
 }
 
+CONVERT_JOB_DIR="$JOB_DIR"
+OC_SHADOW_NOTE=""
+if [[ "$SCAFFOLD" == "open_code" ]]; then
+  # OpenCode reaches the proxy through the Responses API; the converter only
+  # reads chat-shaped logs, so hand it a normalised view of the job instead.
+  OC_SHADOW_NOTE="$(python3 "$BLOCK_DIR/scripts/normalize_oc_responses.py" --job-dir "$JOB_DIR" --out "$OUT_DIR/.oc_shadow")"
+  if [[ "$OC_SHADOW_NOTE" != "passthrough" ]]; then
+    CONVERT_JOB_DIR="$OUT_DIR/.oc_shadow"
+  fi
+fi
+
 CMD=("$SWE_DP_UV_ABS/bin/python" "-m" "$MODULE"
-     "--job-dir" "$JOB_DIR"
+     "--job-dir" "$CONVERT_JOB_DIR"
      "--im-output" "$IM_OUTPUT"
      "--lf-output" "$LF_OUTPUT"
      "--tokenizer-name" "$TOKENIZER_NAME_CFG")
@@ -430,6 +459,28 @@ except Exception as exc:
     print(f"error:{exc}")
 PY
 )"
+fi
+if [[ "$REASONING_FILTER_SUPPORTED" == "1" && -s "$IM_OUTPUT" && -f "$LF_OUTPUT" ]]; then
+  # Nothing that cannot teach survives: records with too few tool calls or
+  # assistant turns, or whose final answer is a bare announcement of an action.
+  MIN_TOOL_CALLS="${MIN_TOOL_CALLS_OVERRIDE:-${MIN_TOOL_CALLS_CFG:-1}}"
+  MIN_ASSISTANT_TURNS="${MIN_ASSISTANT_TURNS_OVERRIDE:-${MIN_ASSISTANT_TURNS_CFG:-2}}"
+  [[ "$MIN_TOOL_CALLS" =~ ^[0-9]+$ ]] || { echo "ERROR: sft_conversion.min_tool_calls must be an integer (got '$MIN_TOOL_CALLS')" >&2; exit 1; }
+  [[ "$MIN_ASSISTANT_TURNS" =~ ^[0-9]+$ ]] || { echo "ERROR: sft_conversion.min_assistant_turns must be an integer (got '$MIN_ASSISTANT_TURNS')" >&2; exit 1; }
+  python3 "$BLOCK_DIR/scripts/sft_quality_gate.py" --im "$IM_OUTPUT" --lf "$LF_OUTPUT" --stats "$OUT_DIR/lf.stats.json" \
+    --min-tool-calls "$MIN_TOOL_CALLS" --min-assistant-turns "$MIN_ASSISTANT_TURNS"
+  LF_COUNT="$(python3 - "$LF_OUTPUT" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        print(len(json.load(fh)))
+except Exception as exc:
+    print(f"error:{exc}")
+PY
+)"
+fi
+if [[ -n "$OC_SHADOW_NOTE" && "$OC_SHADOW_NOTE" != "passthrough" ]]; then
+  echo "OpenCode Responses-API logs: $OC_SHADOW_NOTE"
 fi
 echo ""
 echo "Conversion complete. LF records: ${LF_COUNT:-unknown}"

@@ -60,10 +60,25 @@ blocks/*/artifacts/index.yaml
 
 # LegoFlow Curator block — generated data and virtual env
 blocks/curator/artifacts/*
+# RSI loop memory under the curator (hypothesis/verdict ledger, directives,
+# decontam quarantine, each pool's selection report) is a local run record and
+# is never committed; scripts/clean.sh keeps it in every mode.
+# The attach manifest is provenance of an imported dataset and is tracked.
+!blocks/curator/artifacts/attach/
+# The attach lock is live mutex state (kernel-released flock), never provenance.
+blocks/curator/artifacts/attach/.manifest.lock
+# Crash-leftover atomic-replace temp of the attach manifest.
+blocks/curator/artifacts/attach/manifest.json.tmp
+# The --from-dir source is a nested git clone of the HF dataset (GBs). Left
+# unignored, `git add -A` would record it as an embedded repository gitlink.
+blocks/curator/artifacts/attach/legoflow-swe-git/
 blocks/curator/scripts/jobs/*
 blocks/curator/scripts/.legoflow-curator-*/
 
-# Tracer block — runtime mount + per-run artifacts (kept manifest yamls tracked)
+# Trainer block — per-run artifacts (checkpoints, data, private profiles, logs)
+blocks/trainer/artifacts/*
+
+# Tracer block — runtime mount and per-run artifacts
 blocks/tracer/artifacts/*
 
 # Dashboard transient runtime output

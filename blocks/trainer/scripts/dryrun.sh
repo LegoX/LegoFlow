@@ -74,6 +74,17 @@ cfg() {
     "$CONFIG_PYTHON" "$BLOCK_DIR/scripts/config_value.py" "$CONFIG" runtime_input "$1" --default "${2:-}"
 }
 
+# Fake-train mode (training.fake_train: true) runs no training: the model is the
+# base model, unchanged. A missing GPU stack is then expected, not a failure.
+FAKE_TRAIN="$(cfg "training.fake_train")"
+env_fail() {
+    if [[ "$FAKE_TRAIN" == "true" ]]; then
+        warn "$1 (not required: training.fake_train=true trains nothing)"
+    else
+        fail "$1"
+    fi
+}
+
 converter_module_for_scaffold() {
     case "$1" in
         openhands-sdk) echo "legoflow_trace_crafter.openhands.convert_openhands_sdk_to_im" ;;
@@ -103,7 +114,7 @@ fi
 if [[ -x "$LF_PYTHON" ]]; then
     ok "SFT uv python exists at $LF_PYTHON"
 else
-    fail "SFT uv python not found at $LF_PYTHON"
+    env_fail "SFT uv python not found at $LF_PYTHON"
 fi
 
 if "$CONFIG_PYTHON" - "$CONFIG" <<'PYEOF' 2>/dev/null
@@ -138,13 +149,13 @@ ok "SFT uv environment path = $SFT_UV_RAW"
 if [[ -d "$SFT_UV" ]]; then
     ok "SFT uv environment exists"
 else
-    fail "SFT uv environment is missing; create it with: uv venv $SFT_UV --python ${SFT_PYTHON_VERSION:-3.12} && uv pip install --python $LF_PYTHON -e $LF_REPO -e $SWE_DP_REPO"
+    env_fail "SFT uv environment is missing; create it with: uv venv $SFT_UV --python ${SFT_PYTHON_VERSION:-3.12} && uv pip install --python $LF_PYTHON -e $LF_REPO -e $SWE_DP_REPO"
 fi
 
 if [[ -x "$LF_PYTHON" ]]; then
     ok "SFT uv python is executable"
 else
-    fail "SFT uv python is missing: $LF_PYTHON"
+    env_fail "SFT uv python is missing: $LF_PYTHON"
 fi
 
 if command -v uv &>/dev/null && [[ -x "$LF_PYTHON" ]]; then
@@ -198,7 +209,7 @@ fi
 if [[ -x "$LF_PYTHON" ]] && PYTHONPATH="$LF_REPO/src:$SWE_DP_SRC:${PYTHONPATH:-}" "$LF_PYTHON" -c "import llamafactory.hparams" 2>/dev/null; then
     ok "LLaMA-Factory imports and dependency checks pass"
 else
-    fail "LLaMA-Factory import/dependency check failed; rerun scripts/install_env.sh"
+    env_fail "LLaMA-Factory import/dependency check failed; rerun scripts/install_env.sh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -526,7 +537,7 @@ if command -v nvidia-smi &>/dev/null; then
         warn "nvidia-smi found $GPU_COUNT GPU(s), config expects $N_GPUS"
     fi
 else
-    fail "nvidia-smi not found — are you on a compute node?"
+    env_fail "nvidia-smi not found — are you on a compute node?"
 fi
 
 # ---------------------------------------------------------------------------
