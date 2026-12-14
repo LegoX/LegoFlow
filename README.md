@@ -37,6 +37,8 @@ Coding is the core capability of modern LLMs, yet producing high-quality coding 
 
 ## News
 
+🔥 **2026-12-15**: We released [ProgramGen](https://github.com/LegoX/ProgramGen), a scalable pipeline that turns real-world repositories into verified long-horizon coding environments, featuring **6,122 tasks, 2,585 teacher trajectories, and ProgramGen-27B**.
+
 🔥 **2026-10-24**: [Terminal-Lego](https://github.com/LegoX/Terminal-Lego) is now supported on LegoFlow through the [`terminal-curator`](blocks/terminal-curator/README.md) block. An updated batch of data is coming soon on Hugging Face.
 
 🔥 **2026-09-10**: We released LegoFlow v0.1, the initial version of a fully agentic pipeline for software-engineering data.
@@ -205,8 +207,8 @@ and [Fumadocs](https://fumadocs.dev/) for the documentation site.
 
 ## Roadmap
 
-- [ ] **TerminalBench**: Extend the `terminal-curator` integration of [Terminal-Lego](https://intellegox.net/blog/terminal-lego/) with broader task sources and coverage for [Terminal-Bench 3.0](https://www.tbench.ai/news/terminal-bench-3-0) and [Terminal-Bench 4.0](https://www.tbench.ai/news/terminal-bench-4-0).
-- [ ] **ProgramBench and NL2Repo**: Mine more complex, long-horizon software-engineering tasks that begin with either an executable program or a natural-language requirement.
+- [x] **TerminalBench**: Extend the `terminal-curator` integration of [Terminal-Lego](https://intellegox.net/blog/terminal-lego/) with broader task sources and coverage for [Terminal-Bench 3.0](https://www.tbench.ai/news/terminal-bench-3-0) and [Terminal-Bench 4.0](https://www.tbench.ai/news/terminal-bench-4-0).
+- [x] **ProgramBench and NL2Repo**: Mine more complex, long-horizon software-engineering tasks that begin with either an executable program or a natural-language requirement.
 - [ ] **Recursive self-improvement**: Use block execution feedback to support more general, long-running self-improving systems.
 
 These extensions will follow the standard [Harbor task format](https://www.harborframework.com/docs/tasks) and LegoFlow's block structure so their artifacts remain easy to share across organizations and developer communities.
